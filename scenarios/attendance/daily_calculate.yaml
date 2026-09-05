@@ -15,7 +15,6 @@ inputs:
 
 outputs:
   status:
-  workedMinutes:
 
 options:
   window: "socia"
@@ -57,20 +56,18 @@ steps:
     wait: "計算が完了しました"
     timeout: 60
 
-  # 同じ日付が「勤務表エラー一覧」にも現れるため、in_section が無いと
-  # ランナーは行を特定できずに停止する（docs/SPEC.md 5.1）。
-  - say: 当日行の状態と実働時間を読む
+  # in_row に column を添えると「日付列が 9/5 の行」の意味になる。
+  # これが無いと、対象日の入力欄に打ち込んだ 9/5 とカレンダー行の 9/5 が
+  # 区別できず、ランナーは選ばずに停止する。日付で行を指すときの定石で、
+  # 列で固定できていれば in_section による絞り込みは要らない。
+  - say: 当日行の状態を読む
     read:
       status:
-        in_row: ["${input.targetDate:M/D}", "${input.targetDate:MM/DD}"]
+        in_row:
+          text: ["${input.targetDate:M/D}", "${input.targetDate:MM/DD}"]
+          column: "日付"
         column: "状態"
-        in_section: "勤務表（当月）"
         expect: [未処理, 仮確, 本確]
-      workedMinutes:
-        in_row: ["${input.targetDate:M/D}", "${input.targetDate:MM/DD}"]
-        column: "実働"
-        in_section: "勤務表（当月）"
-        as: duration
 
   - say: 状態が本確になったことを確認する
     verify:

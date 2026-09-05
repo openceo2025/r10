@@ -17,12 +17,21 @@
   <div id="message"></div>
 </div>
 <script>
-// The fixture accepts anything.  r10 never types credentials: the session
+// The fixture accepts anything.
+// ?auto=1 establishes a session without typing, so automated tests can start
+// from the working screen. It is a test affordance, not a weakening of the
+// fixture: r10 itself never types credentials (docs/DECISIONS.md D-008), so a
+// human — or this switch — has to have logged in before a scenario runs.  r10 never types credentials: the session
 // fragment stops and asks a human when the login screen is showing, and this
 // page exists so that behaviour can be exercised without a real system.
 function next() {
   const p = new URLSearchParams(location.search).get("next");
   return p && /^[a-z0-9_.-]+\.html$/i.test(p) ? p : "menu.html";
+}
+if (new URLSearchParams(location.search).get("auto")) {
+  sessionStorage.setItem("socia_session", "1");
+  sessionStorage.setItem("socia_user", "02286");
+  location.replace(next());
 }
 document.getElementById("login").addEventListener("click", () => {
   const uid = document.getElementById("uid").value.trim();

@@ -129,15 +129,41 @@ def find_row(
     *,
     region: Region | None = None,
     occurrence: int | None = None,
+    column: str | Sequence[str] | None = None,
 ) -> tuple[Row | None, MatchResult]:
     """Find the visual row that contains ``anchor``.
 
-    The row is taken from the unscoped screen even when the anchor was found
-    inside a region, so that a row is never truncated by a section boundary
-    that happens to clip its right-hand cells.
+    ``column`` restricts the search to one column of the table — "the row whose
+    日付 cell reads 9/5" rather than "the row containing 9/5 anywhere".  That
+    distinction is what makes a dated row usable in practice: the same date is
+    typically also sitting in a search field, a heading, or a second table, and
+    without the restriction the resolver can only refuse to choose.
+
+    The row itself is taken from the unscoped screen, so it is never truncated
+    by a section boundary that happens to clip its right-hand cells.
     """
+    search = screen
+    if column is not None:
+        header, header_hit = header_row_for(screen, column, region=region)
+        if header is None:
+            return None, header_hit
+        name = normalize(header_hit.box.text) if header_hit.box else ""
+        band = next(
+            (c for c in column_bands(screen, header, region=region)
+             if normalize(c.name) == name),
+            None,
+        )
+        if band is None:
+            return None, header_hit
+        search = Screen.of(
+            b
+            for b in (screen.within(region) if region else screen).boxes
+            if band.holds(b) and b.cy > header.y1
+        )
+        region = None  # already applied
+
     hit = find(
-        screen,
+        search,
         anchor,
         policy=MatchPolicy.for_intent(Intent.LOCATE),
         region=region,
@@ -369,6 +395,7 @@ def cell(
     column: str | Sequence[str],
     region: Region | None = None,
     occurrence: int | None = None,
+    row_column: str | Sequence[str] | None = None,
 ) -> CellResult:
     """Read the cell at the intersection of a row anchor and a column header.
 
@@ -376,7 +403,9 @@ def cell(
     screen ("no error recorded"), and conflating it with "could not find the
     cell" would hide genuine state.
     """
-    row, row_hit = find_row(screen, in_row, region=region, occurrence=occurrence)
+    row, row_hit = find_row(
+        screen, in_row, region=region, occurrence=occurrence, column=row_column
+    )
     if row is None:
         return CellResult(row_hit.status, detail=row_hit)
 

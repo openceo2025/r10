@@ -1,0 +1,298 @@
+"""The command line.
+
+``scan`` is the most important command here even though it does the least: its
+output is what the scenario author pastes into the chat so the model can see
+what is actually on screen instead of guessing at labels.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from r10 import ocr as ocr_module
+from r10.engine import (
+    Runner,
+    ScenarioError,
+    Status,
+    default_ask,
+    default_confirm,
+    flatten,
+    load_scenario,
+    validate,
+)
+from r10.input import Hands
+from r10.layout import section_region
+from r10.screen import Eyes, capture, ensure_dpi_aware
+from r10.types import FULL_SCREEN, Region, Screen
+
+
+def _stdout_utf8() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # pragma: no cover - very old shells
+        pass
+
+
+def _build_eyes(args: argparse.Namespace) -> Eyes:
+    if getattr(args, "replay", None):
+        engine: Any = ocr_module.Replay.from_file(args.replay)
+    else:
+        engine = ocr_module.select(getattr(args, "ocr", None))
+    return Eyes(engine)
+
+
+def _window_region(title: str | None) -> Region | None:
+    if not title:
+        return None
+    from r10 import window as win
+
+    info = win.find_window(title)
+    if info is None:
+        titles = "\n".join(f"    「{w.title}」" for w in win.list_windows()[:15])
+        raise SystemExit(
+            f"ウィンドウ「{title}」が見つかりません。開いているもの:\n{titles}"
+        )
+    return info.region
+
+
+# ---------------------------------------------------------------------------
+# scan
+# ---------------------------------------------------------------------------
+
+
+def render_scan(screen: Screen, region: Region | None = None) -> str:
+    """Group boxes into rows and print them with coordinates.
+
+    Rows rather than a flat list, because the structure is most of the
+    information: a reader can see which labels share a line and therefore which
+    ``in_row`` / ``column`` pairs are available.
+    """
+    view = screen.within(region) if region else screen
+    lines = [
+        f"# r10 scan  —  {len(view.boxes)} 個の文字列 / エンジン {screen.source}",
+        f"# 範囲: {region.label if region else '画面全体'}",
+        "",
+    ]
+    for row in view.rows():
+        lines.append(f"y={row.cy:<5} " + "  |  ".join(f"{b.text} @{b.x},{b.cx}" for b in row))
+    return "\n".join(lines)
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    eyes = _build_eyes(args)
+    region = _window_region(args.window)
+    screen = eyes.look(region)
+    scope: Region | None = region
+    if args.section:
+        found, hit = section_region(screen, args.section, region=region or FULL_SCREEN)
+        if found is None:
+            print(f"節「{args.section}」が見つかりません（{hit.status.value}）")
+            return 2
+        scope = found
+    text = render_scan(screen, scope)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"{args.out} に書き出しました（{len(screen.boxes)} 件）")
+    else:
+        print(text)
+    return 0
+
+
+def cmd_shot(args: argparse.Namespace) -> int:
+    region = _window_region(args.window)
+    frame = capture(region)
+    out = Path(args.out or "r10-shot.png")
+    frame.image.save(out)
+    print(f"{out} ({frame.width}x{frame.height}) を保存しました")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    print("r10 doctor")
+    print(f"  DPI awareness : {ensure_dpi_aware()}")
+
+    try:
+        frame = capture()
+        print(f"  画面取得       : OK  {frame.width}x{frame.height} at {frame.origin}")
+    except Exception as exc:
+        print(f"  画面取得       : NG  {exc}")
+
+    print("  OCR エンジン:")
+    usable_any = False
+    for info in ocr_module.available_engines():
+        mark = "OK " if info.usable else "NG "
+        usable_any = usable_any or info.usable
+        print(f"    {mark}{info.name:8} {info.detail}")
+    if not usable_any:
+        print("    → 使える OCR がありません。日本語では Windows OCR を推奨します")
+
+    try:
+        from r10 import window as win
+
+        windows = win.list_windows()
+        print(f"  ウィンドウ     : {len(windows)} 個")
+        for w in windows[:8]:
+            print(f"      「{w.title}」")
+    except Exception as exc:
+        print(f"  ウィンドウ     : NG  {exc}")
+    return 0 if usable_any else 1
+
+
+# ---------------------------------------------------------------------------
+# run
+# ---------------------------------------------------------------------------
+
+
+def _parse_inputs(pairs: Sequence[str] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for pair in pairs or []:
+        key, sep, value = pair.partition("=")
+        if not sep:
+            raise SystemExit(f"--input は key=value の形です: {pair!r}")
+        out[key.strip()] = value
+    return out
+
+
+_MARK = {
+    Status.OK: "✓",
+    Status.FAILED: "✗",
+    Status.SKIPPED: "·",
+    Status.UNCHECKED: "?",
+}
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    try:
+        scenario = load_scenario(args.scenario)
+        steps = flatten(scenario)
+    except ScenarioError as exc:
+        print(f"✗ {exc}")
+        return 2
+
+    diagnostics = validate(scenario, steps)
+    errors = [d for d in diagnostics if d.severity == "error"]
+    if diagnostics:
+        print("静的チェック:")
+        for d in diagnostics:
+            print(d)
+        print()
+    if errors:
+        print("エラーがあるため実行しません。")
+        return 2
+    if args.check:
+        print("静的チェックのみ実行しました。")
+        return 0
+
+    eyes = _build_eyes(args)
+    hands = Hands(dry=args.dry)
+    runner = Runner(
+        eyes,
+        hands,
+        dry=args.dry,
+        step_mode=args.step,
+        assume_yes=args.yes,
+        confirm=default_confirm,
+        ask=default_ask,
+        log=print,
+        activate_windows=not args.dry,
+    )
+
+    mode = "dry（操作しません）" if args.dry else "実行"
+    print(f"── {scenario.title} [{mode}] ──")
+    result = runner.run(scenario, _parse_inputs(args.input))
+
+    print()
+    print("結果:")
+    for outcome in result.outcomes:
+        mark = _MARK[outcome.status]
+        head = outcome.detail.splitlines()[0] if outcome.detail else ""
+        print(f"  {mark} {outcome.step.label}  {head}")
+
+    if result.outputs:
+        print()
+        print("outputs:")
+        print(json.dumps(result.outputs, ensure_ascii=False, indent=2))
+
+    if args.dry:
+        unchecked = [o for o in result.outcomes if o.status is Status.UNCHECKED]
+        print()
+        print(
+            f"dry 判定: 解決 {sum(1 for o in result.outcomes if o.status is Status.OK)} / "
+            f"未検証 {len(unchecked)} / 全 {len(result.outcomes)}"
+        )
+        print(
+            "  未検証は、クリックしていないため画面がそこまで進んでいないという意味です。"
+        )
+        return 0 if result.ok else 1
+
+    print()
+    print("成功" if result.ok else "失敗")
+    return 0 if result.ok else 1
+
+
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="r10", description="画面の文字を読んで業務システムを操作する"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--ocr", help=f"OCR エンジン ({', '.join(ocr_module.PREFERENCE)})")
+        p.add_argument("--replay", help="記録済み OCR フレーム(JSON)を使う")
+        p.add_argument("--window", help="このウィンドウに範囲を限定する")
+
+    scan = sub.add_parser("scan", help="画面の文字と座標を一覧する")
+    add_common(scan)
+    scan.add_argument("--section", help="この節に限定する")
+    scan.add_argument("--out", help="ファイルに書き出す")
+    scan.set_defaults(func=cmd_scan)
+
+    shot = sub.add_parser("shot", help="スクリーンショットを保存する")
+    shot.add_argument("--window", help="このウィンドウだけ撮る")
+    shot.add_argument("--out", help="保存先 (既定 r10-shot.png)")
+    shot.set_defaults(func=cmd_shot)
+
+    run = sub.add_parser("run", help="シナリオを実行する")
+    add_common(run)
+    run.add_argument("scenario")
+    run.add_argument("--dry", action="store_true", help="操作せず解決可否だけ調べる")
+    run.add_argument("--check", action="store_true", help="静的チェックだけ行う")
+    run.add_argument("--step", action="store_true", help="1 ステップずつ確認する")
+    run.add_argument("--yes", action="store_true", help="confirm を自動承認する")
+    run.add_argument("--input", action="append", help="key=value")
+    run.set_defaults(func=cmd_run)
+
+    doctor = sub.add_parser("doctor", help="環境を自己診断する")
+    doctor.set_defaults(func=cmd_doctor)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _stdout_utf8()
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except ocr_module.OcrUnavailable as exc:
+        print(f"✗ OCR が使えません:\n{exc}")
+        return 3
+    except ScenarioError as exc:
+        print(f"✗ {exc}")
+        return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

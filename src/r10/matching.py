@@ -28,7 +28,7 @@ from enum import Enum
 from typing import Iterable, Sequence
 
 from r10.normalize import confusable, normalize
-from r10.types import Box, Region, Screen
+from r10.types import Box, Region, Screen, fuse
 
 # Substitution cost applied to a known OCR confusion pair, versus 1.0 for an
 # unrelated substitution.  Low enough that 本->木 stays a strong match, high
@@ -96,6 +96,37 @@ def contains_similarity(haystack: str, needle: str) -> float:
         if best >= 1.0:
             break
     return max(whole, best * SUBSTRING_DISCOUNT)
+
+
+# OCR splits a heading wherever it likes: 勤務表（当月） comes back as
+# 「勤務表」 and 「(当月)」 with a gap between them.  No single box then holds
+# the text the author wrote, so consecutive boxes on a line are also considered
+# — but only after a plain box-by-box search has failed.  Doing it always would
+# let a partial fused match ("曜日状態" scoring 0.90 for the needle 状態) sit
+# within the ambiguity margin of the real box and turn a good read into a
+# refusal.
+MAX_FUSED_SPAN = 4
+FUSE_GAP_RATIO = 2.5
+
+
+def fused_candidates(screen: Screen) -> list[Box]:
+    """Single boxes plus every short run of adjacent boxes on a line."""
+    out = list(screen.boxes)
+    for row in screen.rows():
+        boxes = row.boxes
+        if len(boxes) < 2:
+            continue
+        heights = sorted(b.h for b in boxes)
+        limit = max(8, int(heights[len(heights) // 2] * FUSE_GAP_RATIO))
+        for i in range(len(boxes)):
+            for n in range(2, MAX_FUSED_SPAN + 1):
+                if i + n > len(boxes):
+                    break
+                span = boxes[i : i + n]
+                if any(span[k + 1].x - span[k].x1 > limit for k in range(n - 1)):
+                    break
+                out.append(fuse(span))
+    return out
 
 
 class Intent(Enum):
@@ -206,8 +237,13 @@ def find(
     scoped = screen.within(region) if region else screen
 
     best_result: MatchResult | None = None
+    fused: list[Box] | None = None
     for raw in needles:
-        result = _find_one(scoped, raw, policy, region, occurrence)
+        result = _find_one(scoped.boxes, raw, policy, region, occurrence)
+        if result.status is MatchStatus.NOT_FOUND:
+            if fused is None:
+                fused = fused_candidates(scoped)
+            result = _find_one(fused, raw, policy, region, occurrence)
         if result.ok:
             return result
         # Keep the most informative failure to report back to the author.
@@ -218,7 +254,7 @@ def find(
 
 
 def _find_one(
-    screen: Screen,
+    boxes: Sequence[Box],
     needle: str,
     policy: MatchPolicy,
     region: Region | None,
@@ -226,7 +262,7 @@ def _find_one(
 ) -> MatchResult:
     target = normalize(needle)
     scored: list[Candidate] = []
-    for box in screen.boxes:
+    for box in boxes:
         score = contains_similarity(normalize(box.text), target)
         if score > 0.0:
             scored.append(Candidate(box, score))

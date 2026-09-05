@@ -56,13 +56,19 @@ input.key(combo)
 | `normalize.py` | 日本語正規化、OCR 誤読対の定義 | なし |
 | `matching.py` | 曖昧一致、候補吸着、**推測の拒否** | 上記 |
 | `layout.py` | 行・列・セルの解決、節の切り出し | 上記 |
-| `screen.py` / `ocr/` | 画面取得と OCR | mss, RapidOCR/Windows OCR |
+| `variables.py` | `${today:M/D}` などの展開 | なし |
+| `screen.py` / `ocr/` | 画面取得と OCR | mss, winsdk / rapidocr |
 | `input.py` | マウス・キーボード | pyautogui |
+| `window.py` | ウィンドウの前面化と矩形（意図的な Win32 例外） | pywin32 |
 | `engine.py` | シナリオ解釈と実行 | 全部 |
 | `cli.py` | scan / shot / run / doctor | 全部 |
 
-上 4 つ（`types` 〜 `layout`）は**外部依存ゼロ**で、合成データだけでテストできる。
+上 5 つ（`types` 〜 `variables`）は**外部依存ゼロ**で、合成データだけでテストできる。
 実装の判断が集中しているのもここなので、この分離には実利がある。
+
+テスト全体も OCR 抜きで動く。`ocr/replay.py` が実 OCR の出力を記録・再生するので、
+`tests/data/kintai_before.json`（本物の画面を Windows OCR が読んだ結果）に対して
+解決器を回せる。合成データが幾何を、記録データが実際の汚れを受け持つ。
 
 ## corpport（Company Capability Gateway）との関係
 

@@ -188,6 +188,25 @@ class Screen:
         return len(self.boxes)
 
 
+def fuse(run: Sequence[Box]) -> Box:
+    """Combine adjacent boxes into the single box a reader would see.
+
+    Text is joined without a separator because Japanese has no word spacing;
+    the rectangle is the union.
+    """
+    if len(run) == 1:
+        return run[0]
+    x = min(b.x for b in run)
+    y = min(b.y for b in run)
+    x1 = max(b.x1 for b in run)
+    y1 = max(b.y1 for b in run)
+    return Box(
+        "".join(b.text for b in run),
+        x, y, x1 - x, y1 - y,
+        sum(b.conf for b in run) / len(run),
+    )
+
+
 def group_rows(boxes: Sequence[Box], min_ratio: float = 0.5) -> tuple[Row, ...]:
     """Cluster boxes into visual rows using vertical overlap.
 

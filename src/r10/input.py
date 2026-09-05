@@ -1,0 +1,118 @@
+"""Mouse and keyboard — the second of the two files that know about hardware.
+
+When r10 becomes a device, this file is replaced by a USB or Bluetooth HID
+gadget and the scenarios do not change (docs/DECISIONS.md D-003).
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from r10.screen import ensure_dpi_aware
+
+
+class InputError(RuntimeError):
+    """An action could not be performed as written."""
+
+
+# pyautogui pauses after every call by default, which adds up over a long
+# scenario.  r10 does its own waiting through `wait`, so the global pause is
+# small and deliberate.
+DEFAULT_PAUSE = 0.05
+
+
+def _gui() -> Any:
+    ensure_dpi_aware()
+    import pyautogui
+
+    pyautogui.FAILSAFE = True  # slam the pointer into a corner to abort
+    pyautogui.PAUSE = DEFAULT_PAUSE
+    return pyautogui
+
+
+class Hands:
+    """Everything the engine is allowed to do to the machine."""
+
+    def __init__(self, *, dry: bool = False, log=None) -> None:
+        self.dry = dry
+        self.log = log or (lambda *_: None)
+        self.actions: list[tuple[str, Any]] = []
+
+    def _record(self, kind: str, detail: Any) -> None:
+        self.actions.append((kind, detail))
+        self.log(kind, detail)
+
+    # -- pointer ------------------------------------------------------------
+
+    def move(self, x: int, y: int) -> None:
+        self._record("move", (x, y))
+        if not self.dry:
+            _gui().moveTo(x, y)
+
+    def click(self, x: int, y: int, *, clicks: int = 1) -> None:
+        self._record("click", (x, y, clicks))
+        if not self.dry:
+            _gui().click(x, y, clicks=clicks)
+
+    def scroll(self, direction: str = "down", amount: int = 3, at=None) -> None:
+        self._record("scroll", (direction, amount))
+        if self.dry:
+            return
+        gui = _gui()
+        if at is not None:
+            gui.moveTo(at[0], at[1])
+        steps = amount * 120
+        if direction in ("down", "right"):
+            steps = -steps
+        if direction in ("up", "down"):
+            gui.scroll(steps)
+        elif direction in ("left", "right"):
+            gui.hscroll(steps)
+        else:
+            raise InputError(f"scroll の direction が不正です: {direction!r}")
+
+    # -- keyboard -----------------------------------------------------------
+
+    def type_text(self, text: str) -> None:
+        """Type ASCII text.
+
+        Japanese cannot be typed through HID scancodes without driving the IME,
+        so it is refused here with a message that names the fix.  Silently
+        routing it to the clipboard would hide a scenario bug and clobber the
+        operator's clipboard without them asking.
+        """
+        if not text.isascii():
+            raise InputError(
+                f"type では日本語を入力できません: {text!r}\n"
+                "  → paste を使ってください（SPEC.md の動詞表を参照）"
+            )
+        self._record("type", text)
+        if not self.dry:
+            _gui().write(text, interval=0.01)
+
+    def paste(self, text: str) -> None:
+        self._record("paste", text)
+        if self.dry:
+            return
+        import pyperclip
+
+        pyperclip.copy(text)
+        # A short settle before the shortcut: some applications read the
+        # clipboard synchronously and lose a value written microseconds earlier.
+        time.sleep(0.05)
+        _gui().hotkey("ctrl", "v")
+
+    def key(self, combo: str) -> None:
+        self._record("key", combo)
+        if self.dry:
+            return
+        gui = _gui()
+        for chunk in str(combo).split():
+            parts = [p.strip().lower() for p in chunk.split("+") if p.strip()]
+            if not parts:
+                continue
+            if len(parts) == 1:
+                gui.press(parts[0])
+            else:
+                gui.hotkey(*parts)

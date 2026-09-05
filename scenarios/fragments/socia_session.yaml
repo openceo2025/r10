@@ -14,8 +14,11 @@ inputs:
     default: "http://127.0.0.1:8010"
 
 steps:
-  - say: socia を開く
+  # Only open a window when socia is not already on screen: re-launching would
+  # steal focus and could land the run in a second, unexpected window.
+  - say: socia が開いていなければ開く
     launch: "${input.baseUrl}/menu.html"
+    unless_visible: "勤怠管理システム"
 
   - say: socia のウィンドウを前面にする
     window: "socia"
@@ -27,6 +30,9 @@ steps:
       手動でログインしてから続行してください（r10 はパスワードを入力しません）。
     when_visible: "パスワード"
 
+  # Not "メニュー": the window title bar is inside the captured region, so the
+  # page title appears twice and the runner rightly refuses to choose. Wait for
+  # something that only exists in the menu body.
   - say: メニューが表示されていることを確認する
-    wait: "メニュー"
+    wait: "有給申請"
     timeout: 30

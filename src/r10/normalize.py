@@ -60,9 +60,20 @@ _CONFUSABLE_GROUPS: tuple[str, ...] = (
     "貝目",
     "問間",
     "陣障",
+    # observed on a real 12px screen capture with Windows OCR:
+    #   月間時間外 -> 月問時問外 / 管理集計 -> 管理隼計 / 未処理 -> 禾処埋・床処理
+    "集隼",
+    "未禾床",
+    "理埋",
+    "働動",
+    "確碓",
+    "状犬",
     # katakana / kanji / latin homoglyphs
     "口ロ0oO〇",
     "工エ",
+    "エェ",
+    "ツシ",
+    "ソン",
     "八ハ",
     "二ニ2",
     "夕タ",
