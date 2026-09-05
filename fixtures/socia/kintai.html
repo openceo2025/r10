@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>勤務表 - socia</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="appbar">socia 勤怠管理システム<span class="who" id="who"></span></div>
+
+<!-- Section 1 exists to make the page hard in the same way the real one is:
+     it repeats column names, contains dates, and forces scenarios to scope
+     their locators to a section. -->
+<div class="section">管理集計一覧</div>
+<div class="pad">
+<table class="grid">
+  <tr>
+    <th>社員番号</th><th>氏名</th><th>月間時間外</th><th>年間時間外</th>
+    <th>特別条項回数</th><th>健康管理時間</th>
+  </tr>
+  <tr>
+    <td>02286</td><td>エフエム一郎</td>
+    <td>43:33/45:00 <span class="bar yellow" style="width:120px"></span></td>
+    <td>93:05/360:00 <span class="bar blue" style="width:40px"></span></td>
+    <td>1/6</td><td>00:00/80:00</td>
+  </tr>
+  <tr>
+    <td>02287</td><td>エフエム二郎</td><td>00:00/45:00</td><td>00:00/360:00</td>
+    <td>0/6</td><td>00:00/80:00</td>
+  </tr>
+  <tr>
+    <td>02290</td><td>エフエム三郎</td>
+    <td>21:00/45:00 <span class="bar blue" style="width:60px"></span></td>
+    <td>27:25/360:00 <span class="bar blue" style="width:12px"></span></td>
+    <td>0/6</td><td>00:00/80:00</td>
+  </tr>
+</table>
+</div>
+
+<div class="section">勤務表（当月）</div>
+<div class="pad">
+  <div class="toolbar">
+    <label for="target">対象日</label><input type="text" id="target" autocomplete="off">
+    <!-- 月次確定 sits next to 日次計算 on purpose: two buttons whose labels
+         share three of four characters is exactly the near-miss that a
+         matcher has to get right, and getting it wrong is destructive. -->
+    <button id="daily">日次計算</button>
+    <button id="monthly">月次確定</button>
+    <button id="reset">やり直し</button>
+  </div>
+  <div id="message"></div>
+  <table class="grid" id="calendar">
+    <tr>
+      <th>日付</th><th>曜日</th><th>状態</th><th>出勤</th><th>退勤</th>
+      <th>実働</th><th>時間外</th>
+    </tr>
+  </table>
+</div>
+
+<div class="section">勤務表エラー一覧（本人）</div>
+<div class="pad">
+<table class="grid">
+  <tr><th>勤務日（前月）</th><th>エラー内容</th></tr>
+  <tr><td>8/12</td><td>退勤打刻なし</td></tr>
+</table>
+</div>
+
+<script>
+const DOW = ["日", "月", "火", "水", "木", "金", "土"];
+const STATUS_INITIAL = "未処理";
+const STATUS_DONE = "本確";
+
+function pad2(n) { return String(n).padStart(2, "0"); }
+
+function buildCalendar() {
+  const table = document.getElementById("calendar");
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const days = new Date(year, month + 1, 0).getDate();
+  // ?today=N pins "today" so a scenario can be exercised on a weekday
+  // regardless of when the test actually runs.
+  const forced = Number(new URLSearchParams(location.search).get("today"));
+  const today = forced >= 1 && forced <= days ? forced : now.getDate();
+
+  for (let d = 1; d <= days; d++) {
+    const date = new Date(year, month, d);
+    const dow = date.getDay();
+    const weekend = dow === 0 || dow === 6;
+    const worked = d <= today && !weekend;
+    const tr = document.createElement("tr");
+    if (d === today) tr.className = "today";
+    tr.dataset.day = String(d);
+    // Every row carries a status, weekends included: the daily calculation
+    // has to be runnable on any calendar day, and a blank status would make
+    // the read ambiguous rather than simply "not yet processed".
+    const cells = [
+      (month + 1) + "/" + d,
+      DOW[dow],
+      d < today ? STATUS_DONE : STATUS_INITIAL,
+      worked ? "09:00" : "",
+      worked ? (d % 3 === 0 ? "19:30" : "18:15") : "",
+      worked ? (d % 3 === 0 ? "9:30" : "8:15") : "",
+      worked && d % 3 === 0 ? "1:30" : ""
+    ];
+    for (const value of cells) {
+      const td = document.createElement("td");
+      td.textContent = value;
+      tr.appendChild(td);
+    }
+    table.appendChild(tr);
+  }
+}
+
+function rowForLabel(label) {
+  const wanted = String(label).replace(/\s|　/g, "");
+  for (const tr of document.querySelectorAll("#calendar tr[data-day]")) {
+    const shown = tr.cells[0].textContent.trim();
+    if (shown === wanted) return tr;
+    // Accept 2026/09/05 and 09/05 as well as the displayed 9/5.
+    const [m, d] = shown.split("/").map(Number);
+    const norm = wanted.replace(/^\d{4}[\/\-]/, "").split(/[\/\-]/).map(Number);
+    if (norm.length === 2 && norm[0] === m && norm[1] === d) return tr;
+  }
+  return null;
+}
+
+function setMessage(text, kind) {
+  const el = document.getElementById("message");
+  el.textContent = text;
+  el.className = kind || "";
+}
+
+document.getElementById("daily").addEventListener("click", () => {
+  const label = document.getElementById("target").value.trim();
+  if (!label) { setMessage("対象日を入力してください", "err"); return; }
+  const row = rowForLabel(label);
+  if (!row) { setMessage("対象日が勤務表にありません", "err"); return; }
+  setMessage("計算中です。しばらくお待ちください", "busy");
+  // A real system takes a moment; the scenario has to wait rather than assume.
+  setTimeout(() => {
+    row.cells[2].textContent = STATUS_DONE;
+    setMessage("計算が完了しました", "ok");
+  }, 900);
+});
+
+document.getElementById("monthly").addEventListener("click", () => {
+  setMessage("月次確定は締め日以降に実行してください", "err");
+});
+
+document.getElementById("reset").addEventListener("click", () => {
+  location.reload();
+});
+
+if (sessionStorage.getItem("socia_session") !== "1") {
+  location.replace("login.html?next=kintai.html");
+} else {
+  document.getElementById("who").textContent =
+    (sessionStorage.getItem("socia_user") || "") + " さん";
+  buildCalendar();
+}
+</script>
+</body>
+</html>

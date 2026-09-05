@@ -1,0 +1,97 @@
+/* Deliberately imitates a dense Japanese enterprise web system: small type,
+   grey section bars, thin table borders, centred headers over left-aligned
+   data.  Making the fixture *easy* to read would validate the engine against a
+   screen that does not exist. */
+body {
+  font-family: "Meiryo UI", "Meiryo", "MS PGothic", sans-serif;
+  font-size: 12px;
+  color: #000;
+  background: #fff;
+  margin: 0;
+  padding: 0 0 40px;
+}
+
+.appbar {
+  background: #22558a;
+  color: #fff;
+  font-size: 13px;
+  font-weight: bold;
+  padding: 6px 12px;
+}
+.appbar .who { float: right; font-weight: normal; font-size: 11px; }
+
+.section {
+  background: #6e6e6e;
+  color: #fff;
+  font-size: 13px;
+  font-weight: bold;
+  padding: 5px 10px;
+  margin: 10px 0 0;
+}
+
+.pad { padding: 6px 10px; }
+
+table.grid { border-collapse: collapse; margin: 0; }
+table.grid th {
+  background: #e4e4e4;
+  border: 1px solid #9a9a9a;
+  font-weight: normal;
+  text-align: center;   /* headers are centred ... */
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+table.grid td {
+  background: #fff;
+  border: 1px solid #9a9a9a;
+  text-align: left;     /* ... while values are left aligned */
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+table.grid tr.today td { background: #fffbe6; }
+
+.bar { display: inline-block; height: 12px; vertical-align: middle; }
+.bar.blue { background: #1e90ff; }
+.bar.yellow { background: #ffff00; }
+
+.linknum { color: #0000cc; font-weight: bold; }
+
+.toolbar { padding: 8px 10px; background: #f2f2f2; border: 1px solid #cfcfcf; }
+.toolbar label { margin-right: 6px; }
+.toolbar input[type="text"] {
+  font-family: inherit;
+  font-size: 12px;
+  width: 110px;
+  padding: 2px 4px;
+  border: 1px solid #7a7a7a;
+}
+.toolbar button {
+  font-family: inherit;
+  font-size: 12px;
+  padding: 3px 12px;
+  margin-left: 6px;
+  border: 1px solid #7a7a7a;
+  background: #ededed;
+}
+.toolbar button:hover { background: #dcdcdc; }
+
+#message { padding: 6px 10px; font-weight: bold; min-height: 18px; }
+#message.ok { color: #006400; }
+#message.busy { color: #8a6d00; }
+#message.err { color: #a00; }
+
+.loginbox {
+  width: 320px;
+  margin: 80px auto;
+  border: 1px solid #9a9a9a;
+  padding: 18px 22px;
+}
+.loginbox h1 { font-size: 16px; margin: 0 0 14px; }
+.loginbox div { margin-bottom: 8px; }
+.loginbox input {
+  font-family: inherit;
+  font-size: 12px;
+  width: 160px;
+  padding: 3px 4px;
+  border: 1px solid #7a7a7a;
+}
+.menu a { display: block; margin: 6px 0; color: #0000cc; }

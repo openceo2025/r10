@@ -1,0 +1,32 @@
+name: socia.session.ensure
+title: socia のログイン状態を確かめる
+description: |
+  socia を開き、ログイン済みであることを確かめる。
+  未ログインなら停止して人にログインしてもらう。
+  r10 は資格情報を入力しない（docs/DECISIONS.md D-008）。
+
+  これが「共有ピース」の実体。socia のログイン画面が変わったら、
+  このファイルを 1 つ直せば、これを uses する全シナリオに効く。
+
+inputs:
+  baseUrl:
+    type: string
+    default: "http://127.0.0.1:8010"
+
+steps:
+  - say: socia を開く
+    launch: "${input.baseUrl}/menu.html"
+
+  - say: socia のウィンドウを前面にする
+    window: "socia"
+    timeout: 20
+
+  - say: ログイン画面が出ていたら、人にログインしてもらう
+    confirm: |
+      socia のログイン画面が表示されています。
+      手動でログインしてから続行してください（r10 はパスワードを入力しません）。
+    when_visible: "パスワード"
+
+  - say: メニューが表示されていることを確認する
+    wait: "メニュー"
+    timeout: 30

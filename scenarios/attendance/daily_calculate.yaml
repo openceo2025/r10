@@ -1,0 +1,77 @@
+name: attendance.daily.calculate
+title: 勤怠 日次処理
+description: |
+  対象日の勤怠を日次計算し、勤務表の当日行の状態が「本確」になったことを
+  確認する。「ボタンを押した」ではなく「状態が本確になった」が成功の証拠。
+
+  【叩き台】本物の socia を見ずに書いている。fixtures/socia のモックに対して
+  書いてあるので、実機では表記・節名・待ち文字を必ず直すこと。
+  手順は `r10 run --dry` → `r10 scan` の出力を ChatGPT に貼る → 修正。
+
+inputs:
+  targetDate:
+    type: date
+    default: "${today}"
+
+outputs:
+  status:
+  workedMinutes:
+
+options:
+  window: "socia"
+
+steps:
+  - say: socia にログイン済みであることを確かめる
+    uses: fragments/socia_session.yaml
+
+  - say: 勤務表を開く
+    click: "勤務表"
+
+  - say: 勤務表が表示されるまで待つ
+    wait: "勤務表（当月）"
+    timeout: 20
+
+  - say: 対象日の欄をクリックする
+    click_near:
+      text: "対象日"
+      side: right
+
+  - say: 欄の中身を選択して消す
+    key: "ctrl+a"
+
+  - say: 対象日を入力する
+    type: "${input.targetDate:M/D}"
+
+  # 隣に「月次確定」という紛らわしいボタンがある。節で絞ることで、
+  # 4 文字中 3 文字が同じボタンを取り違える余地を消す。
+  - say: 日次計算を実行する
+    click: "日次計算"
+    in_section: "勤務表（当月）"
+
+  - say: 処理中の表示が消えるまで待つ
+    wait_gone: "計算中"
+    timeout: 60
+    optional: true
+
+  - say: 完了メッセージを待つ
+    wait: "計算が完了しました"
+    timeout: 60
+
+  # 同じ日付が「勤務表エラー一覧」にも現れるため、in_section が無いと
+  # ランナーは行を特定できずに停止する（docs/SPEC.md 5.1）。
+  - say: 当日行の状態と実働時間を読む
+    read:
+      status:
+        in_row: ["${input.targetDate:M/D}", "${input.targetDate:MM/DD}"]
+        column: "状態"
+        in_section: "勤務表（当月）"
+        expect: [未処理, 仮確, 本確]
+      workedMinutes:
+        in_row: ["${input.targetDate:M/D}", "${input.targetDate:MM/DD}"]
+        column: "実働"
+        in_section: "勤務表（当月）"
+        as: duration
+
+  - say: 状態が本確になったことを確認する
+    verify:
+      status: "本確"

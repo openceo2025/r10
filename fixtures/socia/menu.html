@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>メニュー - socia</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="appbar">socia 勤怠管理システム<span class="who" id="who"></span></div>
+<div class="section">メニュー</div>
+<div class="pad menu">
+  <a href="kintai.html">勤務表</a>
+  <a href="kyuka.html">有給申請</a>
+  <a href="kintai.html">管理集計一覧</a>
+</div>
+<div class="section">最終承認されていない申請書</div>
+<div class="pad">
+<table class="grid">
+  <tr><th>自分の申請書</th><th>申請中</th><th>途中承認</th></tr>
+  <tr><td>時間外勤務申請(残業)</td><td class="linknum">1</td><td class="linknum">0</td></tr>
+</table>
+</div>
+<script>
+if (sessionStorage.getItem("socia_session") !== "1") {
+  location.replace("login.html?next=menu.html");
+} else {
+  document.getElementById("who").textContent =
+    (sessionStorage.getItem("socia_user") || "") + " さん";
+}
+</script>
+</body>
+</html>

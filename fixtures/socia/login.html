@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ログイン - socia</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="appbar">socia 勤怠管理システム</div>
+<div class="loginbox">
+  <h1>ログイン</h1>
+  <div><label for="uid">社員番号</label></div>
+  <div><input type="text" id="uid" autocomplete="off"></div>
+  <div><label for="pw">パスワード</label></div>
+  <div><input type="password" id="pw" autocomplete="off"></div>
+  <div><button id="login">ログイン</button></div>
+  <div id="message"></div>
+</div>
+<script>
+// The fixture accepts anything.  r10 never types credentials: the session
+// fragment stops and asks a human when the login screen is showing, and this
+// page exists so that behaviour can be exercised without a real system.
+function next() {
+  const p = new URLSearchParams(location.search).get("next");
+  return p && /^[a-z0-9_.-]+\.html$/i.test(p) ? p : "menu.html";
+}
+document.getElementById("login").addEventListener("click", () => {
+  const uid = document.getElementById("uid").value.trim();
+  if (!uid) {
+    const el = document.getElementById("message");
+    el.textContent = "社員番号を入力してください";
+    el.className = "err";
+    return;
+  }
+  sessionStorage.setItem("socia_session", "1");
+  sessionStorage.setItem("socia_user", uid);
+  location.replace(next());
+});
+</script>
+</body>
+</html>
