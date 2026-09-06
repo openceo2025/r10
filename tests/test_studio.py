@@ -137,3 +137,133 @@ def test_report_contains_the_program_and_its_elements(workspace: Workspace):
     assert "socia.session.ensure" in text
     # 呼ばれた実行要素の中身そのものが入っていること
     assert "steps:" in text
+
+
+# --- 予定と順序をファイルに書き戻す ----------------------------------------
+
+
+def a_program(tmp_path: Path, name: str, body: str = "") -> Path:
+    path = tmp_path / f"{name}.r10"
+    path.write_text(
+        f'"""{name}\n\n説明。\n\n@schedule 毎日 09:00\n"""\n\n{body}',
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_write_meta_replaces_in_place(tmp_path: Path):
+    from r10.studio.model import write_meta
+
+    path = a_program(tmp_path, "試し", "socia.session.ensure()\n")
+    write_meta(path, "schedule", "毎週 水 08:15")
+    program = parse_program(path, tmp_path)
+    assert program.schedule.raw == "毎週 水 08:15"
+    assert program.schedule.weekday == 2
+    # 本文はそのまま
+    assert "socia.session.ensure()" in path.read_text(encoding="utf-8")
+
+
+def test_write_meta_adds_a_key_that_was_not_there(tmp_path: Path):
+    from r10.studio.model import write_meta
+
+    path = a_program(tmp_path, "試し")
+    write_meta(path, "order", "30")
+    assert parse_program(path, tmp_path).order == 30
+    # 既存の @行 の並びに入る
+    text = path.read_text(encoding="utf-8")
+    assert text.index("@schedule") < text.index("@order")
+
+
+def test_write_meta_can_remove(tmp_path: Path):
+    from r10.studio.model import DEFAULT_ORDER, write_meta
+
+    path = a_program(tmp_path, "試し")
+    write_meta(path, "order", "30")
+    write_meta(path, "order", None)
+    assert parse_program(path, tmp_path).order == DEFAULT_ORDER
+
+
+def test_write_meta_creates_a_docstring_when_there_is_none(tmp_path: Path):
+    from r10.studio.model import write_meta
+
+    path = tmp_path / "素.r10"
+    path.write_text("socia.session.ensure()\n", encoding="utf-8")
+    write_meta(path, "schedule", "毎日 07:00")
+    program = parse_program(path, tmp_path)
+    assert program.schedule.raw == "毎日 07:00"
+    assert program.calls == ["socia.session.ensure"]
+
+
+# --- 同時刻の並び替え -------------------------------------------------------
+
+
+def three_at_nine(tmp_path: Path) -> list:
+    from r10.studio.model import parse_program
+
+    return [parse_program(a_program(tmp_path, name), tmp_path)
+            for name in ("あ", "い", "う")]
+
+
+def test_same_time_programs_start_in_name_order(tmp_path: Path):
+    programs = three_at_nine(tmp_path)
+    from r10.studio.model import sort_key
+
+    assert [p.name for p in sorted(programs, key=sort_key)] == ["あ", "い", "う"]
+
+
+def test_moving_one_up_swaps_it_with_its_neighbour(tmp_path: Path):
+    from r10.studio.model import parse_program, reorder, sort_key
+
+    programs = three_at_nine(tmp_path)
+    moving = next(p for p in programs if p.name == "う")
+    assert reorder(programs, moving, -1)
+
+    reloaded = [parse_program(p.path, tmp_path) for p in programs]
+    assert [p.name for p in sorted(reloaded, key=sort_key)] == ["あ", "う", "い"]
+
+
+def test_the_order_is_written_into_the_file_so_it_holds_for_every_day(tmp_path: Path):
+    """順序はプログラムの属性。日ごとに違う順序は持てない、という設計。"""
+    from r10.studio.model import reorder
+
+    programs = three_at_nine(tmp_path)
+    reorder(programs, programs[2], -1)
+    for program in programs:
+        assert "@order" in program.path.read_text(encoding="utf-8")
+
+
+def test_moving_past_the_end_does_nothing(tmp_path: Path):
+    from r10.studio.model import reorder
+
+    programs = three_at_nine(tmp_path)
+    first = sorted(programs, key=lambda p: p.name)[0]
+    assert not reorder(programs, first, -1)
+
+
+def test_reordering_ignores_programs_at_a_different_time(tmp_path: Path):
+    """▲▼ が意味を持つのは同じ時刻の組の中だけ。"""
+    from r10.studio.model import parse_program, reorder
+
+    early = tmp_path / "早.r10"
+    early.write_text('"""早\n\n@schedule 毎日 07:00\n"""\n', encoding="utf-8")
+    programs = three_at_nine(tmp_path) + [parse_program(early, tmp_path)]
+    moving = next(p for p in programs if p.name == "う")
+    assert reorder(programs, moving, -1)
+    assert "@order" not in early.read_text(encoding="utf-8")
+
+
+def test_due_on_returns_time_then_order(tmp_path: Path):
+    from r10.studio.model import Workspace, reorder
+
+    (tmp_path / "programs" / "d").mkdir(parents=True)
+    for name, schedule in (("朝", "毎日 07:00"), ("あ", "毎日 09:00"),
+                           ("い", "毎日 09:00")):
+        (tmp_path / "programs" / "d" / f"{name}.r10").write_text(
+            f'"""{name}\n\n@schedule {schedule}\n"""\n', encoding="utf-8")
+    workspace = Workspace.load(tmp_path)
+    assert [p.name for p in workspace.due_on(date(2026, 9, 6))] == ["朝", "あ", "い"]
+
+    moving = next(p for p in workspace.programs if p.name == "い")
+    reorder(workspace.programs, moving, -1)
+    workspace.reload()
+    assert [p.name for p in workspace.due_on(date(2026, 9, 6))] == ["朝", "い", "あ"]

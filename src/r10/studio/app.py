@@ -34,6 +34,8 @@ from r10.studio.model import (
     Program,
     Workspace,
     agenda,
+    reorder,
+    write_meta,
 )
 from r10.studio.overlay import Overlay
 
@@ -559,7 +561,11 @@ class TreeView(tk.Frame):
 
 
 class AgendaView(tk.Frame):
-    """日付が土日込みで連続に並ぶ表。セクションで畳まないのが要点。"""
+    """日付が土日込みで連続に並ぶ表。
+
+    その日に走るものは日付ラベルの**下に縦に**積む。横に並べると数が増えた
+    ときに画面からはみ出し、目が左右に振られる。
+    """
 
     BACK = 3
     AHEAD = 24
@@ -572,7 +578,8 @@ class AgendaView(tk.Frame):
         tk.Label(head, text="予定", bg=BG, fg=INK,
                  font=("Meiryo UI", 17, "bold")).pack(side="left")
         button(head, "再読み込み", self.refresh).pack(side="right")
-        tk.Label(self, text="時間になったら実行を促す。無人では動かさない。",
+        tk.Label(self, text="時間になったら実行を促す。無人では動かさない。"
+                           "　▲▼ は同じ時刻に走るものの順番で、全ての日に効く。",
                  bg=BG, fg=SUB, font=UI_SMALL).pack(anchor="w", padx=20,
                                                     pady=(0, 8))
         self.scroller = Scroller(self)
@@ -591,46 +598,80 @@ class AgendaView(tk.Frame):
     def _day(self, parent, when: date, due: list[Program], today: date) -> None:
         is_today = when == today
         weekend = when.weekday() >= 5
-        row = tk.Frame(parent, bg="#eaf1fb" if is_today else BG)
-        row.pack(fill="x", pady=1)
+        block = tk.Frame(parent, bg=BG)
+        block.pack(fill="x", pady=(6, 0))
 
-        label = tk.Frame(row, bg=row["bg"], width=110)
-        label.pack(side="left", fill="y")
-        label.pack_propagate(False)
-        tk.Label(label, text=f"{when.month}/{when.day}", bg=row["bg"],
-                 fg=WEEKEND if weekend else INK,
-                 font=("Meiryo UI", 12, "bold") if is_today else ("Meiryo UI", 11),
-                 anchor="w").pack(side="left", padx=(6, 4))
-        tk.Label(label, text=WEEKDAYS[when.weekday()], bg=row["bg"],
-                 fg=WEEKEND if weekend else SUB, font=UI_SMALL).pack(side="left")
+        header = tk.Frame(block, bg="#dce8fb" if is_today else "#e9ebef")
+        header.pack(fill="x")
+        tk.Label(header, text=f"{when.month}/{when.day}",
+                 bg=header["bg"], fg=WEEKEND if weekend else INK,
+                 font=("Meiryo UI", 12, "bold")).pack(side="left", padx=(10, 5),
+                                                      pady=3)
+        tk.Label(header, text=WEEKDAYS[when.weekday()], bg=header["bg"],
+                 fg=WEEKEND if weekend else SUB,
+                 font=("Meiryo UI", 10)).pack(side="left")
+        if is_today:
+            tk.Label(header, text="　今日", bg=header["bg"], fg=ACCENT,
+                     font=("Meiryo UI", 9, "bold")).pack(side="left")
+        if due:
+            tk.Label(header, text=f"　{len(due)} 件", bg=header["bg"], fg=SUB,
+                     font=("Meiryo UI", 9)).pack(side="left")
 
-        holder = tk.Frame(row, bg=row["bg"])
-        holder.pack(side="left", fill="x", expand=True, pady=3)
         if not due:
-            tk.Label(holder, text="—", bg=row["bg"], fg="#c3c8d0",
-                     font=UI_SMALL, anchor="w").pack(fill="x")
+            tk.Label(block, text="　—", bg=BG, fg="#c3c8d0", font=UI_SMALL,
+                     anchor="w").pack(fill="x", padx=10, pady=2)
             return
-        for program in due:
-            card = tk.Frame(holder, bg=CARD, highlightbackground=LINE,
-                            highlightthickness=1)
-            card.pack(side="left", padx=(0, 6), pady=1)
-            past = when < today
-            mark, colour = ("✓", OKC) if past else ("·", SUB)
-            if past and program.name == "月次締め":
-                mark, colour = "✗", BAD
-            tk.Label(card, text=f"{mark} {program.name}", bg=CARD, fg=colour,
-                     font=UI_SMALL).pack(side="left", padx=(8, 4), pady=4)
-            tk.Label(card, text=program.schedule.time or "", bg=CARD, fg=SUB,
-                     font=("Meiryo UI", 8)).pack(side="left", padx=(0, 4))
-            tk.Button(card, text="▶", font=("Meiryo UI", 8), bg=CARD, fg=ACCENT,
-                      bd=0, padx=4, cursor="hand2",
-                      command=lambda p=program: self.app.start_run([p])
-                      ).pack(side="left")
-            tk.Button(card, text="編集", font=("Meiryo UI", 8), bg=CARD,
-                      fg=SUB, bd=0, padx=6, cursor="hand2",
-                      command=lambda p=program: open_editor(
-                          self, p.path, self.app.workspace)
-                      ).pack(side="left", padx=(0, 6))
+
+        for index, program in enumerate(due):
+            self._row(block, program, due, index, when, today)
+
+    def _row(self, parent, program: Program, due: list[Program], index: int,
+             when: date, today: date) -> None:
+        card = tk.Frame(parent, bg=CARD, highlightbackground=LINE,
+                        highlightthickness=1)
+        card.pack(fill="x", padx=(16, 0), pady=1)
+
+        past = when < today
+        mark, colour = ("●", OKC) if past else ("○", "#c3c8d0")
+        if past and program.name == "月次締め":
+            mark, colour = "●", BAD
+        tk.Label(card, text=mark, bg=CARD, fg=colour, font=UI,
+                 width=2).pack(side="left", padx=(8, 2), pady=5)
+        tk.Label(card, text=program.name, bg=CARD, fg=INK,
+                 font=UI).pack(side="left")
+        tk.Label(card, text=f"　{program.domain}", bg=CARD, fg=SUB,
+                 font=UI_SMALL).pack(side="left")
+
+        # 右から詰める。時刻は押すと予定ダイアログが出る（唯一の導線）
+        button(card, "編集", lambda p=program: open_editor(
+            self, p.path, self.app.workspace)).pack(side="right", padx=(2, 8))
+        button(card, "▶ 実行",
+               lambda p=program: self.app.start_run([p])).pack(side="right",
+                                                               padx=2)
+
+        arrows = tk.Frame(card, bg=CARD)
+        arrows.pack(side="right", padx=(6, 6))
+        siblings = [p for p in due if p.schedule.time == program.schedule.time]
+        position = siblings.index(program)
+        for text, delta, enabled in (("▲", -1, position > 0),
+                                     ("▼", 1, position < len(siblings) - 1)):
+            widget = tk.Button(
+                arrows, text=text, font=("Meiryo UI", 8),
+                bg=CARD, fg=INK if enabled else "#d3d7dd", bd=0, padx=4,
+                cursor="hand2" if enabled else "arrow",
+                command=(lambda p=program, d=delta, s=due: self._move(p, d, s))
+                if enabled else (lambda: None))
+            widget.pack(side="left")
+
+        clock = tk.Label(card, text=program.schedule.time or "時刻なし",
+                         bg=CARD, fg=ACCENT, font=UI_SMALL, cursor="hand2")
+        clock.pack(side="right", padx=(6, 2))
+        clock.bind("<Button-1>",
+                   lambda _e, p=program: self.app.open_schedule(p))
+
+    def _move(self, program: Program, delta: int, shown: list[Program]) -> None:
+        if reorder(shown, program, delta):
+            self.app.refresh_all()
 
 
 # ---------------------------------------------------------------------------
@@ -749,7 +790,7 @@ class HistoryView(tk.Frame):
     def refresh(self) -> None:
         self.table.delete(*self.table.get_children())
         for index, record in enumerate(self.app.runs):
-            mark = "✓" if record.status == "ok" else "✗"
+            mark = "●" if record.status == "ok" else "●"
             self.table.insert("", "end", iid=str(index),
                               text=f"  {mark} {record.program}",
                               values=(record.when, record.took, record.summary))
@@ -802,8 +843,105 @@ class ReportWindow(tk.Toplevel):
 # ---------------------------------------------------------------------------
 
 
-TABS = [("業務", "business"), ("システム", "system"), ("予定", "agenda"),
+TABS = [("業務", "business"), ("予定", "agenda"), ("システム", "system"),
         ("要対応", "issues"), ("履歴", "history")]
+
+
+class ScheduleDialog(tk.Toplevel):
+    """予定を決めて、プログラムのファイルに書き戻す。
+
+    導線は予定タブの時刻をクリックすること。設定の置き場は索引ではなく
+    ``.r10`` の docstring なので、フォルダごとコピーすれば予定も付いてくる。
+    """
+
+    KINDS = (("毎日", "毎日"), ("毎週", "毎週"), ("毎月", "毎月"),
+             ("手動", "予定なし（手動で実行）"))
+
+    def __init__(self, parent, program: Program, on_save):
+        super().__init__(parent)
+        self.program = program
+        self.on_save = on_save
+        self.title("予定")
+        self.configure(bg=BG)
+        self.geometry("420x400")
+        self.transient(parent)
+
+        tk.Label(self, text=program.title, bg=BG, fg=INK,
+                 font=("Meiryo UI", 14, "bold")).pack(anchor="w", padx=22,
+                                                      pady=(18, 2))
+        tk.Label(self, text=str(program.path.name), bg=BG, fg=SUB,
+                 font=UI_SMALL).pack(anchor="w", padx=22, pady=(0, 14))
+
+        schedule = program.schedule
+        self.kind = tk.StringVar(value=schedule.kind)
+        for value, label in self.KINDS:
+            tk.Radiobutton(self, text=label, value=value, variable=self.kind,
+                           bg=BG, fg=INK, activebackground=BG, anchor="w",
+                           font=UI, command=self._toggle).pack(fill="x",
+                                                               padx=24, pady=1)
+
+        self.extra = tk.Frame(self, bg=BG)
+        self.extra.pack(fill="x", padx=24, pady=(10, 0))
+
+        self.weekday = tk.StringVar(
+            value=WEEKDAYS[schedule.weekday] if schedule.weekday is not None
+            else "月")
+        self.day = tk.StringVar(
+            value="末日" if schedule.day == -1
+            else (str(schedule.day) if schedule.day else "1"))
+        self.time = tk.StringVar(value=schedule.time or "09:00")
+
+        row = tk.Frame(self, bg=BG)
+        row.pack(anchor="w", padx=24, pady=(12, 0))
+        tk.Label(row, text="時刻", bg=BG, fg=SUB, font=UI_SMALL,
+                 width=6, anchor="w").pack(side="left")
+        tk.Entry(row, textvariable=self.time, width=8, font=UI).pack(side="left")
+
+        tk.Label(self, text="時間になったら実行を促す通知を出す。"
+                           "無人では動かさない。",
+                 bg=BG, fg=SUB, font=("Meiryo UI", 8), justify="left",
+                 wraplength=360).pack(anchor="w", padx=24, pady=(16, 0))
+
+        buttons = tk.Frame(self, bg=BG)
+        buttons.pack(anchor="e", padx=20, pady=18)
+        button(buttons, "キャンセル", self.destroy).pack(side="left", padx=4)
+        button(buttons, "保存", self._save, primary=True).pack(side="left")
+        self._toggle()
+
+    def _toggle(self) -> None:
+        for child in self.extra.winfo_children():
+            child.destroy()
+        kind = self.kind.get()
+        if kind == "毎週":
+            tk.Label(self.extra, text="曜日", bg=BG, fg=SUB, font=UI_SMALL,
+                     width=6, anchor="w").pack(side="left")
+            for label in WEEKDAYS:
+                tk.Radiobutton(self.extra, text=label, value=label,
+                               variable=self.weekday, bg=BG, fg=INK,
+                               activebackground=BG, font=UI_SMALL).pack(
+                    side="left")
+        elif kind == "毎月":
+            tk.Label(self.extra, text="日", bg=BG, fg=SUB, font=UI_SMALL,
+                     width=6, anchor="w").pack(side="left")
+            tk.Entry(self.extra, textvariable=self.day, width=8,
+                     font=UI).pack(side="left")
+            tk.Label(self.extra, text="　1〜31 または 末日", bg=BG, fg=SUB,
+                     font=("Meiryo UI", 8)).pack(side="left")
+
+    def _save(self) -> None:
+        kind = self.kind.get()
+        clock = self.time.get().strip()
+        if kind == "手動":
+            raw = "手動"
+        elif kind == "毎日":
+            raw = f"毎日 {clock}".strip()
+        elif kind == "毎週":
+            raw = f"毎週 {self.weekday.get()} {clock}".strip()
+        else:
+            raw = f"毎月 {self.day.get()} {clock}".strip()
+        write_meta(self.program.path, "schedule", raw)
+        self.destroy()
+        self.on_save()
 
 
 class Studio(tk.Tk):
@@ -897,6 +1035,9 @@ class Studio(tk.Tk):
         self.views["issues"].refresh()
         self.views["history"].refresh()
         self._badge()
+
+    def open_schedule(self, program: Program) -> None:
+        ScheduleDialog(self, program, self.refresh_all)
 
     def open_element(self, address: str) -> None:
         element = self.workspace.element(address)

@@ -20,6 +20,10 @@ from pathlib import Path
 from typing import Iterable
 
 PROGRAM_SUFFIX = ".r10"
+# 同じ時刻に走るものの順番。小さいほど先。同値なら名前順。
+# 日ごとに違う順序は持てない — 順序はプログラムの属性であって日の属性ではない、
+# という設計判断。ある日は A→B、別の日は B→A、という状態を作らせない。
+DEFAULT_ORDER = 100
 ELEMENT_FILE = "element.yaml"
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
 LINK_SUFFIX = ".lnk"
@@ -108,6 +112,7 @@ class Program:
     schedule: Schedule = field(default_factory=Schedule)
     inputs: list[str] = field(default_factory=list)
     limit: int = 100
+    order: int = DEFAULT_ORDER
     calls: list[str] = field(default_factory=list)
     is_link: bool = False
     target: Path | None = None
@@ -162,6 +167,11 @@ def parse_program(path: Path, root: Path) -> Program:
             elif key == "limit":
                 try:
                     program.limit = int(value)
+                except ValueError:
+                    pass
+            elif key == "order":
+                try:
+                    program.order = int(value)
                 except ValueError:
                     pass
             continue
@@ -235,6 +245,105 @@ def parse_element(folder: Path, root: Path) -> Element:
     element.outputs = list((data.get("outputs") or {}).keys())
     element.steps = len(data.get("steps") or [])
     return element
+
+
+# ---------------------------------------------------------------------------
+# 書き戻し
+# ---------------------------------------------------------------------------
+
+QUOTES = ('"""', "'''")
+
+
+def write_meta(path: Path, key: str, value: str | None) -> None:
+    """先頭 docstring の ``@key`` を書き換える。無ければ足す。``None`` で消す。
+
+    予定も順序も、索引ファイルではなく**その単位のファイルそのもの**に書く。
+    フォルダをコピーすれば設定ごと付いてくるし、ChatGPT に渡すときも 1 ファイル
+    で完結する。索引を別に持つと、エクスプローラでフォルダを動かした瞬間に
+    索引と実体がずれる — そしてこの木は、人が Windows 上で動かすものである。
+    """
+    text = path.read_text(encoding="utf-8")
+    stripped = text.lstrip()
+    offset = len(text) - len(stripped)
+
+    quote = next((q for q in QUOTES if stripped.startswith(q)), None)
+    if quote is None:
+        if value is None:
+            return
+        header = '"""' + path.stem + "\n\n@" + key + " " + value + '\n"""\n\n'
+        path.write_text(header + text, encoding="utf-8")
+        return
+
+    end = stripped.find(quote, len(quote))
+    if end == -1:
+        return
+    body = stripped[len(quote):end]
+    trailing = "\n" if body.endswith("\n") else ""
+    lines = body.splitlines()
+
+    pattern = re.compile(r"^\s*@" + re.escape(key) + r"\b")
+    out: list[str] = []
+    replaced = False
+    for line in lines:
+        if pattern.match(line):
+            if value is not None and not replaced:
+                out.append(f"@{key} {value}")
+                replaced = True
+            continue
+        out.append(line)
+
+    if value is not None and not replaced:
+        # 他の @行 の直後に置く。無ければ本文の末尾（空行の前）。
+        last_meta = max((i for i, line in enumerate(out)
+                         if _META.match(line.strip())), default=None)
+        if last_meta is not None:
+            insert_at = last_meta + 1
+        else:
+            insert_at = len(out)
+            while insert_at > 0 and not out[insert_at - 1].strip():
+                insert_at -= 1
+        out.insert(insert_at, f"@{key} {value}")
+
+    rebuilt = "\n".join(out) + trailing
+    path.write_text(text[:offset] + quote + rebuilt + stripped[end:],
+                    encoding="utf-8")
+
+
+def slot_of(program: "Program") -> str:
+    """同じ時刻に走るものをまとめる鍵。順序の入れ替えはこの中でだけ意味を持つ。"""
+    return program.schedule.time or ""
+
+
+def sort_key(program: "Program") -> tuple:
+    return (slot_of(program), program.order, program.name)
+
+
+def reorder(shown: list["Program"], moving: "Program", delta: int) -> bool:
+    """画面に並んでいる同時刻の組の中で、隣と入れ替える。
+
+    書かれるのは 2 つの ``@order`` の交換だけ。順序はプログラムの属性なので、
+    ここでの入れ替えは**全ての日に効く**。まだ差が無い（既定値のまま）組は、
+    先に連番を振ってから交換する。
+    """
+    same = sorted((p for p in shown if slot_of(p) == slot_of(moving)),
+                  key=sort_key)
+    if moving not in same:
+        return False
+    index = same.index(moving)
+    target = index + delta
+    if not 0 <= target < len(same):
+        return False
+    other = same[target]
+
+    if moving.order == other.order:
+        for position, program in enumerate(same, start=1):
+            program.order = position * 10
+            write_meta(program.path, "order", str(program.order))
+
+    moving.order, other.order = other.order, moving.order
+    write_meta(moving.path, "order", str(moving.order))
+    write_meta(other.path, "order", str(other.order))
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +433,9 @@ class Workspace:
         return [e for e in self.elements if e.address not in used]
 
     def due_on(self, when: date) -> list[Program]:
-        return [p for p in self.programs if p.schedule.occurs_on(when)]
+        """その日に走るもの。時刻順、同時刻なら order 順、同値なら名前順。"""
+        return sorted((p for p in self.programs if p.schedule.occurs_on(when)),
+                      key=sort_key)
 
     def programs_under(self, folder: Path) -> list[Program]:
         """フォルダ配下の全プログラム。どの階層でも実行できる、の実体。"""
