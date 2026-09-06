@@ -338,3 +338,56 @@ def test_ascii_typing_is_recorded():
     hands = Hands(dry=True)
     hands.type_text("9/5")
     assert hands.actions == [("type", "9/5")]
+
+
+# --- 狙った窓が前に無ければ手を出さない -------------------------------------
+
+
+def test_hands_refuse_when_the_wrong_window_is_in_front():
+    """前面化に失敗したまま打つと、別のアプリに入力が飛ぶ。
+
+    実際に起きた。開発中に socia を前に出せていないことに気づかず、続く
+    クリックとキー入力が人の開いていたアプリに入った。押す前に確かめる。
+    """
+    from r10.input import Hands, WrongWindow
+
+    hands = Hands(guard=lambda: "「socia」が前面にありません")
+    with pytest.raises(WrongWindow) as exc:
+        hands.click(100, 100)
+    assert "前面" in str(exc.value)
+    assert hands.actions == []
+
+
+def test_hands_act_when_the_guard_is_satisfied():
+    from r10.input import Hands
+
+    hands = Hands(dry=True, guard=lambda: None)
+    hands.click(10, 20)
+    hands.type_text("9/6")
+    assert [kind for kind, _ in hands.actions] == ["click", "type"]
+
+
+def test_a_dry_run_needs_no_window():
+    """--dry は何も押さないので、窓の確認で止める理由がない。"""
+    from r10.input import Hands
+
+    hands = Hands(dry=True, guard=lambda: "前面ではありません")
+    hands.click(10, 20)
+    assert hands.actions
+
+
+def test_every_action_is_guarded():
+    """一手ごとに確かめる。最初の一回だけでは足りない。"""
+    from r10.input import Hands, WrongWindow
+
+    calls = {"n": 0}
+
+    def guard():
+        calls["n"] += 1
+        return None if calls["n"] < 3 else "窓が変わりました"
+
+    hands = Hands(guard=guard)
+    hands.move(1, 1)
+    hands.move(2, 2)
+    with pytest.raises(WrongWindow):
+        hands.move(3, 3)

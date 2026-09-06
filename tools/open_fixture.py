@@ -79,8 +79,13 @@ def main() -> int:
         print("socia のウィンドウが開きませんでした")
         return 1
 
+    # 前面化に失敗したままキーを押すと、それは別のアプリに飛ぶ。
+    # activate は前に出たことを確かめてから返す（出なければ例外）。
     info = win.activate(info)
     time.sleep(0.5)
+    if win.foreground_handle() != info.handle:
+        print("前面にできませんでした。キー操作は行いません。")
+        return 1
     # The first paint of an --app window after a redirect is sometimes blank;
     # a reload settles it.
     pyautogui.press("f5")

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import tkinter as tk
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -24,6 +25,8 @@ from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 from typing import Any, Callable
 
+from r10.control import Control
+from r10.session import RunResult, Session
 from r10.studio.editor import open_editor, reveal
 from r10.studio.model import (
     ELEMENT_FILE,
@@ -87,11 +90,28 @@ class RunRecord:
     variables: dict[str, Any] = field(default_factory=dict)
     log: list[str] = field(default_factory=list)
     shots: list[str] = field(default_factory=list)
+    folder: str = ""
+
+    @classmethod
+    def of(cls, result: "RunResult") -> "RunRecord":
+        return cls(
+            program=result.program,
+            when=result.started.strftime("%m/%d %H:%M"),
+            took=f"{result.took:.0f} 秒",
+            status="ok" if result.status == "ok" else "bad",
+            summary=result.summary,
+            steps_done=result.steps_done,
+            steps_total=result.steps_total,
+            variables={k: v for k, v in result.variables.items()},
+            log=list(result.log),
+            shots=list(result.shots),
+            folder=str(result.folder or ""),
+        )
 
 
 SEED_RUNS = [
     RunRecord(
-        "勤怠管理/日次処理", "9/5 09:12", "1分42秒", "ok", "状態 = 本確",
+        "勤怠管理.日次処理", "9/5 09:12", "1分42秒", "ok", "状態 = 本確",
         14, 14,
         {"対象日": "9/5", "結果.状態": "本確", "結果.実働": "8:15"},
         ["09:12:03 run    勤怠管理/日次処理 開始",
@@ -107,7 +127,7 @@ SEED_RUNS = [
          "runs/20260905_091203/step13.jpg"],
     ),
     RunRecord(
-        "マネジメント/部下の勤怠エラー確認", "9/5 17:03", "48秒", "ok",
+        "マネジメント.部下の勤怠エラー確認", "9/5 17:03", "48秒", "ok",
         "エラー = 2 件", 9, 9,
         {"エラー": "[{社員番号: 02287, 内容: 退勤打刻なし}, "
                    "{社員番号: 02290, 内容: 休憩未入力}]"},
@@ -116,7 +136,7 @@ SEED_RUNS = [
         ["runs/20260905_170301/step01.jpg"],
     ),
     RunRecord(
-        "勤怠管理/月次締め", "8/31 17:04", "2分11秒", "bad",
+        "勤怠管理.月次締め", "8/31 17:04", "2分11秒", "bad",
         "step 9 で停止", 8, 31,
         {"未処理": "[9/28, 9/29]", "日": "9/29"},
         ["17:04:02 run    勤怠管理/月次締め 開始",
@@ -172,7 +192,7 @@ def build_report(workspace: Workspace, record: RunRecord) -> str:
     add("")
 
     program = next((p for p in workspace.programs
-                    if p.address.replace(".", "/") == record.program), None)
+                    if p.address == record.program), None)
     if program is not None:
         add("-" * 72)
         add(f"プログラム  {program.file}")
@@ -1225,10 +1245,9 @@ class Studio(tk.Tk):
         self.configure(bg=BG)
 
         self.overlay = Overlay(self, on_click=self.pause_run)
-        self.run_queue: list[Program] = []
-        self.run_index = 0
-        self.paused = False
-        self._job = None
+        self.session: Session | None = None
+        self.control: Control | None = None
+        self._worker: threading.Thread | None = None
         self._pause_window: tk.Toplevel | None = None
 
         style = ttk.Style(self)
@@ -1318,44 +1337,89 @@ class Studio(tk.Tk):
     def show_report(self, record: RunRecord) -> None:
         ReportWindow(self, record.program, build_report(self.workspace, record))
 
-    # -- 実行（いまは進捗を見せるだけ。実行エンジンとはまだ繋いでいない） ----
+    # -- 実行 ---------------------------------------------------------------
+    #
+    # 実行は別のスレッドで走らせる。Tk は他のスレッドから触れないので、進捗も
+    # 問い合わせも `after` で本体側へ渡す。
 
     def start_run(self, programs: list[Program]) -> None:
-        if not programs:
+        if not programs or self.session is not None:
             return
-        self.run_queue = list(programs)
-        self.run_index = 0
-        self.paused = False
+        program = programs[0]
+        self.control = Control(on_progress=self._progress)
+        self.session = Session(
+            self.workspace,
+            control=self.control,
+            ask=self._ask,
+            confirm=self._confirm,
+        )
         self.overlay.set_level(0.0)
         self.overlay.set_paused(False)
         self.overlay.show()
         self.iconify()
-        self._step(1.0 / (len(programs) * 60))
+        self._worker = threading.Thread(
+            target=self._run_worker, args=(program,), daemon=True)
+        self._worker.start()
 
-    def _step(self, delta: float) -> None:
-        if not self.paused:
-            self.overlay.set_level(self.overlay.level + delta)
-        if self.overlay.level >= 1.0:
-            self._job = self.after(500, self._finish)
-            return
-        self._job = self.after(50, lambda: self._step(delta))
+    def _run_worker(self, program: Program) -> None:
+        assert self.session is not None
+        try:
+            result = self.session.run(program)
+        except Exception as exc:  # 予期しないものも握って画面へ返す
+            result = RunResult(program.address, datetime.now(), 0.0, "failed",
+                               f"{type(exc).__name__}: {exc}")
+        self.after(0, lambda: self._finished(result))
 
-    def _finish(self) -> None:
+    def _progress(self, value: float) -> None:
+        self.after(0, lambda: self.overlay.set_level(value))
+
+    def _finished(self, result: RunResult) -> None:
+        self._close_pause_window()
         self.overlay.hide()
+        self.session = None
+        self.control = None
         self.deiconify()
         self.lift()
-        program = self.run_queue[-1] if self.run_queue else None
-        self.run_queue = []
-        if program is not None:
-            record = RunRecord(
-                program.address.replace(".", "/"),
-                "たったいま", "1分42秒", "ok", "（実行エンジンとは未接続）",
-                0, 0,
-                {"（この実行は模擬）": "上位層インタプリタはこれから作る"},
-                ["run    模擬実行", "run    完了"], [])
-            self.runs.insert(0, record)
-            self.views["history"].refresh()
-            self._badge()
+        self.runs.insert(0, RunRecord.of(result))
+        self.views["history"].refresh()
+        self.refresh_all()
+        Result(self, result)
+
+    # -- 実行中に人へ聞く ---------------------------------------------------
+
+    def _on_main(self, work) -> Any:
+        """別スレッドから本体側に用事を頼み、答えが返るまで待つ。"""
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def call() -> None:
+            was_hidden = self.state() == "iconic"
+            if was_hidden:
+                self.deiconify()
+                self.lift()
+            try:
+                box["value"] = work()
+            finally:
+                if was_hidden:
+                    self.iconify()
+                done.set()
+
+        self.after(0, call)
+        done.wait()
+        return box.get("value")
+
+    def _ask(self, name: str, _default: Any) -> Any:
+        value = self._on_main(lambda: simpledialog.askstring(
+            "入力", f"「{name}」を入れてください", parent=self))
+        if value is None and self.control is not None:
+            self.control.abort()
+        return value
+
+    def _confirm(self, message: str) -> bool:
+        return bool(self._on_main(lambda: messagebox.askokcancel(
+            "確認", message, parent=self)))
+
+    # -- 止める -------------------------------------------------------------
 
     def pause_run(self) -> None:
         """丸をクリックしたとき。止めて、管理画面を前に戻す。
@@ -1364,9 +1428,9 @@ class Studio(tk.Tk):
         Tk のキーバインドは届かず、届かせるには system-wide のフックが要る。
         丸を押すだけで足りると触って分かったので、その複雑さは持ち込まない。
         """
-        if not self.overlay.visible:
+        if self.control is None or not self.overlay.visible:
             return
-        self.paused = True
+        self.control.pause()
         self.overlay.set_paused(True)
         self.deiconify()
         self.lift()
@@ -1383,13 +1447,13 @@ class Studio(tk.Tk):
         win.geometry("380x180")
         win.transient(self)
         win.attributes("-topmost", True)
+        win.protocol("WM_DELETE_WINDOW", self._resume)
         tk.Label(win, text="一時停止中", bg=BG, fg=WARN,
                  font=("Meiryo UI", 15, "bold")).pack(anchor="w", padx=22,
                                                       pady=(20, 4))
         tk.Label(win, text="画面はそのまま止まっています。\n"
                            "触ってから再開しても、中止しても構いません。",
-                 bg=BG, fg=SUB, font=UI, justify="left").pack(anchor="w",
-                                                              padx=22)
+                 bg=BG, fg=SUB, font=UI, justify="left").pack(anchor="w", padx=22)
         row = tk.Frame(win, bg=BG)
         row.pack(anchor="e", padx=18, pady=18)
         button(row, "中止", self._abort).pack(side="left", padx=4)
@@ -1402,29 +1466,83 @@ class Studio(tk.Tk):
 
     def _resume(self) -> None:
         self._close_pause_window()
-        self.paused = False
+        if self.control is not None:
+            self.control.resume()
         self.overlay.set_paused(False)
         self.iconify()
 
     def _abort(self) -> None:
         self._close_pause_window()
-        if self._job is not None:
-            self.after_cancel(self._job)
-            self._job = None
-        self.paused = False
-        self.overlay.hide()
-        self.deiconify()
-        program = self.run_queue[0] if self.run_queue else None
-        self.run_queue = []
-        if program is not None:
-            self.runs.insert(0, RunRecord(
-                program.address.replace(".", "/"),
-                "たったいま", "0分12秒", "bad", "人が中止しました", 0, 0,
-                {}, ["run    人が中止  画面はそのまま"], []))
-            self.views["history"].refresh()
-            self._badge()
+        if self.control is not None:
+            self.control.abort()
+        self.overlay.set_paused(False)
 
 
+class Result(tk.Toplevel):
+    def __init__(self, parent, result: RunResult):
+        super().__init__(parent)
+        self.title("実行結果")
+        self.configure(bg=BG)
+        self.geometry("560x380")
+        self.transient(parent)
+
+        mark, colour, title = {
+            "ok": ("●", OKC, "完了しました"),
+            "stopped": ("■", WARN, "中断しました"),
+        }.get(result.status, ("●", BAD, "止まりました"))
+
+        tk.Label(self, text=f"{mark} {title}", bg=BG, fg=colour,
+                 font=("Meiryo UI", 15, "bold")).pack(anchor="w", padx=22,
+                                                      pady=(20, 2))
+        tk.Label(self, text=result.program, bg=BG, fg=SUB,
+                 font=UI).pack(anchor="w", padx=22)
+
+        card = tk.Frame(self, bg=CARD, highlightbackground=LINE,
+                        highlightthickness=1)
+        card.pack(fill="x", padx=22, pady=14)
+        rows = [("所要", f"{result.took:.0f} 秒"),
+                ("手順", f"{result.steps_done} ステップ"),
+                ("結果", result.summary)]
+        for label, value in rows:
+            row = tk.Frame(card, bg=CARD)
+            row.pack(fill="x", padx=14, pady=5)
+            tk.Label(row, text=label, bg=CARD, fg=SUB, width=6, anchor="w",
+                     font=UI_SMALL).pack(side="left")
+            tk.Label(row, text=str(value)[:300], bg=CARD, fg=INK, font=UI,
+                     anchor="w", justify="left", wraplength=420).pack(side="left")
+
+        if result.folder is not None:
+            tk.Label(self, text=f"記録  {result.folder}", bg=BG, fg=SUB,
+                     font=("Meiryo UI", 8)).pack(anchor="w", padx=22)
+
+        row = tk.Frame(self, bg=BG)
+        row.pack(anchor="w", padx=20, pady=12)
+        record = RunRecord.of(result)
+        button(row, "レポートを見る",
+               lambda: parent.show_report(record), primary=True).pack(side="left")
+        if result.folder is not None:
+            button(row, "記録のフォルダを開く",
+                   lambda: reveal(result.folder)).pack(side="left", padx=4)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    root = Path(argv[0]) if argv and not argv[0].startswith("-") else Path.cwd()
+    enable_dpi()
+    app = Studio(root)
+    if "--selftest" in argv:
+        for _label, key in TABS:
+            app.select_tab(key)
+        app.update_idletasks()
+        app.destroy()
+        print("selftest ok")
+        return 0
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     root = Path(argv[0]) if argv and not argv[0].startswith("-") else Path.cwd()

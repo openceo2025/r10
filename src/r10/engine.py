@@ -463,6 +463,8 @@ class Runner:
         sleeper: Callable[[float], None] = time.sleep,
         activate_windows: bool = True,
         now: "datetime | None" = None,
+        control: "Any | None" = None,
+        on_step: "Callable[[StepOutcome], None] | None" = None,
     ) -> None:
         self.eyes = eyes
         self.hands = hands
@@ -479,6 +481,13 @@ class Runner:
         # from the wall clock, and a scenario asserted against a fixed calendar
         # silently changes meaning at midnight.
         self.now = now
+        # 止まってよい場所を、上位層と同じ合図で見る。丸をクリックしたときに
+        # 手順の切れ目で止まるのはこれ。
+        self.control = control
+        self.on_step = on_step
+        # 狙っている窓。手を出す前に毎回これが前面にあるか確かめる。
+        self.window_handle: int | None = None
+        self.window_title: str = ""
         self.capture_region: Region | None = None
         self.reads: dict[str, Any] = {}
         self.ctx = Context(ask=ask)
@@ -676,6 +685,9 @@ class Runner:
             # Re-read the rectangle: a restored window is not where a minimised
             # one said it was.
             info = win.activate(info)
+            self.window_handle = info.handle
+            self.window_title = info.title
+            self.hands.guard = self._window_guard
         self.capture_region = info.region
         self.eyes.blink()
         return f"{info.title}  {info.region}"
@@ -758,6 +770,7 @@ class Runner:
             if self.clock() >= deadline or self.dry:
                 break
             self.sleeper(POLL_INTERVAL)
+            self._checkpoint()
         if self.dry:
             raise StepFailure(
                 describe(step, f"wait {value!r}", last, region)
@@ -914,8 +927,11 @@ class Runner:
                 self.log(f"✗ {step.label}: {exc}")
                 ok = False
                 break
-            outcomes.append(StepOutcome(step, status, detail, self.clock() - started))
+            outcome = StepOutcome(step, status, detail, self.clock() - started)
+            outcomes.append(outcome)
             self.log(f"{'✓' if status is Status.OK else '·'} {step.label}: {detail}")
+            if self.on_step is not None:
+                self.on_step(outcome)
 
         outputs = {name: self.reads.get(name) for name in scenario.outputs}
         return RunResult(ok, outcomes, outputs, dict(self.reads), diagnostics)
@@ -932,7 +948,31 @@ class Runner:
         resolved.update({k: v for k, v in given.items() if k not in resolved})
         return resolved
 
+    def _window_guard(self) -> str | None:
+        """手を出してよいか。狙った窓が前面にあるときだけ。
+
+        前面化が失敗していたことに気づかず、続くクリックとキー入力が別のアプリへ
+        飛んだことがある。人が使っている PC で走る以上、これは事故ではなく
+        設計の穴だった。押す前に毎回確かめる。
+        """
+        if self.window_handle is None:
+            return None
+        from r10 import window as win
+
+        current = win.foreground_handle()
+        if current == self.window_handle:
+            return None
+        other = win.title_of(current) or "（不明）"
+        return (f"「{self.window_title}」が前面にありません。"
+                f"いま前面にあるのは「{other}」です。\n"
+                "  別のアプリを操作してしまう手前で止めました")
+
+    def _checkpoint(self) -> None:
+        if self.control is not None:
+            self.control.checkpoint()
+
     def _execute(self, step: Step) -> tuple[Status, str]:
+        self._checkpoint()
         if "when_visible" in step.modifiers:
             if not self._visible(step, expand(step.modifiers["when_visible"], self.ctx)):
                 return Status.SKIPPED, "when_visible が満たされないため省略"

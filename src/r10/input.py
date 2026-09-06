@@ -7,7 +7,7 @@ gadget and the scenarios do not change (docs/DECISIONS.md D-003).
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
 
 from r10.screen import ensure_dpi_aware
 
@@ -31,15 +31,34 @@ def _gui() -> Any:
     return pyautogui
 
 
-class Hands:
-    """Everything the engine is allowed to do to the machine."""
+class WrongWindow(InputError):
+    """狙った窓が前に無い。押す前に気づいた、という失敗。"""
 
-    def __init__(self, *, dry: bool = False, log=None) -> None:
+
+class Hands:
+    """Everything the engine is allowed to do to the machine.
+
+    ``guard`` を持たせると、**一手ごとに**「狙った窓がまだ前面にあるか」を
+    確かめる。人が使っている PC で走る道具なので、窓を取り違えたまま打ち続ける
+    のが最悪の失敗になる。前面化に失敗したことに気づかず、その後のクリックと
+    キー入力が別のアプリに飛んだ実例があってこれを入れた。
+    """
+
+    def __init__(self, *, dry: bool = False, log=None, guard=None) -> None:
         self.dry = dry
         self.log = log or (lambda *_: None)
+        self.guard: Callable[[], str | None] | None = guard
         self.actions: list[tuple[str, Any]] = []
 
+    def _check(self) -> None:
+        if self.dry or self.guard is None:
+            return
+        problem = self.guard()
+        if problem:
+            raise WrongWindow(problem)
+
     def _record(self, kind: str, detail: Any) -> None:
+        self._check()
         self.actions.append((kind, detail))
         self.log(kind, detail)
 

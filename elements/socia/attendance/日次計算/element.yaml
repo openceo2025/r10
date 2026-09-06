@@ -9,12 +9,12 @@ description: |
   手順は dry 実行 → `r10 scan` の出力を ChatGPT に貼る → 修正。
 
 inputs:
-  targetDate:
+  日付:
     type: date
     default: "${today}"
 
 outputs:
-  status:
+  状態:
 
 options:
   window: "socia"
@@ -38,7 +38,7 @@ steps:
     key: "ctrl+a"
 
   - say: 対象日を入力する
-    type: "${input.targetDate:M/D}"
+    type: "${input.日付:M/D}"
 
   # 隣に「月次確定」という紛らわしいボタンがある。節で絞ることで、
   # 4 文字中 3 文字が同じボタンを取り違える余地を消す。
@@ -61,13 +61,13 @@ steps:
   # 列で固定できていれば in_section による絞り込みは要らない。
   - say: 当日行の状態を読む
     read:
-      status:
+      状態:
         in_row:
-          text: ["${input.targetDate:M/D}", "${input.targetDate:MM/DD}"]
+          text: ["${input.日付:M/D}", "${input.日付:MM/DD}"]
           column: "日付"
         column: "状態"
         expect: [未処理, 仮確, 本確]
 
   - say: 状態が本確になったことを確認する
     verify:
-      status: "本確"
+      状態: "本確"
