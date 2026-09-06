@@ -497,6 +497,12 @@ class Runner:
     # -- helpers ------------------------------------------------------------
 
     def _look(self, fresh: bool = False) -> Screen:
+        # 見るときも窓を確かめる。覆われた窓の矩形を撮ると、別のアプリの
+        # ピクセルを読んで「文字が見つかりません」と報告してしまう。的外れな
+        # 失敗を 30 秒待ってから出すより、その場で理由を言う方がいい。
+        problem = self._window_guard()
+        if problem:
+            raise StepFailure("✗ " + problem, reason="wrong_window")
         return self.eyes.look(self.capture_region, fresh=fresh)
 
     def _section(
@@ -660,6 +666,9 @@ class Runner:
         from r10 import window as win
 
         win.launch(str(target))
+        # 起動すると前面が変わる。次の window: で掴み直すまで、窓の見張りは外す。
+        self.window_handle = None
+        self.hands.guard = None
         self.eyes.blink()
         return str(target)
 
@@ -860,6 +869,8 @@ class Runner:
             return "（--yes により自動承認）"
         if not self.confirm(message):
             raise StepFailure(f"✗ {step.label}: 操作者が中止しました", reason="aborted")
+        # 確認の窓に前面を取られている。承認されたのだから、戻す。
+        self._reclaim_window()
         return "承認されました"
 
     def _do_sleep(self, step: Step) -> str:
@@ -947,6 +958,19 @@ class Runner:
                 resolved[name] = given.get(name)
         resolved.update({k: v for k, v in given.items() if k not in resolved})
         return resolved
+
+    def _reclaim_window(self) -> None:
+        """人に問いかけたあとなど、意図的に前面を渡した場面から戻る。"""
+        if self.window_handle is None or self.dry:
+            return
+        from r10 import window as win
+
+        info = win.find_window(self.window_title)
+        if info is not None and info.handle == self.window_handle:
+            try:
+                win.activate(info)
+            except win.WindowError:
+                pass
 
     def _window_guard(self) -> str | None:
         """手を出してよいか。狙った窓が前面にあるときだけ。

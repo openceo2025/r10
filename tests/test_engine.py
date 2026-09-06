@@ -391,3 +391,52 @@ def test_every_action_is_guarded():
     hands.move(2, 2)
     with pytest.raises(WrongWindow):
         hands.move(3, 3)
+
+
+def test_looking_at_a_covered_window_says_so_instead_of_reporting_no_text():
+    """覆われた窓の矩形を撮ると、別のアプリのピクセルを読んでしまう。
+
+    直す前は「文字が見つかりません」を 30 秒待ってから出していた。読み手には
+    OCR の失敗に見えるが、本当の理由は窓が前に無いこと。
+    """
+    from r10.engine import StepFailure
+
+    runner, _hands = build(lambda n: calendar("未処理"))
+    runner.window_handle = 12345
+    runner.window_title = "socia"
+    runner.dry = False
+    runner.hands.dry = False
+
+    import r10.window as win
+
+    original = win.foreground_handle
+    win.foreground_handle = lambda: 99999
+    win.title_of = lambda handle: "メモ帳"
+    try:
+        with pytest.raises(StepFailure) as exc:
+            runner._look()
+    finally:
+        win.foreground_handle = original
+    assert "前面にありません" in str(exc.value)
+    assert "メモ帳" in str(exc.value)
+
+
+def test_launch_drops_the_window_watch():
+    """起動すると前面が変わる。次に window: で掴み直すまでは見張らない。"""
+    import r10.window as win
+
+    runner, hands = build(lambda n: [])
+    runner.window_handle = 111
+    hands.guard = lambda: "だめ"
+
+    opened: list[str] = []
+    original = win.launch
+    win.launch = opened.append
+    try:
+        runner._do_launch(Step("launch", "http://example.invalid", {}, 1))
+    finally:
+        win.launch = original
+
+    assert opened == ["http://example.invalid"]
+    assert runner.window_handle is None
+    assert hands.guard is None
