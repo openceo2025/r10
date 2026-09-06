@@ -59,9 +59,22 @@ python -m pytest -q          # 127 passed
 
 ## 使う
 
+まず入れる（`src/` にあるので、入れないと `No module named 'r10'` になります）:
+
 ```bash
 pip install -e ".[run,ocr-windows]"
+```
 
+管理画面:
+
+```bash
+python studio.py            # 入れていなくても動く入口
+python -m r10.cli studio    # 入れてあるならこちらでも
+```
+
+コマンド:
+
+```bash
 r10 doctor                                   # 環境の自己診断
 r10 scan --window socia                      # 画面の文字を一覧（ChatGPT に貼る）
 r10 run elements/socia/attendance/日次計算/element.yaml --dry

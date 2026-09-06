@@ -294,6 +294,29 @@ class TreeView(tk.Frame):
         self.detail.pack(fill="both", expand=True, padx=14, pady=12)
 
         self.refresh()
+        self._placeholder()
+
+    def _placeholder(self) -> None:
+        box = self._clear()
+        if self.kind == "program":
+            lines = [
+                "左から選んでください。",
+                "",
+                "フォルダを選ぶと、その配下をまとめて実行できます。",
+                "プログラムを選ぶと、呼んでいる実行要素が辿れます。",
+                "ダブルクリックでエディタが開きます。",
+            ]
+        else:
+            lines = [
+                "左から選んでください。",
+                "",
+                "実行要素は全て共有されます。直す前に「呼ばれている先」を"
+                "確かめてください。",
+                "ダブルクリックでエディタが開きます。",
+            ]
+        tk.Label(box, text="\n".join(lines), bg=CARD, fg=SUB, font=UI,
+                 justify="left", anchor="w", wraplength=460).pack(
+            fill="x", pady=6)
 
     # -- 木を作る -----------------------------------------------------------
 
