@@ -19,7 +19,13 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Callable
 
-from r10.studio.model import IMAGE_SUFFIXES, PROGRAM_SUFFIX, Workspace
+from r10.studio.model import (
+    IMAGE_SUFFIXES,
+    PROGRAM_FILE,
+    REF_SUFFIX,
+    Workspace,
+    read_ref,
+)
 
 MONO = ("MS Gothic", 11)
 UI = ("Meiryo UI", 9)
@@ -31,7 +37,8 @@ SUB = "#6b7280"
 LINK = "#1f6feb"
 
 _WORD = r"[^\W\d]\w*"
-CALL_PATTERN = re.compile(rf"{_WORD}(?:\.{_WORD})+")
+# 呼べるのは直下の子だけなので、呼び出しは名前 1 つ。ドットは登場しない。
+CALL_PATTERN = re.compile(rf"(?<![.\w])({_WORD})\s*\(")
 IMAGE_PATTERN = re.compile(r'image:\s*["\']?([^"\'\n]+)["\']?')
 USES_PATTERN = re.compile(r'uses:\s*["\']?([^"\'\n]+)["\']?')
 
@@ -215,16 +222,23 @@ class Editor(tk.Toplevel):
     def _retag(self) -> None:
         self.text.tag_remove("link", "1.0", "end")
         content = self.text.get("1.0", "end-1c")
-        known = {e.address for e in self.workspace.elements}
+        known = self._callable_names()
 
-        if self.path.suffix == PROGRAM_SUFFIX:
+        if self.path.name == PROGRAM_FILE:
             for match in CALL_PATTERN.finditer(content):
-                if match.group(0) in known:
-                    self._tag(match.start(), match.end())
+                if match.group(1) in known:
+                    self._tag(match.start(1), match.end(1))
         else:
             for pattern in (IMAGE_PATTERN, USES_PATTERN):
                 for match in pattern.finditer(content):
                     self._tag(match.start(1), match.end(1))
+
+    def _callable_names(self) -> set[str]:
+        """このプログラムから呼べる名前。直下の子だけ。"""
+        program = self.workspace.program(self.path.parent)
+        if program is not None:
+            return set(program.callable_names)
+        return set()
 
     def _tag(self, start: int, end: int) -> None:
         self.text.tag_add("link", f"1.0+{start}c", f"1.0+{end}c")
@@ -241,21 +255,35 @@ class Editor(tk.Toplevel):
                 return
 
     def _open_target(self, target: str) -> None:
-        element = self.workspace.element(target)
-        if element is not None:
-            if self.on_open:
-                self.on_open(element.file)
+        folder = self.path.parent
+
+        # 直下の子プログラム
+        child = folder / target
+        if (child / PROGRAM_FILE).exists() and self.on_open:
+            self.on_open(child / PROGRAM_FILE)
             return
-        # 画像部品なら同じフォルダから探す
-        for suffix in ("",) + IMAGE_SUFFIXES:
-            candidate = self.path.parent / f"{target}{suffix}"
+
+        # 参照（.ref / .lnk）
+        for suffix in (REF_SUFFIX,):
+            candidate = folder / f"{target}{suffix}"
             if candidate.exists():
+                ref = read_ref(candidate, self.workspace.root)
+                if ref.target is not None and ref.target.exists():
+                    for name in (PROGRAM_FILE, "element.yaml"):
+                        if (ref.target / name).exists() and self.on_open:
+                            self.on_open(ref.target / name)
+                            return
+                    reveal(ref.target)
+                    return
+                self._status(f"参照先が見つかりません: {ref.shown}")
+                return
+
+        # 画像部品
+        for suffix in ("",) + IMAGE_SUFFIXES:
+            candidate = folder / f"{target}{suffix}"
+            if candidate.exists() and candidate.is_file():
                 reveal(candidate)
                 return
-        neighbour = (self.path.parent / target).resolve()
-        if neighbour.exists() and self.on_open:
-            self.on_open(neighbour)
-            return
         self._status(f"リンク先が見つかりません: {target}")
 
     # -- 画像部品 -----------------------------------------------------------

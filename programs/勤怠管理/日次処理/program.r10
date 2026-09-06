@@ -6,9 +6,9 @@
 @input 対象日 = 今日
 """
 
-socia.session.ensure()
+ログイン()
 
-結果 = socia.attendance.日次計算(日付=対象日)
+結果 = 日次計算(日付=対象日)
 
 if 結果.状態 != "本確":
-    socia.attendance.エラー記録(日付=対象日, 理由=結果.状態)
+    エラー記録(理由=結果.状態)

@@ -6,6 +6,6 @@ PLM から BOM を取り出して Excel に保存する。
 @input 機種
 """
 
-plm.session.ログイン()
-plm.図番.検索(機種=機種)
-excel.保存(ブック="BOM.xlsx")
+PLMログイン()
+図番検索(機種=機種)
+Excel保存(ブック="BOM.xlsx")

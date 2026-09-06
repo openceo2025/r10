@@ -2,38 +2,71 @@
 
 r10 のドメイン構造は、データベースでも索引ファイルでもなく **Windows のフォルダ
 そのもの**である。エクスプローラで開いて動かせば、それがそのまま構造の変更になる。
-この方針の代償は、名前の一意性やリンクの整合を機械が保証できないこと。得るものは、
-人間が慣れた道具で全部いじれることと、壊れたときに手で直せること。
 
-    programs/      業務ツリー。1 プログラム = 1 ファイル (.r10)
-    elements/      システムツリー。1 実行要素 = 1 フォルダ（画像部品も同居）
+    programs/     業務ツリー。program.r10 を持つフォルダがプログラム
+    elements/     システムツリー。element.yaml を持つフォルダが実行要素
 
-プログラムがファイルで実行要素がフォルダなのは、実行要素だけが画像部品を抱えるから。
+判定はこれだけ:
+
+    program.r10 がある   → プログラム。実行できる
+    element.yaml がある  → 実行要素
+    どちらも無い          → ただのグルーピング。実行できない
+
+**規則は 1 本しかない: 呼べるのは自分の直下の子だけ。** 孫は見えないし、名前で
+探しにも行かない。子プログラム（入れ子のフォルダ）でも、他所にある要素やプログラム
+への参照（``.ref``）でも、扱いは同じ。だからフォルダを開けば、そのプログラムが
+何を呼べるかが全部分かる。
+
+参照は ``.ref``（中身 1 行のテキスト）だけ。``.lnk`` は**受け付けない**。
+バイナリなので ChatGPT に渡しても中身が分からず、絶対パスを持つのでマシンを
+越えると壊れ、人が直せない。エクスプローラで Alt+ドラッグして ``.lnk`` を
+作ってしまっても、r10 はそれを見ない。
 """
 
 from __future__ import annotations
 
 import re
+import shutil
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Iterable
 
-PROGRAM_SUFFIX = ".r10"
+PROGRAM_FILE = "program.r10"
+ELEMENT_FILE = "element.yaml"
+REF_SUFFIX = ".ref"
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
+
 # 同じ時刻に走るものの順番。小さいほど先。同値なら名前順。
 # 日ごとに違う順序は持てない — 順序はプログラムの属性であって日の属性ではない、
 # という設計判断。ある日は A→B、別の日は B→A、という状態を作らせない。
 DEFAULT_ORDER = 100
-ELEMENT_FILE = "element.yaml"
-IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
-LINK_SUFFIX = ".lnk"
+
+# 中身が多すぎるフォルダは、その単位が仕事を抱えすぎている合図。
+# 超えたら「分けなさい」と促す。禁止はしない。
+FILE_BUDGET = 10
 
 # 日本語の識別子を許しているので、単語文字だけでは足りない
 _WORD = r"[^\W\d]\w*"
-_CALL = re.compile(rf"({_WORD}(?:\.{_WORD})+)\s*\(", re.UNICODE)
+_CALL = re.compile(rf"(?<![.\w])({_WORD})\s*\(", re.UNICODE)
 _META = re.compile(r"^@(\w+)\s+(.*)$")
 
 WEEKDAYS = "月火水木金土日"
+ILLEGAL_NAME = re.compile(r'[\\/:*?"<>|.]')
+
+
+def check_name(name: str) -> str | None:
+    """フォルダ名として使えるか。使えなければ理由を返す。
+
+    ``.`` を禁じているのは、名前空間の区切りと衝突するため。
+    """
+    name = name.strip()
+    if not name:
+        return "名前が空です"
+    if ILLEGAL_NAME.search(name):
+        return r'\ / : * ? " < > | と . は使えません'
+    if name.startswith("_"):
+        return "先頭の _ は予約しています"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +78,7 @@ WEEKDAYS = "月火水木金土日"
 class Schedule:
     """`毎日 09:00` `毎週 月 08:30` `毎月 末日 17:00` `手動` を解釈したもの。"""
 
-    kind: str = "手動"  # 毎日 / 毎週 / 毎月 / 手動
+    kind: str = "手動"
     weekday: int | None = None  # 0=月
     day: int | None = None  # 1..31、末日は -1
     time: str = ""
@@ -88,8 +121,7 @@ class Schedule:
             return self.weekday is not None and when.weekday() == self.weekday
         if self.kind == "毎月":
             if self.day == -1:
-                nxt = when + timedelta(days=1)
-                return nxt.day == 1
+                return (when + timedelta(days=1)).day == 1
             return self.day is not None and when.day == self.day
         return False
 
@@ -99,13 +131,72 @@ class Schedule:
 
 
 # ---------------------------------------------------------------------------
-# プログラム（上位層）
+# 参照
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Ref:
+    """直下に置かれた「これを呼べる」という宣言。
+
+    ファイル名（拡張子を除いた部分）がそのままコード中の呼び名になる。同じ実体を
+    別のプログラムから別の名前で呼んでもよい。
+    """
+
+    path: Path
+    target: Path | None
+    root: Path
+
+    @property
+    def name(self) -> str:
+        return self.path.stem
+
+    @property
+    def kind(self) -> str:
+        if self.target is None or not self.target.exists():
+            return "missing"
+        if (self.target / ELEMENT_FILE).exists():
+            return "element"
+        if (self.target / PROGRAM_FILE).exists():
+            return "program"
+        return "missing"
+
+    @property
+    def shown(self) -> str:
+        if self.target is None:
+            return "（参照先が読めません）"
+        try:
+            return str(self.target.relative_to(self.root)).replace("\\", "/")
+        except ValueError:
+            return str(self.target)
+
+
+def read_ref(path: Path, root: Path) -> Ref:
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return Ref(path, (root / line).resolve(), root)
+    except OSError:
+        pass
+    return Ref(path, None, root)
+
+
+def write_ref(folder: Path, name: str, target: Path, root: Path) -> Path:
+    path = folder / f"{name}{REF_SUFFIX}"
+    relative = str(target.resolve().relative_to(root.resolve())).replace("\\", "/")
+    path.write_text(relative + "\n", encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# プログラム
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class Program:
-    path: Path
+    folder: Path
     root: Path
     title: str = ""
     description: str = ""
@@ -114,35 +205,62 @@ class Program:
     limit: int = 100
     order: int = DEFAULT_ORDER
     calls: list[str] = field(default_factory=list)
-    is_link: bool = False
-    target: Path | None = None
+    refs: list[Ref] = field(default_factory=list)
+    children: list["Program"] = field(default_factory=list)
+
+    @property
+    def file(self) -> Path:
+        return self.folder / PROGRAM_FILE
 
     @property
     def name(self) -> str:
-        return self.path.stem
-
-    @property
-    def domain(self) -> str:
-        rel = self.path.parent.relative_to(self.root)
-        return "" if str(rel) == "." else str(rel).replace("\\", " / ")
+        return self.folder.name
 
     @property
     def address(self) -> str:
-        rel = self.path.relative_to(self.root).with_suffix("")
-        return str(rel).replace("\\", ".")
+        return str(self.folder.relative_to(self.root)).replace("\\", ".")
+
+    @property
+    def parent_path(self) -> str:
+        rel = self.folder.parent.relative_to(self.root)
+        return "" if str(rel) == "." else str(rel).replace("\\", " / ")
+
+    @property
+    def callable_names(self) -> dict[str, object]:
+        """このプログラムから呼べるもの。直下の子だけ。"""
+        names: dict[str, object] = {child.name: child for child in self.children}
+        for ref in self.refs:
+            names[ref.name] = ref
+        return names
+
+    @property
+    def unresolved(self) -> list[str]:
+        known = self.callable_names
+        return [call for call in self.calls if call not in known]
+
+    @property
+    def unused(self) -> list[str]:
+        return [name for name in self.callable_names if name not in self.calls]
+
+    @property
+    def entry_count(self) -> int:
+        try:
+            return len(list(self.folder.iterdir()))
+        except OSError:
+            return 0
 
 
-def parse_program(path: Path, root: Path) -> Program:
-    """`.r10` の先頭 docstring からメタ情報を、本文から呼び出し先を拾う。
+def parse_program(folder: Path, root: Path) -> Program:
+    """フォルダ 1 つをプログラムとして読む。
 
     メタをコメントではなく docstring に置いてあるのは、ファイルが 1 本で済み、
-    かつ Python として構文解析できる形を保つため。ChatGPT にはファイルを丸ごと
-    渡すので、説明と予定と本文が同じ場所にある方が扱いやすい。
+    かつ Python として構文解析できる形を保つため。
     """
-    program = Program(path=path, root=root)
+    program = Program(folder=folder, root=root)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = program.file.read_text(encoding="utf-8")
     except OSError:
+        program.title = folder.name
         return program
 
     doc = ""
@@ -154,9 +272,8 @@ def parse_program(path: Path, root: Path) -> Program:
                 doc = stripped[3:end]
             break
 
-    lines = [line.rstrip() for line in doc.splitlines()]
     body: list[str] = []
-    for i, line in enumerate(lines):
+    for index, line in enumerate(doc.splitlines()):
         meta = _META.match(line.strip())
         if meta:
             key, value = meta.group(1), meta.group(2).strip()
@@ -164,31 +281,32 @@ def parse_program(path: Path, root: Path) -> Program:
                 program.schedule = Schedule.parse(value)
             elif key == "input":
                 program.inputs.append(value)
-            elif key == "limit":
+            elif key in ("limit", "order"):
                 try:
-                    program.limit = int(value)
-                except ValueError:
-                    pass
-            elif key == "order":
-                try:
-                    program.order = int(value)
+                    setattr(program, key, int(value))
                 except ValueError:
                     pass
             continue
-        if i == 0 and line.strip():
+        if index == 0 and line.strip():
             program.title = line.strip()
         elif line.strip():
             body.append(line.strip())
     program.description = " ".join(body)
     if not program.title:
-        program.title = path.stem
+        program.title = folder.name
 
     seen: list[str] = []
-    for match in _CALL.finditer(text):
+    for match in _CALL.finditer(text[len(doc) + 6:] if doc else text):
         call = match.group(1)
-        if call not in seen:
+        if call not in seen and call not in ("if", "for", "while", "print"):
             seen.append(call)
     program.calls = seen
+
+    for entry in sorted(folder.iterdir(), key=lambda p: p.name):
+        if entry.is_dir() and (entry / PROGRAM_FILE).exists():
+            program.children.append(parse_program(entry, root))
+        elif entry.is_file() and entry.suffix.lower() == REF_SUFFIX:
+            program.refs.append(read_ref(entry, root.parent))
     return program
 
 
@@ -218,12 +336,14 @@ class Element:
 
     @property
     def address(self) -> str:
-        rel = self.folder.relative_to(self.root)
-        return str(rel).replace("\\", ".")
+        return str(self.folder.relative_to(self.root)).replace("\\", ".")
 
     @property
-    def file_count(self) -> int:
-        return len([p for p in self.folder.iterdir() if p.is_file()])
+    def entry_count(self) -> int:
+        try:
+            return len([p for p in self.folder.iterdir() if p.is_file()])
+        except OSError:
+            return 0
 
 
 def parse_element(folder: Path, root: Path) -> Element:
@@ -258,9 +378,8 @@ def write_meta(path: Path, key: str, value: str | None) -> None:
     """先頭 docstring の ``@key`` を書き換える。無ければ足す。``None`` で消す。
 
     予定も順序も、索引ファイルではなく**その単位のファイルそのもの**に書く。
-    フォルダをコピーすれば設定ごと付いてくるし、ChatGPT に渡すときも 1 ファイル
-    で完結する。索引を別に持つと、エクスプローラでフォルダを動かした瞬間に
-    索引と実体がずれる — そしてこの木は、人が Windows 上で動かすものである。
+    フォルダをコピーすれば設定ごと付いてくるし、索引を別に持つと、エクスプローラで
+    フォルダを動かした瞬間に索引と実体がずれる。
     """
     text = path.read_text(encoding="utf-8")
     stripped = text.lstrip()
@@ -270,7 +389,7 @@ def write_meta(path: Path, key: str, value: str | None) -> None:
     if quote is None:
         if value is None:
             return
-        header = '"""' + path.stem + "\n\n@" + key + " " + value + '\n"""\n\n'
+        header = '"""' + path.parent.name + "\n\n@" + key + " " + value + '\n"""\n\n'
         path.write_text(header + text, encoding="utf-8")
         return
 
@@ -293,7 +412,6 @@ def write_meta(path: Path, key: str, value: str | None) -> None:
         out.append(line)
 
     if value is not None and not replaced:
-        # 他の @行 の直後に置く。無ければ本文の末尾（空行の前）。
         last_meta = max((i for i, line in enumerate(out)
                          if _META.match(line.strip())), default=None)
         if last_meta is not None:
@@ -304,29 +422,42 @@ def write_meta(path: Path, key: str, value: str | None) -> None:
                 insert_at -= 1
         out.insert(insert_at, f"@{key} {value}")
 
-    rebuilt = "\n".join(out) + trailing
-    path.write_text(text[:offset] + quote + rebuilt + stripped[end:],
+    path.write_text(text[:offset] + quote + "\n".join(out) + trailing + stripped[end:],
                     encoding="utf-8")
 
 
-def slot_of(program: "Program") -> str:
-    """同じ時刻に走るものをまとめる鍵。順序の入れ替えはこの中でだけ意味を持つ。"""
+def rename_calls(path: Path, old: str, new: str) -> int:
+    """``program.r10`` の中の呼び出し名を付け替える。戻り値は置換数。
+
+    呼べるのは直下の子だけなので、名前の変更が波及する先は**その親 1 つ**に
+    閉じている。全ファイル検索は要らない。
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    pattern = re.compile(r"(?<![.\w])" + re.escape(old) + r"(?=\s*\()")
+    replaced, count = pattern.subn(new, text)
+    if count:
+        path.write_text(replaced, encoding="utf-8")
+    return count
+
+
+def slot_of(program: Program) -> str:
     return program.schedule.time or ""
 
 
-def sort_key(program: "Program") -> tuple:
+def sort_key(program: Program) -> tuple:
     return (slot_of(program), program.order, program.name)
 
 
-def reorder(shown: list["Program"], moving: "Program", delta: int) -> bool:
+def reorder(shown: list[Program], moving: Program, delta: int) -> bool:
     """画面に並んでいる同時刻の組の中で、隣と入れ替える。
 
     書かれるのは 2 つの ``@order`` の交換だけ。順序はプログラムの属性なので、
-    ここでの入れ替えは**全ての日に効く**。まだ差が無い（既定値のまま）組は、
-    先に連番を振ってから交換する。
+    ここでの入れ替えは**全ての日に効く**。
     """
-    same = sorted((p for p in shown if slot_of(p) == slot_of(moving)),
-                  key=sort_key)
+    same = sorted((p for p in shown if slot_of(p) == slot_of(moving)), key=sort_key)
     if moving not in same:
         return False
     index = same.index(moving)
@@ -338,29 +469,17 @@ def reorder(shown: list["Program"], moving: "Program", delta: int) -> bool:
     if moving.order == other.order:
         for position, program in enumerate(same, start=1):
             program.order = position * 10
-            write_meta(program.path, "order", str(program.order))
+            write_meta(program.file, "order", str(program.order))
 
     moving.order, other.order = other.order, moving.order
-    write_meta(moving.path, "order", str(moving.order))
-    write_meta(other.path, "order", str(other.order))
+    write_meta(moving.file, "order", str(moving.order))
+    write_meta(other.file, "order", str(other.order))
     return True
 
 
 # ---------------------------------------------------------------------------
 # ワークスペース
 # ---------------------------------------------------------------------------
-
-
-def resolve_link(path: Path) -> Path | None:
-    """Windows のショートカットを辿る。流用はこれで代用する、という設計。"""
-    try:
-        import win32com.client  # type: ignore
-
-        shell = win32com.client.Dispatch("WScript.Shell")
-        target = shell.CreateShortCut(str(path)).Targetpath
-        return Path(target) if target else None
-    except Exception:
-        return None
 
 
 @dataclass
@@ -379,8 +498,7 @@ class Workspace:
 
     @classmethod
     def load(cls, root: Path | str) -> "Workspace":
-        root = Path(root)
-        workspace = cls(root=root)
+        workspace = cls(root=Path(root))
         workspace.reload()
         return workspace
 
@@ -388,78 +506,171 @@ class Workspace:
         self.programs = []
         self.elements = []
         if self.programs_root.exists():
-            for path in sorted(self.programs_root.rglob(f"*{PROGRAM_SUFFIX}")):
-                self.programs.append(parse_program(path, self.programs_root))
-            for path in sorted(self.programs_root.rglob(f"*{LINK_SUFFIX}")):
-                target = resolve_link(path)
-                program = Program(path=path, root=self.programs_root,
-                                  title=path.stem, is_link=True, target=target)
-                if target and target.exists() and target.suffix == PROGRAM_SUFFIX:
-                    real = parse_program(target, self.programs_root)
-                    program.description = real.description
-                    program.schedule = real.schedule
-                    program.calls = real.calls
-                self.programs.append(program)
+            self._scan_programs(self.programs_root)
         if self.elements_root.exists():
             for path in sorted(self.elements_root.rglob(ELEMENT_FILE)):
                 self.elements.append(parse_element(path.parent, self.elements_root))
 
+    def _scan_programs(self, folder: Path) -> None:
+        for entry in sorted(folder.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            if (entry / PROGRAM_FILE).exists():
+                program = parse_program(entry, self.programs_root)
+                self._collect(program)
+            else:
+                self._scan_programs(entry)
+
+    def _collect(self, program: Program) -> None:
+        self.programs.append(program)
+        for child in program.children:
+            self._collect(child)
+
     # -- 逆引き -------------------------------------------------------------
 
     def element(self, address: str) -> Element | None:
-        for element in self.elements:
-            if element.address == address:
-                return element
-        return None
+        return next((e for e in self.elements if e.address == address), None)
 
-    def callers_of(self, address: str) -> list[Program]:
-        """この実行要素を呼んでいるプログラム。
+    def program(self, folder: Path) -> Program | None:
+        folder = folder.resolve()
+        return next((p for p in self.programs if p.folder.resolve() == folder), None)
 
-        要素は全て共有される前提なので、直す前にこれが見えないと触れない。
-        """
-        return [p for p in self.programs if address in p.calls]
-
-    def unresolved_calls(self) -> list[tuple[Program, str]]:
-        known = {e.address for e in self.elements}
-        out: list[tuple[Program, str]] = []
+    def refs_to(self, target: Path) -> list[tuple[Program, Ref]]:
+        """この実体を直下に置いているプログラム。改名や移動の影響範囲。"""
+        target = target.resolve()
+        out: list[tuple[Program, Ref]] = []
         for program in self.programs:
-            for call in program.calls:
-                if call not in known:
-                    out.append((program, call))
+            for ref in program.refs:
+                if ref.target is not None and ref.target.resolve() == target:
+                    out.append((program, ref))
         return out
 
+    def parent_of(self, program: Program) -> Program | None:
+        return self.program(program.folder.parent)
+
+    def unresolved_calls(self) -> list[tuple[Program, str]]:
+        return [(p, call) for p in self.programs for call in p.unresolved]
+
+    def broken_refs(self) -> list[tuple[Program, Ref]]:
+        return [(p, r) for p in self.programs for r in p.refs if r.kind == "missing"]
+
     def unused_elements(self) -> list[Element]:
-        used = {c for p in self.programs for c in p.calls}
-        return [e for e in self.elements if e.address not in used]
+        used = {r.target.resolve() for _p, r in
+                ((p, r) for p in self.programs for r in p.refs)
+                if r.target is not None}
+        return [e for e in self.elements if e.folder.resolve() not in used]
 
     def due_on(self, when: date) -> list[Program]:
         """その日に走るもの。時刻順、同時刻なら order 順、同値なら名前順。"""
         return sorted((p for p in self.programs if p.schedule.occurs_on(when)),
                       key=sort_key)
 
-    def programs_under(self, folder: Path) -> list[Program]:
-        """フォルダ配下の全プログラム。どの階層でも実行できる、の実体。"""
+    # -- 構造の変更 ---------------------------------------------------------
+
+    def rename(self, folder: Path, new_name: str) -> list[str]:
+        """フォルダ名を変える。名前空間の変更でもあり、呼び名の変更でもある。
+
+        書き換えるのは親の ``program.r10`` の呼び出しと、この実体を指している
+        ``.ref`` だけ。呼べるのが直下の子に限られているので、影響はそこで閉じる。
+        """
         folder = folder.resolve()
-        out = []
-        for program in self.programs:
-            try:
-                program.path.resolve().relative_to(folder)
-            except ValueError:
-                continue
-            out.append(program)
-        return out
+        old_name = folder.name
+        problem = check_name(new_name)
+        if problem:
+            raise ValueError(problem)
+        destination = folder.parent / new_name
+        if destination.exists():
+            raise ValueError(f"「{new_name}」は既にあります")
+
+        notes: list[str] = []
+        parent = self.program(folder.parent)
+        if parent is not None:
+            count = rename_calls(parent.file, old_name, new_name)
+            if count:
+                notes.append(f"{parent.name} の呼び出し {count} 箇所")
+
+        holders = self.refs_to(folder)
+        folder.rename(destination)
+        for program, ref in holders:
+            write_ref(ref.path.parent, ref.name, destination, self.root)
+            notes.append(f"{program.name} の参照「{ref.name}」")
+
+        self.reload()
+        return notes
+
+    def move(self, source: Path, into: Path) -> list[str]:
+        """フォルダを別の親の下へ動かす。参照は追従させる。"""
+        source = source.resolve()
+        into = into.resolve()
+        if into == source or into.is_relative_to(source):
+            raise ValueError("自分の中へは動かせません")
+        destination = into / source.name
+        if destination.exists():
+            raise ValueError(f"移動先に「{source.name}」が既にあります")
+
+        notes: list[str] = []
+        holders = self.refs_to(source)
+        parent = self.program(source.parent)
+        shutil.move(str(source), str(destination))
+        if parent is not None and parent.folder.resolve() != into:
+            notes.append(f"{parent.name} からは呼べなくなりました"
+                         f"（呼びたければ .ref を置いてください）")
+        for program, ref in holders:
+            write_ref(ref.path.parent, ref.name, destination, self.root)
+            notes.append(f"{program.name} の参照「{ref.name}」を追従")
+        self.reload()
+        return notes
+
+    def copy(self, source: Path, into: Path) -> Path:
+        """まるごと複製する。別物になるので参照は追従させない。"""
+        source = source.resolve()
+        destination = _free_name(into.resolve() / source.name)
+        shutil.copytree(source, destination)
+        self.reload()
+        return destination
+
+    def make_ref(self, target: Path, into: Path, name: str | None = None) -> Path:
+        """「これを呼べる」という宣言を直下に置く。"""
+        target = target.resolve()
+        name = name or target.name
+        path = _free_name(into.resolve() / f"{name}{REF_SUFFIX}")
+        write_ref(path.parent, path.stem, target, self.root)
+        self.reload()
+        return path
+
+    def make_group(self, into: Path, name: str) -> Path:
+        problem = check_name(name)
+        if problem:
+            raise ValueError(problem)
+        folder = into / name
+        if folder.exists():
+            raise ValueError(f"「{name}」は既にあります")
+        folder.mkdir(parents=True)
+        self.reload()
+        return folder
+
+    def trash(self, path: Path) -> Path:
+        """消さずに ``_trash/`` へ退ける。取り返しのつく操作にしておく。"""
+        bin_folder = self.root / "_trash"
+        bin_folder.mkdir(exist_ok=True)
+        destination = _free_name(bin_folder / path.name)
+        shutil.move(str(path), str(destination))
+        self.reload()
+        return destination
+
+
+def _free_name(path: Path) -> Path:
+    if not path.exists():
+        return path
+    stem, suffix = path.stem, path.suffix
+    for index in range(2, 100):
+        candidate = path.with_name(f"{stem}のコピー{index}{suffix}")
+        if not candidate.exists():
+            return candidate
+    raise ValueError("名前が決められません")
 
 
 def agenda(workspace: Workspace, start: date, days: int) -> list[tuple[date, list[Program]]]:
-    """日付が土日も含めて連続で並ぶ表。予定タブの中身。"""
-    out: list[tuple[date, list[Program]]] = []
-    for offset in range(days):
-        when = start + timedelta(days=offset)
-        out.append((when, workspace.due_on(when)))
-    return out
-
-
-def iter_tree(folder: Path, suffixes: Iterable[str]) -> list[Path]:
-    keep = tuple(suffixes)
-    entries = sorted(folder.iterdir(), key=lambda p: (p.is_file(), p.name))
-    return [p for p in entries if p.is_dir() or p.suffix.lower() in keep]
+    return [(start + timedelta(days=offset),
+             workspace.due_on(start + timedelta(days=offset)))
+            for offset in range(days)]

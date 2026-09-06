@@ -6,8 +6,8 @@
 @schedule 毎日 09:00
 """
 
-socia.session.ensure()
-もれ = socia.attendance.エラー一覧()
+ログイン()
+もれ = エラー一覧()
 
 for 件 in もれ:
-    notes.mail.下書き作成(宛先=件.社員番号, 本文=件.内容)
+    メール下書き(宛先=件.社員番号, 本文=件.内容)

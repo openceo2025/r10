@@ -21,19 +21,20 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 from typing import Any, Callable
 
 from r10.studio.editor import open_editor, reveal
 from r10.studio.model import (
     ELEMENT_FILE,
-    IMAGE_SUFFIXES,
-    LINK_SUFFIX,
-    PROGRAM_SUFFIX,
+    FILE_BUDGET,
+    PROGRAM_FILE,
+    REF_SUFFIX,
     WEEKDAYS,
     Program,
     Workspace,
     agenda,
+    read_ref,
     reorder,
     write_meta,
 )
@@ -174,23 +175,27 @@ def build_report(workspace: Workspace, record: RunRecord) -> str:
                     if p.address.replace(".", "/") == record.program), None)
     if program is not None:
         add("-" * 72)
-        add(f"プログラム  {program.path}")
+        add(f"プログラム  {program.file}")
         add("-" * 72)
         try:
-            add(program.path.read_text(encoding="utf-8"))
+            add(program.file.read_text(encoding="utf-8"))
         except OSError as exc:
             add(f"(読めません: {exc})")
         add("")
 
-        for address in program.calls:
-            element = workspace.element(address)
+        for ref in program.refs:
+            element = (workspace.element(
+                str(ref.target.relative_to(workspace.elements_root)
+                    ).replace("\\", "."))
+                if ref.target is not None and ref.kind == "element" else None)
             add("-" * 72)
             if element is None:
-                add(f"実行要素  {address}  ← 見つかりません")
+                add(f"参照  {ref.name}  →  {ref.shown}"
+                    + ("  ← 見つかりません" if ref.kind == "missing" else ""))
                 add("-" * 72)
                 add("")
                 continue
-            add(f"実行要素  {address}  ({element.file})")
+            add(f"実行要素  {ref.name}  →  {element.address}  ({element.file})")
             add("-" * 72)
             try:
                 add(element.file.read_text(encoding="utf-8"))
@@ -259,7 +264,11 @@ def button(parent, text, command, primary=False):
 
 
 class TreeView(tk.Frame):
-    """フォルダをそのまま映す木。左が木、右が中身。"""
+    """フォルダをそのまま映す木。左が木、右が中身。
+
+    木の上でフォルダを組み替えられる。動かした結果は本物のファイルシステムに
+    そのまま出るので、エクスプローラで開いても同じものが見える。
+    """
 
     def __init__(self, parent, app: "Studio", root: Path, kind: str):
         super().__init__(parent, bg=BG)
@@ -267,27 +276,42 @@ class TreeView(tk.Frame):
         self.root_path = root
         self.kind = kind  # "program" / "element"
         self.paths: dict[str, Path] = {}
+        self.clipboard: tuple[str, Path] | None = None
+        self._drag: str | None = None
 
         head = tk.Frame(self, bg=BG)
-        head.pack(fill="x", padx=20, pady=(16, 8))
+        head.pack(fill="x", padx=20, pady=(16, 4))
         tk.Label(head, text="業務" if kind == "program" else "システム",
                  bg=BG, fg=INK, font=("Meiryo UI", 17, "bold")).pack(side="left")
-        tk.Label(head, text=f"　{root}", bg=BG, fg=SUB,
+        tk.Label(head, text=f"　{root.name}/", bg=BG, fg=SUB,
                  font=UI_SMALL).pack(side="left")
         button(head, "フォルダを開く", lambda: reveal(self.root_path)).pack(side="right")
-        button(head, "再読み込み", self.refresh).pack(side="right", padx=6)
+        button(head, "再読み込み", self.app.refresh_all).pack(side="right", padx=6)
+        button(head, "新しいグループ",
+               lambda: self._new_group()).pack(side="right", padx=6)
+
+        self.hint = tk.Label(
+            self, bg=BG, fg=SUB, font=UI_SMALL, anchor="w",
+            text="ドラッグで移動、Ctrl+ドラッグで複製、Alt+ドラッグで参照。"
+                 "右クリックで同じことができる。")
+        self.hint.pack(fill="x", padx=20, pady=(0, 6))
 
         split = tk.Frame(self, bg=BG)
         split.pack(fill="both", expand=True, padx=20, pady=(0, 16))
 
         left = tk.Frame(split, bg=CARD, highlightbackground=LINE,
-                        highlightthickness=1, width=420)
+                        highlightthickness=1, width=430)
         left.pack(side="left", fill="both")
         left.pack_propagate(False)
         self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
         self.tree.pack(fill="both", expand=True, padx=2, pady=2)
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._select())
         self.tree.bind("<Double-1>", lambda _e: self._open_editor())
+        self.tree.bind("<Button-3>", self._context)
+        self.tree.bind("<ButtonPress-1>", self._drag_start)
+        self.tree.bind("<B1-Motion>", self._drag_move)
+        self.tree.bind("<ButtonRelease-1>", self._drag_drop)
+        self.tree.bind("<F2>", lambda _e: self._rename())
 
         right = tk.Frame(split, bg=CARD, highlightbackground=LINE,
                          highlightthickness=1)
@@ -298,65 +322,42 @@ class TreeView(tk.Frame):
         self.refresh()
         self._placeholder()
 
-    def _placeholder(self) -> None:
-        box = self._clear()
-        if self.kind == "program":
-            lines = [
-                "左から選んでください。",
-                "",
-                "フォルダを選ぶと、その配下をまとめて実行できます。",
-                "プログラムを選ぶと、呼んでいる実行要素が辿れます。",
-                "ダブルクリックでエディタが開きます。",
-            ]
-        else:
-            lines = [
-                "左から選んでください。",
-                "",
-                "実行要素は全て共有されます。直す前に「呼ばれている先」を"
-                "確かめてください。",
-                "ダブルクリックでエディタが開きます。",
-            ]
-        tk.Label(box, text="\n".join(lines), bg=CARD, fg=SUB, font=UI,
-                 justify="left", anchor="w", wraplength=460).pack(
-            fill="x", pady=6)
-
     # -- 木を作る -----------------------------------------------------------
 
     def refresh(self) -> None:
         selected = self.selected_path()
+        opened = {str(self.paths[node]) for node in self.paths
+                  if self.tree.exists(node) and self.tree.item(node, "open")}
         self.tree.delete(*self.tree.get_children())
         self.paths.clear()
-        if not self.root_path.exists():
-            return
-        self._insert_children("", self.root_path)
+        if self.root_path.exists():
+            self._insert(("", self.root_path), opened)
         if selected is not None:
             self._reselect(selected)
 
-    def _insert_children(self, parent: str, folder: Path) -> None:
+    def _insert(self, where: tuple[str, Path], opened: set[str]) -> None:
+        parent, folder = where
         try:
-            entries = sorted(folder.iterdir(),
-                             key=lambda p: (p.is_file(), p.name))
+            entries = sorted(folder.iterdir(), key=lambda p: (p.is_file(), p.name))
         except OSError:
             return
         for entry in entries:
-            if entry.name.startswith("."):
+            if entry.name.startswith(("_", ".")):
                 continue
             if entry.is_dir():
-                if self.kind == "element" and (entry / ELEMENT_FILE).exists():
-                    node = self.tree.insert(parent, "end",
-                                            text=f"  ◆ {entry.name}", open=False)
-                    self.paths[node] = entry / ELEMENT_FILE
-                    continue
-                node = self.tree.insert(parent, "end", text=f"  {entry.name}",
-                                        open=True)
+                if (entry / PROGRAM_FILE).exists():
+                    label, expand = f"  ▸ {entry.name}", str(entry) in opened
+                elif (entry / ELEMENT_FILE).exists():
+                    label, expand = f"  ◆ {entry.name}", False
+                else:
+                    label, expand = f"  {entry.name}", True
+                node = self.tree.insert(parent, "end", text=label, open=expand)
                 self.paths[node] = entry
-                self._insert_children(node, entry)
-            elif entry.suffix == PROGRAM_SUFFIX and self.kind == "program":
-                node = self.tree.insert(parent, "end", text=f"  ▸ {entry.stem}")
-                self.paths[node] = entry
-            elif entry.suffix == LINK_SUFFIX and self.kind == "program":
+                if not (entry / ELEMENT_FILE).exists():
+                    self._insert((node, entry), opened)
+            elif entry.suffix.lower() == REF_SUFFIX:
                 node = self.tree.insert(parent, "end",
-                                        text=f"  ⇢ {entry.stem}（流用）")
+                                        text=f"  ⇢ {entry.stem}")
                 self.paths[node] = entry
 
     def _reselect(self, path: Path) -> None:
@@ -368,9 +369,224 @@ class TreeView(tk.Frame):
 
     def selected_path(self) -> Path | None:
         selection = self.tree.selection()
-        if not selection:
-            return None
-        return self.paths.get(selection[0])
+        return self.paths.get(selection[0]) if selection else None
+
+    def _node_path(self, node: str) -> Path | None:
+        return self.paths.get(node)
+
+    def _drop_folder(self, path: Path | None) -> Path | None:
+        """ここに置く、と言われたときの実際の受け皿。"""
+        if path is None:
+            return self.root_path
+        if path.is_dir():
+            return path
+        return path.parent
+
+    # -- ドラッグ -----------------------------------------------------------
+
+    def _drag_start(self, event) -> None:
+        self._drag = self.tree.identify_row(event.y)
+
+    def _drag_move(self, event) -> None:
+        if not self._drag:
+            return
+        target = self.tree.identify_row(event.y)
+        if target and target != self._drag:
+            self.tree.selection_set(self._drag)
+            self.hint.configure(text=f"{self._action_name(event.state)}: "
+                                     f"{self.tree.item(target, 'text').strip()} へ")
+
+    @staticmethod
+    def _action_name(state: int) -> str:
+        if state & 0x0004:
+            return "複製"
+        if state & 0x20000 or state & 0x0008:
+            return "参照を作る"
+        return "移動"
+
+    def _drag_drop(self, event) -> None:
+        source_node, self._drag = self._drag, None
+        self.hint.configure(text="ドラッグで移動、Ctrl+ドラッグで複製、"
+                                 "Alt+ドラッグで参照。右クリックで同じことができる。")
+        if not source_node:
+            return
+        target_node = self.tree.identify_row(event.y)
+        if not target_node or target_node == source_node:
+            return
+        source = self._node_path(source_node)
+        into = self._drop_folder(self._node_path(target_node))
+        if source is None or into is None or source.parent == into:
+            return
+        self._apply(self._action_name(event.state), source, into)
+
+    # -- 右クリック ---------------------------------------------------------
+
+    def _context(self, event) -> None:
+        node = self.tree.identify_row(event.y)
+        if node:
+            self.tree.selection_set(node)
+        path = self.selected_path()
+        menu = tk.Menu(self, tearoff=0, font=UI_SMALL)
+
+        if path is not None:
+            menu.add_command(label="コピー",
+                             command=lambda: self._set_clipboard("copy", path))
+            menu.add_command(label="切り取り",
+                             command=lambda: self._set_clipboard("cut", path))
+            menu.add_separator()
+        if self.clipboard is not None:
+            what = self.clipboard[1].name
+            menu.add_command(label=f"「{what}」を貼り付け",
+                             command=lambda: self._paste("paste"))
+            menu.add_command(label=f"「{what}」への参照を作る",
+                             command=lambda: self._paste("ref"))
+            menu.add_separator()
+        menu.add_command(label="新しいグループ", command=self._new_group)
+        if path is not None:
+            menu.add_command(label="名前の変更  F2", command=self._rename)
+            menu.add_command(label="エクスプローラーで開く",
+                             command=lambda: reveal(path))
+            menu.add_separator()
+            menu.add_command(label="ゴミ箱へ", command=self._trash)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _set_clipboard(self, mode: str, path: Path) -> None:
+        self.clipboard = (mode, path)
+        self.hint.configure(text=f"「{path.name}」を{'複製' if mode == 'copy' else '移動'}"
+                                 "する準備ができました。置きたい場所で右クリック。")
+
+    def _paste(self, how: str) -> None:
+        if self.clipboard is None:
+            return
+        mode, source = self.clipboard
+        into = self._drop_folder(self.selected_path())
+        if into is None:
+            return
+        action = "参照を作る" if how == "ref" else ("複製" if mode == "copy" else "移動")
+        if self._apply(action, source, into) and mode == "cut" and how != "ref":
+            self.clipboard = None
+
+    # -- 実際に動かす -------------------------------------------------------
+
+    def _apply(self, action: str, source: Path, into: Path) -> bool:
+        workspace = self.app.workspace
+        try:
+            if action == "移動":
+                if not self._confirm_move(source, into):
+                    return False
+                notes = workspace.move(source, into)
+            elif action == "複製":
+                workspace.copy(source, into)
+                notes = []
+            else:
+                if source.suffix.lower() == REF_SUFFIX:
+                    raise ValueError("参照への参照は作れません")
+                workspace.make_ref(source, into)
+                notes = []
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("できませんでした", str(exc), parent=self)
+            return False
+        self.app.refresh_all()
+        if notes:
+            self.hint.configure(text="　".join(notes))
+        return True
+
+    def _confirm_move(self, source: Path, into: Path) -> bool:
+        holders = self.app.workspace.refs_to(source)
+        lines = [f"「{source.name}」を「{into.name}」の下へ移します。"]
+        if holders:
+            lines.append("")
+            lines.append(f"{len(holders)} 件の参照を追従させます:")
+            lines += [f"  {p.name} の「{r.name}」" for p, r in holders[:8]]
+        parent = self.app.workspace.program(source.parent)
+        if parent is not None:
+            lines.append("")
+            lines.append(f"「{parent.name}」からは呼べなくなります。")
+        return messagebox.askokcancel("移動", "\n".join(lines), parent=self)
+
+    def _rename(self) -> None:
+        path = self.selected_path()
+        if path is None or not path.is_dir():
+            return
+        workspace = self.app.workspace
+        holders = workspace.refs_to(path)
+        parent = workspace.program(path.parent)
+        note = ""
+        if parent is not None or holders:
+            where = []
+            if parent is not None:
+                where.append(f"{parent.name} の呼び出し")
+            where += [f"{p.name} の参照" for p, _r in holders[:5]]
+            note = "\n\n書き換わるもの:\n  " + "\n  ".join(where)
+
+        new_name = simpledialog.askstring(
+            "名前の変更", f"「{path.name}」の新しい名前{note}",
+            initialvalue=path.name, parent=self)
+        if not new_name or new_name == path.name:
+            return
+        try:
+            notes = workspace.rename(path, new_name)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("できませんでした", str(exc), parent=self)
+            return
+        self.app.refresh_all()
+        self.hint.configure(text="書き換えました: " + ("　".join(notes) or "なし"))
+
+    def _new_group(self) -> None:
+        into = self._drop_folder(self.selected_path()) or self.root_path
+        name = simpledialog.askstring(
+            "新しいグループ", f"「{into.name}」の下に作るグループの名前",
+            parent=self)
+        if not name:
+            return
+        try:
+            self.app.workspace.make_group(into, name)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("できませんでした", str(exc), parent=self)
+            return
+        self.app.refresh_all()
+
+    def _trash(self) -> None:
+        path = self.selected_path()
+        if path is None:
+            return
+        holders = self.app.workspace.refs_to(path)
+        warning = ""
+        if holders:
+            warning = (f"\n\n{len(holders)} 件から参照されています。"
+                       "参照は壊れたまま残ります:\n  "
+                       + "\n  ".join(f"{p.name} の「{r.name}」" for p, r in holders[:6]))
+        if not messagebox.askokcancel(
+                "ゴミ箱へ",
+                f"「{path.name}」を _trash/ へ移します。消しはしません。{warning}",
+                parent=self):
+            return
+        self.app.workspace.trash(path)
+        self.app.refresh_all()
+
+    def _open_editor(self) -> None:
+        path = self.selected_path()
+        if path is None:
+            return
+        if path.is_dir():
+            for name in (PROGRAM_FILE, ELEMENT_FILE):
+                if (path / name).exists():
+                    open_editor(self, path / name, self.app.workspace)
+                    return
+        elif path.suffix.lower() == REF_SUFFIX:
+            self._follow_ref(path)
+
+    def _follow_ref(self, path: Path) -> None:
+        ref = read_ref(path, self.app.workspace.root)
+        if ref.target is None or not ref.target.exists():
+            messagebox.showinfo("参照", f"参照先が見つかりません。\n{ref.shown}",
+                                parent=self)
+            return
+        for name in (PROGRAM_FILE, ELEMENT_FILE):
+            if (ref.target / name).exists():
+                open_editor(self, ref.target / name, self.app.workspace)
+                return
+        reveal(ref.target)
 
     # -- 右側 ---------------------------------------------------------------
 
@@ -379,21 +595,32 @@ class TreeView(tk.Frame):
             child.destroy()
         return self.detail.body
 
+    def _placeholder(self) -> None:
+        box = self._clear()
+        if self.kind == "program":
+            text = ("左から選んでください。\n\n"
+                    "▸ が付いているものがプログラムで、実行できます。\n"
+                    "付いていないフォルダはただのグルーピングです。\n"
+                    "⇢ は参照。そのプログラムから呼べるものです。")
+        else:
+            text = ("左から選んでください。\n\n"
+                    "◆ が実行要素です。全て共有されるので、直す前に\n"
+                    "「使っているプログラム」を確かめてください。")
+        tk.Label(box, text=text, bg=CARD, fg=SUB, font=UI, justify="left",
+                 anchor="w", wraplength=470).pack(fill="x", pady=6)
+
     def _select(self) -> None:
         path = self.selected_path()
         if path is None:
             return
-        if path.is_dir():
-            self._show_folder(path)
-        elif path.name == ELEMENT_FILE:
-            self._show_element(path.parent)
-        else:
+        if path.is_file():
+            self._show_ref(path)
+        elif (path / PROGRAM_FILE).exists():
             self._show_program(path)
-
-    def _open_editor(self) -> None:
-        path = self.selected_path()
-        if path is not None and path.is_file():
-            open_editor(self, path, self.app.workspace)
+        elif (path / ELEMENT_FILE).exists():
+            self._show_element(path)
+        else:
+            self._show_group(path)
 
     def _header(self, box, title, subtitle) -> None:
         tk.Label(box, text=title, bg=CARD, fg=INK,
@@ -401,43 +628,63 @@ class TreeView(tk.Frame):
         tk.Label(box, text=subtitle, bg=CARD, fg=SUB, font=UI_SMALL,
                  anchor="w").pack(fill="x", pady=(2, 12))
 
-    def _show_folder(self, folder: Path) -> None:
-        box = self._clear()
-        under = self.app.workspace.programs_under(folder) if self.kind == "program" else []
-        rel = folder.relative_to(self.root_path)
-        self._header(box, folder.name, str(rel))
-
-        if self.kind == "program":
-            tk.Label(box, text=f"配下のプログラム  {len(under)} 件", bg=CARD,
-                     fg=INK, font=UI_BOLD, anchor="w").pack(fill="x")
-            tk.Label(box, text="フォルダはどの階層でも実行できる。"
-                              "選んだ場所より下を、名前順にまとめて走らせる。",
-                     bg=CARD, fg=SUB, font=UI_SMALL, anchor="w",
-                     wraplength=520, justify="left").pack(fill="x", pady=(2, 8))
-            for program in under:
-                tk.Label(box, text=f"　▸ {program.name}　{program.schedule.raw}",
-                         bg=CARD, fg=INK, font=UI, anchor="w").pack(fill="x")
-
+    def _buttons(self, box, *items) -> None:
         row = tk.Frame(box, bg=CARD)
         row.pack(anchor="w", pady=16)
-        if under:
-            button(row, f"▶ ここから下をまとめて実行（{len(under)}件）",
-                   lambda: self.app.start_run(under), primary=True
-                   ).pack(side="left", padx=(0, 6))
-        button(row, "エクスプローラーで開く", lambda: reveal(folder)).pack(side="left", padx=3)
+        for index, (text, command, primary) in enumerate(items):
+            button(row, text, command, primary=primary).pack(
+                side="left", padx=(0 if index == 0 else 3, 3))
 
-    def _show_program(self, path: Path) -> None:
+    def _show_group(self, folder: Path) -> None:
         box = self._clear()
-        program = next((p for p in self.app.workspace.programs
-                        if p.path == path), None)
+        rel = folder.relative_to(self.root_path)
+        self._header(box, folder.name, str(rel))
+        contents = [p for p in folder.iterdir() if p.is_dir()]
+        tk.Label(box, text="これはグルーピングのフォルダです。実行はできません。",
+                 bg=CARD, fg=SUB, font=UI, anchor="w", wraplength=470,
+                 justify="left").pack(fill="x")
+        tk.Label(box, text=f"\n中にあるもの  {len(contents)}", bg=CARD, fg=INK,
+                 font=UI_BOLD, anchor="w").pack(fill="x")
+        for entry in contents:
+            is_program = (entry / PROGRAM_FILE).exists()
+            is_element = (entry / ELEMENT_FILE).exists()
+            mark = "▸" if is_program else ("◆" if is_element else "")
+            tk.Label(box, text=f"　{mark} {entry.name}", bg=CARD, fg=INK,
+                     font=UI, anchor="w").pack(fill="x")
+        self._buttons(box,
+                      ("新しいグループ", self._new_group, False),
+                      ("エクスプローラーで開く", lambda: reveal(folder), False))
+
+    def _show_ref(self, path: Path) -> None:
+        box = self._clear()
+        ref = read_ref(path, self.app.workspace.root)
+        self._header(box, ref.name, "参照")
+        tk.Label(box, text="このプログラムから、この名前で呼べます。",
+                 bg=CARD, fg=SUB, font=UI, anchor="w").pack(fill="x")
+        tk.Label(box, text=f"\n参照先", bg=CARD, fg=INK, font=UI_BOLD,
+                 anchor="w").pack(fill="x")
+        colour = BAD if ref.kind == "missing" else ACCENT
+        link = tk.Label(box, text=f"　{ref.shown}", bg=CARD, fg=colour,
+                        font=UI, anchor="w", cursor="hand2")
+        link.pack(fill="x")
+        link.bind("<Button-1>", lambda _e: self._follow_ref(path))
+        tk.Label(box, text=f"　種類: {ref.kind}", bg=CARD, fg=SUB,
+                 font=UI_SMALL, anchor="w").pack(fill="x", pady=(4, 0))
+        self._buttons(box,
+                      ("参照先を開く", lambda: self._follow_ref(path), True),
+                      ("エクスプローラーで開く", lambda: reveal(path), False))
+
+    def _show_program(self, folder: Path) -> None:
+        box = self._clear()
+        program = self.app.workspace.program(folder)
         if program is None:
-            self._header(box, path.stem, str(path))
+            self._header(box, folder.name, str(folder))
             return
         self._header(box, program.title,
-                     f"{program.domain}　{program.schedule.raw}")
+                     f"{program.parent_path}　{program.schedule.raw}")
         if program.description:
             tk.Label(box, text=program.description, bg=CARD, fg=INK, font=UI,
-                     wraplength=520, justify="left", anchor="w").pack(
+                     wraplength=470, justify="left", anchor="w").pack(
                 fill="x", pady=(0, 12))
 
         if program.inputs:
@@ -448,31 +695,56 @@ class TreeView(tk.Frame):
                          anchor="w").pack(fill="x")
             tk.Frame(box, bg=CARD, height=10).pack()
 
-        tk.Label(box, text=f"呼んでいる実行要素  {len(program.calls)}", bg=CARD,
-                 fg=INK, font=UI_BOLD, anchor="w").pack(fill="x")
-        known = {e.address for e in self.app.workspace.elements}
-        for call in program.calls:
-            found = call in known
+        names = program.callable_names
+        tk.Label(box, text=f"呼べるもの  {len(names)}", bg=CARD, fg=INK,
+                 font=UI_BOLD, anchor="w").pack(fill="x")
+        tk.Label(box, text="直下にあるものだけ。孫は呼べません。",
+                 bg=CARD, fg=SUB, font=UI_SMALL, anchor="w").pack(fill="x")
+        for name, thing in names.items():
             row = tk.Frame(box, bg=CARD)
             row.pack(fill="x")
-            label = tk.Label(row, text=f"　{call}", bg=CARD,
-                             fg=ACCENT if found else BAD, font=UI,
-                             cursor="hand2" if found else "arrow", anchor="w")
+            used = name in program.calls
+            kind = "子プログラム" if isinstance(thing, Program) else thing.kind
+            target = (thing.folder if isinstance(thing, Program) else thing.target)
+            label = tk.Label(row, text=f"　{name}", bg=CARD,
+                             fg=ACCENT if used else SUB, font=UI,
+                             cursor="hand2", anchor="w")
             label.pack(side="left")
-            if found:
+            if target is not None:
                 label.bind("<Button-1>",
-                           lambda _e, c=call: self.app.open_element(c))
-            else:
-                tk.Label(row, text="　← まだ無い", bg=CARD, fg=BAD,
-                         font=UI_SMALL).pack(side="left")
+                           lambda _e, t=target: self._open_target(t))
+            tk.Label(row, text=f"　{kind}" + ("" if used else "　※呼ばれていない"),
+                     bg=CARD, fg=SUB if used else WARN,
+                     font=UI_SMALL).pack(side="left")
 
-        row = tk.Frame(box, bg=CARD)
-        row.pack(anchor="w", pady=16)
-        button(row, "▶ 実行", lambda: self.app.start_run([program]),
-               primary=True).pack(side="left", padx=(0, 6))
-        button(row, "エディタで開く",
-               lambda: open_editor(self, path, self.app.workspace)).pack(side="left", padx=3)
-        button(row, "エクスプローラーで開く", lambda: reveal(path)).pack(side="left", padx=3)
+        if program.unresolved:
+            tk.Label(box, text=f"\n呼んでいるのに直下に無いもの  {len(program.unresolved)}",
+                     bg=CARD, fg=BAD, font=UI_BOLD, anchor="w").pack(fill="x")
+            tk.Label(box, text="ここに参照を置くか、子プログラムを作ってください。",
+                     bg=CARD, fg=SUB, font=UI_SMALL, anchor="w").pack(fill="x")
+            for call in program.unresolved:
+                tk.Label(box, text=f"　{call}", bg=CARD, fg=BAD, font=UI,
+                         anchor="w").pack(fill="x")
+
+        count = program.entry_count
+        tk.Label(box, text=f"\nフォルダの中身  {count} / {FILE_BUDGET}", bg=CARD,
+                 fg=SUB if count <= FILE_BUDGET else BAD, font=UI_SMALL,
+                 anchor="w").pack(fill="x")
+
+        self._buttons(
+            box,
+            ("▶ 実行", lambda: self.app.start_run([program]), True),
+            ("エディタで開く",
+             lambda: open_editor(self, program.file, self.app.workspace), False),
+            ("エクスプローラーで開く", lambda: reveal(folder), False),
+        )
+
+    def _open_target(self, target: Path) -> None:
+        for name in (PROGRAM_FILE, ELEMENT_FILE):
+            if (target / name).exists():
+                open_editor(self, target / name, self.app.workspace)
+                return
+        reveal(target)
 
     def _show_element(self, folder: Path) -> None:
         box = self._clear()
@@ -484,7 +756,7 @@ class TreeView(tk.Frame):
         self._header(box, element.title, element.address)
         if element.description:
             tk.Label(box, text=element.description, bg=CARD, fg=INK, font=UI,
-                     wraplength=520, justify="left", anchor="w").pack(
+                     wraplength=470, justify="left", anchor="w").pack(
                 fill="x", pady=(0, 12))
 
         grid = tk.Frame(box, bg=CARD)
@@ -499,20 +771,20 @@ class TreeView(tk.Frame):
             tk.Label(row, text=value, bg=CARD, fg=INK, font=UI,
                      anchor="w").pack(side="left")
 
-        callers = self.app.workspace.callers_of(element.address)
-        tk.Label(box, text=f"\n呼ばれている先  {len(callers)}", bg=CARD, fg=INK,
-                 font=UI_BOLD, anchor="w").pack(fill="x")
+        holders = self.app.workspace.refs_to(folder)
+        tk.Label(box, text=f"\n使っているプログラム  {len(holders)}", bg=CARD,
+                 fg=INK, font=UI_BOLD, anchor="w").pack(fill="x")
         tk.Label(box, text="実行要素は共有される。直す前にここを見ること。",
                  bg=CARD, fg=SUB, font=UI_SMALL, anchor="w").pack(fill="x")
-        for caller in callers or []:
-            link = tk.Label(box, text=f"　{caller.domain} / {caller.name}",
+        for program, ref in holders:
+            link = tk.Label(box, text=f"　{program.address}　（{ref.name} として）",
                             bg=CARD, fg=ACCENT, font=UI, cursor="hand2",
                             anchor="w")
             link.pack(fill="x")
-            link.bind("<Button-1>",
-                      lambda _e, p=caller.path: open_editor(self, p, self.app.workspace))
-        if not callers:
-            tk.Label(box, text="　どこからも呼ばれていない", bg=CARD, fg=WARN,
+            link.bind("<Button-1>", lambda _e, p=program: open_editor(
+                self, p.file, self.app.workspace))
+        if not holders:
+            tk.Label(box, text="　どこからも使われていない", bg=CARD, fg=WARN,
                      font=UI, anchor="w").pack(fill="x")
 
         tk.Label(box, text=f"\n画像部品  {len(element.parts)}", bg=CARD, fg=INK,
@@ -541,18 +813,17 @@ class TreeView(tk.Frame):
             tk.Label(box, text="　まだ無い（Win+Shift+S で切り抜いて登録する）",
                      bg=CARD, fg=SUB, font=UI_SMALL, anchor="w").pack(fill="x")
 
-        count = element.file_count
-        tk.Label(box, text=f"\nフォルダ内のファイル  {count} / 10", bg=CARD,
-                 fg=SUB if count <= 10 else BAD, font=UI_SMALL,
+        count = element.entry_count
+        tk.Label(box, text=f"\nフォルダの中身  {count} / {FILE_BUDGET}", bg=CARD,
+                 fg=SUB if count <= FILE_BUDGET else BAD, font=UI_SMALL,
                  anchor="w").pack(fill="x")
 
-        row = tk.Frame(box, bg=CARD)
-        row.pack(anchor="w", pady=16)
-        button(row, "エディタで開く",
-               lambda: open_editor(self, element.file, self.app.workspace),
-               primary=True).pack(side="left", padx=(0, 6))
-        button(row, "エクスプローラーで開く",
-               lambda: reveal(element.folder)).pack(side="left", padx=3)
+        self._buttons(
+            box,
+            ("エディタで開く",
+             lambda: open_editor(self, element.file, self.app.workspace), True),
+            ("エクスプローラーで開く", lambda: reveal(element.folder), False),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -639,7 +910,7 @@ class AgendaView(tk.Frame):
                  width=2).pack(side="left", padx=(8, 2), pady=5)
         tk.Label(card, text=program.name, bg=CARD, fg=INK,
                  font=UI).pack(side="left")
-        tk.Label(card, text=f"　{program.domain}", bg=CARD, fg=SUB,
+        tk.Label(card, text=f"　{program.parent_path}", bg=CARD, fg=SUB,
                  font=UI_SMALL).pack(side="left")
 
         # 右から詰める。時刻は押すと予定ダイアログが出る（唯一の導線）
@@ -715,7 +986,7 @@ class IssuesView(tk.Frame):
 
         unresolved = workspace.unresolved_calls()
         if unresolved:
-            lines = "\n".join(f"{p.domain} / {p.name}  →  {call}"
+            lines = "\n".join(f"{p.address}  →  {call}"
                               for p, call in unresolved[:8])
             self._card(body, "⚠", WARN,
                        f"参照先の無い呼び出しが {len(unresolved)} 件", "—",
@@ -730,11 +1001,11 @@ class IssuesView(tk.Frame):
                        f"どこからも呼ばれていない実行要素が {len(unused)} 件", "—",
                        lines, [])
 
-        fat = [e for e in workspace.elements if e.file_count > 10]
+        fat = [e for e in workspace.elements if e.entry_count > FILE_BUDGET]
         if fat:
             self._card(body, "⚠", WARN,
-                       f"ファイルが 10 を超えるフォルダが {len(fat)} 件", "—",
-                       "\n".join(f"{e.address}  {e.file_count} ファイル" for e in fat),
+                       f"ファイルが {FILE_BUDGET} を超えるフォルダが {len(fat)} 件", "—",
+                       "\n".join(f"{e.address}  {e.entry_count} ファイル" for e in fat),
                        [])
 
         if not body.winfo_children():
@@ -869,7 +1140,7 @@ class ScheduleDialog(tk.Toplevel):
         tk.Label(self, text=program.title, bg=BG, fg=INK,
                  font=("Meiryo UI", 14, "bold")).pack(anchor="w", padx=22,
                                                       pady=(18, 2))
-        tk.Label(self, text=str(program.path.name), bg=BG, fg=SUB,
+        tk.Label(self, text=program.address, bg=BG, fg=SUB,
                  font=UI_SMALL).pack(anchor="w", padx=22, pady=(0, 14))
 
         schedule = program.schedule
@@ -939,7 +1210,7 @@ class ScheduleDialog(tk.Toplevel):
             raw = f"毎週 {self.weekday.get()} {clock}".strip()
         else:
             raw = f"毎月 {self.day.get()} {clock}".strip()
-        write_meta(self.program.path, "schedule", raw)
+        write_meta(self.program.file, "schedule", raw)
         self.destroy()
         self.on_save()
 
@@ -1077,7 +1348,7 @@ class Studio(tk.Tk):
         self.run_queue = []
         if program is not None:
             record = RunRecord(
-                f"{program.domain}/{program.name}".lstrip("/"),
+                program.address.replace(".", "/"),
                 "たったいま", "1分42秒", "ok", "（実行エンジンとは未接続）",
                 0, 0,
                 {"（この実行は模擬）": "上位層インタプリタはこれから作る"},
@@ -1147,7 +1418,7 @@ class Studio(tk.Tk):
         self.run_queue = []
         if program is not None:
             self.runs.insert(0, RunRecord(
-                f"{program.domain}/{program.name}".lstrip("/"),
+                program.address.replace(".", "/"),
                 "たったいま", "0分12秒", "bad", "人が中止しました", 0, 0,
                 {}, ["run    人が中止  画面はそのまま"], []))
             self.views["history"].refresh()

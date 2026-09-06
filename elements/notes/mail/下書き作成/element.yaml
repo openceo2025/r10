@@ -1,0 +1,16 @@
+name: notes.mail.下書き作成
+title: メールの下書きを作る
+description: |
+  【未着手】Notes で新規メールを開き、宛先と本文を入れて下書き保存する。
+
+inputs:
+  宛先:
+  本文:
+
+outputs:
+  状態:
+
+steps:
+  - say: Notes のウィンドウを前面にする
+    window: "Notes"
+    timeout: 30

@@ -1,4 +1,4 @@
-"""ワークスペースの読み取り。画面は起動しないので、モデルだけを見る。"""
+"""ワークスペースの読み取りと組み替え。画面は起動せず、モデルだけを見る。"""
 
 from __future__ import annotations
 
@@ -7,29 +7,275 @@ from pathlib import Path
 
 import pytest
 
-from r10.studio.model import Schedule, Workspace, agenda, parse_program
+from r10.studio.model import (
+    DEFAULT_ORDER,
+    PROGRAM_FILE,
+    REF_SUFFIX,
+    Schedule,
+    Workspace,
+    agenda,
+    check_name,
+    parse_program,
+    read_ref,
+    reorder,
+    sort_key,
+    write_meta,
+    write_ref,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# ---------------------------------------------------------------------------
+# 種データ（本物のワークスペース）
+# ---------------------------------------------------------------------------
+
+
 @pytest.fixture(scope="module")
-def workspace() -> Workspace:
+def seeded() -> Workspace:
     return Workspace.load(ROOT)
 
 
-# --- 予定 -------------------------------------------------------------------
+def test_the_seeded_workspace_loads(seeded: Workspace):
+    assert seeded.programs
+    assert seeded.elements
+    assert any(p.name == "日次処理" for p in seeded.programs)
 
 
-@pytest.mark.parametrize(
-    "raw,kind,occurs,misses",
-    [
-        ("毎日 09:00", "毎日", date(2026, 9, 6), None),
-        ("毎週 月 08:30", "毎週", date(2026, 9, 7), date(2026, 9, 8)),
-        ("毎月 15日 10:00", "毎月", date(2026, 9, 15), date(2026, 9, 16)),
-        ("毎月 末日 17:00", "毎月", date(2026, 9, 30), date(2026, 9, 29)),
-        ("手動", "手動", None, date(2026, 9, 6)),
-    ],
-)
+def test_a_folder_without_program_r10_is_not_a_program(seeded: Workspace):
+    """勤怠管理 は器。実行できるのはその下のプログラムだけ。"""
+    assert seeded.program(seeded.programs_root / "勤怠管理") is None
+    assert seeded.program(seeded.programs_root / "勤怠管理" / "日次処理") is not None
+
+
+def test_a_child_program_is_nested_and_addressed_by_its_path(seeded: Workspace):
+    child = seeded.program(
+        seeded.programs_root / "勤怠管理" / "日次処理" / "エラー記録")
+    assert child is not None
+    assert child.address == "勤怠管理.日次処理.エラー記録"
+
+
+def test_a_ref_can_point_at_a_program(seeded: Workspace):
+    """流用の実体。月次締めは日次処理を .ref で直下に置いて呼ぶ。"""
+    monthly = seeded.program(seeded.programs_root / "勤怠管理" / "月次締め")
+    assert monthly is not None
+    ref = next(r for r in monthly.refs if r.name == "日次処理")
+    assert ref.kind == "program"
+
+
+def test_a_ref_can_point_at_an_element(seeded: Workspace):
+    daily = seeded.program(seeded.programs_root / "勤怠管理" / "日次処理")
+    assert daily is not None
+    ref = next(r for r in daily.refs if r.name == "ログイン")
+    assert ref.kind == "element"
+
+
+def test_refs_to_finds_every_program_that_holds_one(seeded: Workspace):
+    """共有される要素を直す前に、誰が持っているか見えないと触れない。"""
+    login = seeded.elements_root / "socia" / "session" / "ensure"
+    holders = seeded.refs_to(login)
+    assert len(holders) >= 3
+    assert all(ref.name == "ログイン" for _p, ref in holders)
+
+
+# ---------------------------------------------------------------------------
+# 呼べるのは直下の子だけ
+# ---------------------------------------------------------------------------
+
+
+def build(tmp_path: Path, layout: dict[str, str | dict]) -> Workspace:
+    """``{"勤怠/日次": "<program.r10 の中身>", "勤怠/日次/子": {...}}`` から作る。"""
+    for relative, content in layout.items():
+        folder = tmp_path / "programs" / relative
+        folder.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, str):
+            (folder / PROGRAM_FILE).write_text(content.lstrip("\n"), encoding="utf-8")
+    (tmp_path / "elements").mkdir(exist_ok=True)
+    return Workspace.load(tmp_path)
+
+
+ONE = '"""ひとつ\n\n@schedule 毎日 09:00\n"""\n\n子を呼ぶ()\n'
+
+
+def test_only_direct_children_are_callable(tmp_path: Path):
+    workspace = build(tmp_path, {
+        "親": '"""親"""\n\n子()\n孫()\n',
+        "親/子": '"""子"""\n\n孫()\n',
+        "親/子/孫": '"""孫"""\n\nなにもしない\n',
+    })
+    parent = workspace.program(workspace.programs_root / "親")
+    assert parent is not None
+    assert set(parent.callable_names) == {"子"}
+    # 孫は呼び出しに書いてあるが、直下にいないので未解決
+    assert parent.unresolved == ["孫"]
+
+    child = workspace.program(workspace.programs_root / "親" / "子")
+    assert child is not None and set(child.callable_names) == {"孫"}
+
+
+def test_a_ref_makes_something_callable(tmp_path: Path):
+    workspace = build(tmp_path, {
+        "呼ぶ側": '"""呼ぶ側"""\n\nよそ()\n',
+        "よそ": '"""よそ"""\n\nなにもしない\n',
+    })
+    caller = workspace.programs_root / "呼ぶ側"
+    assert workspace.program(caller).unresolved == ["よそ"]
+
+    write_ref(caller, "よそ", workspace.programs_root / "よそ", tmp_path)
+    workspace.reload()
+    assert workspace.program(caller).unresolved == []
+
+
+def test_a_ref_can_rename_what_it_points_at(tmp_path: Path):
+    """同じ実体を、プログラムごとに違う呼び名で持てる。"""
+    workspace = build(tmp_path, {
+        "呼ぶ側": '"""呼ぶ側"""\n\nログイン()\n',
+        "実体": '"""実体"""\n\nなにもしない\n',
+    })
+    write_ref(workspace.programs_root / "呼ぶ側", "ログイン",
+              workspace.programs_root / "実体", tmp_path)
+    workspace.reload()
+    assert workspace.program(workspace.programs_root / "呼ぶ側").unresolved == []
+
+
+def test_a_broken_ref_is_reported(tmp_path: Path):
+    workspace = build(tmp_path, {"孤独": '"""孤独"""\n\nどこか()\n'})
+    (workspace.programs_root / "孤独" / f"どこか{REF_SUFFIX}").write_text(
+        "elements/存在しない\n", encoding="utf-8")
+    workspace.reload()
+    broken = workspace.broken_refs()
+    assert len(broken) == 1 and broken[0][1].name == "どこか"
+
+
+def test_lnk_files_are_ignored(tmp_path: Path):
+    """エクスプローラで Alt+ドラッグしても、r10 はそれを見ない。"""
+    workspace = build(tmp_path, {"親": '"""親"""\n\nよそ()\n'})
+    (workspace.programs_root / "親" / "よそ.lnk").write_bytes(b"binary junk")
+    workspace.reload()
+    parent = workspace.program(workspace.programs_root / "親")
+    assert parent.callable_names == {}
+    assert parent.unresolved == ["よそ"]
+
+
+def test_keywords_are_not_mistaken_for_calls(tmp_path: Path):
+    workspace = build(tmp_path, {
+        "分岐": '"""分岐"""\n\nもの = 取る()\nif もの.状態 != "本確":\n    記録(理由=もの.状態)\n',
+    })
+    program = workspace.program(workspace.programs_root / "分岐")
+    assert set(program.calls) == {"取る", "記録"}
+
+
+# ---------------------------------------------------------------------------
+# 名前と構造の変更
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name,ok", [
+    ("日次処理", True), ("socia", True), ("a.b", False), ("a/b", False),
+    ("", False), ("_予約", False), ("だめ?", False),
+])
+def test_check_name(name, ok):
+    assert (check_name(name) is None) is ok
+
+
+def test_rename_rewrites_the_parents_call(tmp_path: Path):
+    """呼べるのが直下の子だけなので、波及先は親 1 つに閉じる。"""
+    workspace = build(tmp_path, {
+        "親": '"""親"""\n\n子(値=1)\n',
+        "親/子": '"""子"""\n\nなにもしない\n',
+    })
+    notes = workspace.rename(workspace.programs_root / "親" / "子", "新しい子")
+    assert notes
+    text = (workspace.programs_root / "親" / PROGRAM_FILE).read_text(encoding="utf-8")
+    assert "新しい子(値=1)" in text
+    assert workspace.program(workspace.programs_root / "親").unresolved == []
+
+
+def test_rename_follows_every_ref(tmp_path: Path):
+    workspace = build(tmp_path, {
+        "呼ぶ側": '"""呼ぶ側"""\n\n実体()\n',
+        "実体": '"""実体"""\n\nなにもしない\n',
+    })
+    write_ref(workspace.programs_root / "呼ぶ側", "実体",
+              workspace.programs_root / "実体", tmp_path)
+    workspace.reload()
+    workspace.rename(workspace.programs_root / "実体", "別名")
+
+    ref = read_ref(workspace.programs_root / "呼ぶ側" / f"実体{REF_SUFFIX}", tmp_path)
+    assert ref.target == (workspace.programs_root / "別名").resolve()
+    assert workspace.program(workspace.programs_root / "呼ぶ側").unresolved == []
+
+
+def test_rename_refuses_an_illegal_name(tmp_path: Path):
+    workspace = build(tmp_path, {"もの": '"""もの"""\n\nなにもしない\n'})
+    with pytest.raises(ValueError):
+        workspace.rename(workspace.programs_root / "もの", "だめ.な名前")
+
+
+def test_move_takes_refs_with_it(tmp_path: Path):
+    workspace = build(tmp_path, {
+        "呼ぶ側": '"""呼ぶ側"""\n\n実体()\n',
+        "実体": '"""実体"""\n\nなにもしない\n',
+        "置き場": '"""置き場"""\n\nなにもしない\n',
+    })
+    write_ref(workspace.programs_root / "呼ぶ側", "実体",
+              workspace.programs_root / "実体", tmp_path)
+    workspace.reload()
+    workspace.move(workspace.programs_root / "実体",
+                   workspace.programs_root / "置き場")
+
+    ref = read_ref(workspace.programs_root / "呼ぶ側" / f"実体{REF_SUFFIX}", tmp_path)
+    assert ref.target == (workspace.programs_root / "置き場" / "実体").resolve()
+    assert ref.kind == "program"
+
+
+def test_move_into_itself_is_refused(tmp_path: Path):
+    workspace = build(tmp_path, {"親": '"""親"""\n\nなにもしない\n',
+                                 "親/子": '"""子"""\n\nなにもしない\n'})
+    with pytest.raises(ValueError):
+        workspace.move(workspace.programs_root / "親",
+                       workspace.programs_root / "親" / "子")
+
+
+def test_copy_is_a_separate_thing(tmp_path: Path):
+    workspace = build(tmp_path, {"もと": '"""もと"""\n\nなにもしない\n',
+                                 "先": '"""先"""\n\nなにもしない\n'})
+    made = workspace.copy(workspace.programs_root / "もと",
+                          workspace.programs_root / "先")
+    assert made.exists() and (made / PROGRAM_FILE).exists()
+    assert (workspace.programs_root / "もと").exists()
+
+
+def test_make_group_and_trash(tmp_path: Path):
+    workspace = build(tmp_path, {"もの": '"""もの"""\n\nなにもしない\n'})
+    group = workspace.make_group(workspace.programs_root, "新しい束")
+    assert group.is_dir()
+    assert workspace.program(group) is None  # 器なので実行できない
+
+    gone = workspace.trash(workspace.programs_root / "もの")
+    assert gone.parent.name == "_trash"
+    assert not (workspace.programs_root / "もの").exists()
+
+
+def test_trash_does_not_delete(tmp_path: Path):
+    """取り返しのつく操作にしておく。"""
+    workspace = build(tmp_path, {"もの": '"""もの"""\n\nなにもしない\n'})
+    gone = workspace.trash(workspace.programs_root / "もの")
+    assert (gone / PROGRAM_FILE).exists()
+
+
+# ---------------------------------------------------------------------------
+# 予定と順序
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw,kind,occurs,misses", [
+    ("毎日 09:00", "毎日", date(2026, 9, 6), None),
+    ("毎週 月 08:30", "毎週", date(2026, 9, 7), date(2026, 9, 8)),
+    ("毎月 15日 10:00", "毎月", date(2026, 9, 15), date(2026, 9, 16)),
+    ("毎月 末日 17:00", "毎月", date(2026, 9, 30), date(2026, 9, 29)),
+    ("手動", "手動", None, date(2026, 9, 6)),
+])
 def test_schedule(raw, kind, occurs, misses):
     schedule = Schedule.parse(raw)
     assert schedule.kind == kind
@@ -40,230 +286,109 @@ def test_schedule(raw, kind, occurs, misses):
 
 
 def test_weekend_is_a_normal_day():
-    """予定タブは土日も畳まずに並べる。毎日のものは土日にも出る。"""
+    """予定タブは土日も畳まずに並べる。"""
     daily = Schedule.parse("毎日 09:00")
-    assert daily.occurs_on(date(2026, 9, 5))  # 土
-    assert daily.occurs_on(date(2026, 9, 6))  # 日
+    assert daily.occurs_on(date(2026, 9, 5)) and daily.occurs_on(date(2026, 9, 6))
 
 
-# --- プログラム -------------------------------------------------------------
-
-
-def test_program_metadata_comes_from_the_docstring(tmp_path: Path):
-    path = tmp_path / "試し.r10"
-    path.write_text(
+def test_metadata_comes_from_the_docstring(tmp_path: Path):
+    workspace = build(tmp_path, {"試し": (
         '"""試しの仕事\n\n説明の行。\n\n@schedule 毎週 水 09:00\n'
-        "@input 対象日 = 今日\n@limit 40\n\"\"\"\n\n"
-        "socia.session.ensure()\n"
-        "結果 = socia.attendance.日次計算(日付=対象日)\n",
-        encoding="utf-8",
-    )
-    program = parse_program(path, tmp_path)
+        '@input 対象日 = 今日\n@limit 40\n"""\n\nログイン()\n')})
+    program = workspace.program(workspace.programs_root / "試し")
     assert program.title == "試しの仕事"
     assert program.description == "説明の行。"
-    assert program.schedule.kind == "毎週"
     assert program.schedule.weekday == 2
     assert program.inputs == ["対象日 = 今日"]
     assert program.limit == 40
-    assert program.calls == ["socia.session.ensure", "socia.attendance.日次計算"]
 
 
-def test_japanese_identifiers_are_found_as_calls(tmp_path: Path):
-    """日本語の名前空間を許したので、単語文字だけの正規表現では拾えない。"""
-    path = tmp_path / "x.r10"
-    path.write_text('"""x"""\nplm.図番.採番(機種="A")\n', encoding="utf-8")
-    assert parse_program(path, tmp_path).calls == ["plm.図番.採番"]
+def three_at_nine(tmp_path: Path) -> Workspace:
+    return build(tmp_path, {
+        name: f'"""{name}\n\n@schedule 毎日 09:00\n"""\n\nなにもしない\n'
+        for name in ("あ", "い", "う")})
 
 
-def test_a_call_inside_a_word_is_not_picked_up(tmp_path: Path):
-    path = tmp_path / "x.r10"
-    path.write_text('"""x"""\n値 = 1\n', encoding="utf-8")
-    assert parse_program(path, tmp_path).calls == []
+def test_same_time_starts_in_name_order(tmp_path: Path):
+    workspace = three_at_nine(tmp_path)
+    assert [p.name for p in workspace.due_on(date(2026, 9, 6))] == ["あ", "い", "う"]
 
 
-# --- ワークスペース ---------------------------------------------------------
+def test_moving_up_swaps_with_the_neighbour_for_every_day(tmp_path: Path):
+    workspace = three_at_nine(tmp_path)
+    programs = workspace.due_on(date(2026, 9, 6))
+    assert reorder(programs, programs[2], -1)
+    workspace.reload()
+    assert [p.name for p in workspace.due_on(date(2026, 9, 6))] == ["あ", "う", "い"]
+    # 日が変わっても同じ順序。順序はプログラムの属性であって日の属性ではない。
+    assert [p.name for p in workspace.due_on(date(2026, 9, 20))] == ["あ", "う", "い"]
 
 
-def test_the_seeded_workspace_loads(workspace: Workspace):
-    assert workspace.programs
-    assert workspace.elements
-    assert any(p.name == "日次処理" for p in workspace.programs)
-    assert workspace.element("socia.attendance.日次計算") is not None
-
-
-def test_element_address_follows_the_folder_path(workspace: Workspace):
-    element = workspace.element("socia.session.ensure")
-    assert element is not None
-    assert element.folder.name == "ensure"
-    assert element.file.name == "element.yaml"
-
-
-def test_callers_are_found_because_elements_are_shared(workspace: Workspace):
-    """共有される部品を直す前に、誰が呼んでいるか見えないと触れない。"""
-    callers = workspace.callers_of("socia.session.ensure")
-    assert len(callers) >= 2
-    assert any(c.name == "日次処理" for c in callers)
-
-
-def test_unresolved_calls_are_the_todo_list(workspace: Workspace):
-    """まだ書いていない実行要素が「要対応」に積まれる、という設計。"""
-    missing = {call for _program, call in workspace.unresolved_calls()}
-    assert missing  # 種データには未実装の呼び出しがある
-    assert all(workspace.element(call) is None for call in missing)
-
-
-def test_programs_under_a_folder_is_what_makes_folders_runnable(workspace: Workspace):
-    folder = workspace.programs_root / "勤怠管理"
-    under = workspace.programs_under(folder)
-    assert len(under) >= 3
-    assert all(str(folder) in str(p.path) for p in under)
-
-
-def test_agenda_covers_every_day_including_weekends(workspace: Workspace):
-    days = agenda(workspace, date(2026, 9, 5), 7)
-    assert len(days) == 7
-    assert days[0][0] == date(2026, 9, 5)
-    daily = [p for p in workspace.programs if p.schedule.kind == "毎日"]
-    for _when, due in days:
-        assert all(p in due for p in daily)
-
-
-def test_report_contains_the_program_and_its_elements(workspace: Workspace):
-    from r10.studio.app import SEED_RUNS, build_report
-
-    text = build_report(workspace, SEED_RUNS[0])
-    assert "r10 実行レポート" in text
-    assert "変数の中身" in text
-    assert "socia.session.ensure" in text
-    # 呼ばれた実行要素の中身そのものが入っていること
-    assert "steps:" in text
-
-
-# --- 予定と順序をファイルに書き戻す ----------------------------------------
-
-
-def a_program(tmp_path: Path, name: str, body: str = "") -> Path:
-    path = tmp_path / f"{name}.r10"
-    path.write_text(
-        f'"""{name}\n\n説明。\n\n@schedule 毎日 09:00\n"""\n\n{body}',
-        encoding="utf-8",
-    )
-    return path
-
-
-def test_write_meta_replaces_in_place(tmp_path: Path):
-    from r10.studio.model import write_meta
-
-    path = a_program(tmp_path, "試し", "socia.session.ensure()\n")
-    write_meta(path, "schedule", "毎週 水 08:15")
-    program = parse_program(path, tmp_path)
-    assert program.schedule.raw == "毎週 水 08:15"
-    assert program.schedule.weekday == 2
-    # 本文はそのまま
-    assert "socia.session.ensure()" in path.read_text(encoding="utf-8")
-
-
-def test_write_meta_adds_a_key_that_was_not_there(tmp_path: Path):
-    from r10.studio.model import write_meta
-
-    path = a_program(tmp_path, "試し")
-    write_meta(path, "order", "30")
-    assert parse_program(path, tmp_path).order == 30
-    # 既存の @行 の並びに入る
-    text = path.read_text(encoding="utf-8")
-    assert text.index("@schedule") < text.index("@order")
-
-
-def test_write_meta_can_remove(tmp_path: Path):
-    from r10.studio.model import DEFAULT_ORDER, write_meta
-
-    path = a_program(tmp_path, "試し")
-    write_meta(path, "order", "30")
-    write_meta(path, "order", None)
-    assert parse_program(path, tmp_path).order == DEFAULT_ORDER
-
-
-def test_write_meta_creates_a_docstring_when_there_is_none(tmp_path: Path):
-    from r10.studio.model import write_meta
-
-    path = tmp_path / "素.r10"
-    path.write_text("socia.session.ensure()\n", encoding="utf-8")
-    write_meta(path, "schedule", "毎日 07:00")
-    program = parse_program(path, tmp_path)
-    assert program.schedule.raw == "毎日 07:00"
-    assert program.calls == ["socia.session.ensure"]
-
-
-# --- 同時刻の並び替え -------------------------------------------------------
-
-
-def three_at_nine(tmp_path: Path) -> list:
-    from r10.studio.model import parse_program
-
-    return [parse_program(a_program(tmp_path, name), tmp_path)
-            for name in ("あ", "い", "う")]
-
-
-def test_same_time_programs_start_in_name_order(tmp_path: Path):
-    programs = three_at_nine(tmp_path)
-    from r10.studio.model import sort_key
-
-    assert [p.name for p in sorted(programs, key=sort_key)] == ["あ", "い", "う"]
-
-
-def test_moving_one_up_swaps_it_with_its_neighbour(tmp_path: Path):
-    from r10.studio.model import parse_program, reorder, sort_key
-
-    programs = three_at_nine(tmp_path)
-    moving = next(p for p in programs if p.name == "う")
-    assert reorder(programs, moving, -1)
-
-    reloaded = [parse_program(p.path, tmp_path) for p in programs]
-    assert [p.name for p in sorted(reloaded, key=sort_key)] == ["あ", "う", "い"]
-
-
-def test_the_order_is_written_into_the_file_so_it_holds_for_every_day(tmp_path: Path):
-    """順序はプログラムの属性。日ごとに違う順序は持てない、という設計。"""
-    from r10.studio.model import reorder
-
-    programs = three_at_nine(tmp_path)
-    reorder(programs, programs[2], -1)
-    for program in programs:
-        assert "@order" in program.path.read_text(encoding="utf-8")
+def test_reordering_leaves_other_times_alone(tmp_path: Path):
+    workspace = three_at_nine(tmp_path)
+    early = workspace.programs_root / "朝"
+    early.mkdir()
+    (early / PROGRAM_FILE).write_text(
+        '"""朝\n\n@schedule 毎日 07:00\n"""\n\nなにもしない\n', encoding="utf-8")
+    workspace.reload()
+    due = workspace.due_on(date(2026, 9, 6))
+    moving = next(p for p in due if p.name == "う")
+    reorder(due, moving, -1)
+    assert "@order" not in (early / PROGRAM_FILE).read_text(encoding="utf-8")
 
 
 def test_moving_past_the_end_does_nothing(tmp_path: Path):
-    from r10.studio.model import reorder
-
-    programs = three_at_nine(tmp_path)
-    first = sorted(programs, key=lambda p: p.name)[0]
-    assert not reorder(programs, first, -1)
+    workspace = three_at_nine(tmp_path)
+    due = workspace.due_on(date(2026, 9, 6))
+    assert not reorder(due, due[0], -1)
 
 
-def test_reordering_ignores_programs_at_a_different_time(tmp_path: Path):
-    """▲▼ が意味を持つのは同じ時刻の組の中だけ。"""
-    from r10.studio.model import parse_program, reorder
-
-    early = tmp_path / "早.r10"
-    early.write_text('"""早\n\n@schedule 毎日 07:00\n"""\n', encoding="utf-8")
-    programs = three_at_nine(tmp_path) + [parse_program(early, tmp_path)]
-    moving = next(p for p in programs if p.name == "う")
-    assert reorder(programs, moving, -1)
-    assert "@order" not in early.read_text(encoding="utf-8")
+# ---------------------------------------------------------------------------
+# ファイルへの書き戻し
+# ---------------------------------------------------------------------------
 
 
-def test_due_on_returns_time_then_order(tmp_path: Path):
-    from r10.studio.model import Workspace, reorder
+def one_program(tmp_path: Path) -> Path:
+    workspace = build(tmp_path, {"試し": ONE})
+    return workspace.programs_root / "試し" / PROGRAM_FILE
 
-    (tmp_path / "programs" / "d").mkdir(parents=True)
-    for name, schedule in (("朝", "毎日 07:00"), ("あ", "毎日 09:00"),
-                           ("い", "毎日 09:00")):
-        (tmp_path / "programs" / "d" / f"{name}.r10").write_text(
-            f'"""{name}\n\n@schedule {schedule}\n"""\n', encoding="utf-8")
-    workspace = Workspace.load(tmp_path)
-    assert [p.name for p in workspace.due_on(date(2026, 9, 6))] == ["朝", "あ", "い"]
 
-    moving = next(p for p in workspace.programs if p.name == "い")
-    reorder(workspace.programs, moving, -1)
-    workspace.reload()
-    assert [p.name for p in workspace.due_on(date(2026, 9, 6))] == ["朝", "い", "あ"]
+def test_write_meta_replaces_in_place(tmp_path: Path):
+    path = one_program(tmp_path)
+    write_meta(path, "schedule", "毎週 水 08:15")
+    program = parse_program(path.parent, path.parent.parent)
+    assert program.schedule.weekday == 2
+    assert "子を呼ぶ()" in path.read_text(encoding="utf-8")
+
+
+def test_write_meta_adds_and_removes(tmp_path: Path):
+    path = one_program(tmp_path)
+    write_meta(path, "order", "30")
+    assert parse_program(path.parent, path.parent.parent).order == 30
+    text = path.read_text(encoding="utf-8")
+    assert text.index("@schedule") < text.index("@order")
+
+    write_meta(path, "order", None)
+    assert parse_program(path.parent, path.parent.parent).order == DEFAULT_ORDER
+
+
+def test_write_meta_creates_a_docstring_when_there_is_none(tmp_path: Path):
+    workspace = build(tmp_path, {"素": "ログイン()\n"})
+    path = workspace.programs_root / "素" / PROGRAM_FILE
+    write_meta(path, "schedule", "毎日 07:00")
+    program = parse_program(path.parent, workspace.programs_root)
+    assert program.schedule.raw == "毎日 07:00"
+    assert program.calls == ["ログイン"]
+
+
+def test_agenda_covers_every_day(seeded: Workspace):
+    days = agenda(seeded, date(2026, 9, 5), 7)
+    assert len(days) == 7 and days[0][0] == date(2026, 9, 5)
+
+
+def test_report_contains_the_program_and_what_it_calls(seeded: Workspace):
+    from r10.studio.app import SEED_RUNS, build_report
+
+    text = build_report(seeded, SEED_RUNS[0])
+    assert "r10 実行レポート" in text and "変数の中身" in text
+    assert "steps:" in text  # 呼ばれた実行要素の中身そのもの

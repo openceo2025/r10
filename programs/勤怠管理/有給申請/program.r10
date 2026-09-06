@@ -2,10 +2,9 @@
 
 指定した日の有給を申請する。
 
-@schedule 手動
 @input 対象日
 @input 理由 = "私用のため"
 """
 
-socia.session.ensure()
-socia.attendance.有給申請(日付=対象日, 理由=理由)
+ログイン()
+申請する(日付=対象日, 理由=理由)
