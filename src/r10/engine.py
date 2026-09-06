@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -461,6 +462,7 @@ class Runner:
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
         activate_windows: bool = True,
+        now: "datetime | None" = None,
     ) -> None:
         self.eyes = eyes
         self.hands = hands
@@ -473,6 +475,10 @@ class Runner:
         self.clock = clock
         self.sleeper = sleeper
         self.activate_windows = activate_windows
+        # Pinning "now" makes a run reproducible: ${today} is otherwise read
+        # from the wall clock, and a scenario asserted against a fixed calendar
+        # silently changes meaning at midnight.
+        self.now = now
         self.capture_region: Region | None = None
         self.reads: dict[str, Any] = {}
         self.ctx = Context(ask=ask)
@@ -667,7 +673,9 @@ class Runner:
                 reason="not_found",
             )
         if self.activate_windows and not self.dry:
-            win.activate(info)
+            # Re-read the rectangle: a restored window is not where a minimised
+            # one said it was.
+            info = win.activate(info)
         self.capture_region = info.region
         self.eyes.blink()
         return f"{info.title}  {info.region}"
@@ -857,6 +865,8 @@ class Runner:
         self._default_until = scenario.options.get("until")
 
         self.ctx = Context(inputs={}, ask=self.ask)
+        if self.now is not None:
+            self.ctx.now = self.now
         self.ctx.inputs = self._initial_inputs(scenario, inputs or {})
 
         if any(d.severity == "error" for d in diagnostics):

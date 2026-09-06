@@ -57,7 +57,7 @@ input.key(combo)
 | `matching.py` | 曖昧一致、候補吸着、**推測の拒否** | 上記 |
 | `layout.py` | 行・列・セルの解決、節の切り出し | 上記 |
 | `variables.py` | `${today:M/D}` などの展開 | なし |
-| `screen.py` / `ocr/` | 画面取得と OCR | mss, winsdk / rapidocr |
+| `screen.py` / `ocr/` | 画面取得と OCR | mss, NDLOCR-Lite / winsdk / rapidocr |
 | `input.py` | マウス・キーボード | pyautogui |
 | `window.py` | ウィンドウの前面化と矩形（意図的な Win32 例外） | pywin32 |
 | `engine.py` | シナリオ解釈と実行 | 全部 |

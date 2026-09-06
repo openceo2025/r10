@@ -83,8 +83,14 @@ def find_window(title: str, windows: list[WindowInfo] | None = None) -> WindowIn
     return best[1] if best else None
 
 
-def activate(window: WindowInfo, *, settle: float = 0.25) -> None:
-    """Bring a window to the front and wait for it to actually get there."""
+def activate(window: WindowInfo, *, settle: float = 0.25) -> WindowInfo:
+    """Bring a window to the front and return where it actually ended up.
+
+    The rectangle has to be re-read afterwards.  A minimised window reports
+    itself at (-32000, -32000) — Windows parks them off-screen — so capturing
+    with the rectangle we matched on would grab whatever happens to be drawn
+    at that corner of the desktop instead of the window we just restored.
+    """
     if sys.platform != "win32":  # pragma: no cover - windows only
         raise WindowError("ウィンドウ操作は Windows でのみ使えます")
     import win32con
@@ -110,6 +116,11 @@ def activate(window: WindowInfo, *, settle: float = 0.25) -> None:
                 f"ウィンドウ「{window.title}」を前面にできません: {exc}"
             ) from exc
     time.sleep(settle)
+    try:
+        return WindowInfo(handle, win32gui.GetWindowText(handle),
+                          win32gui.GetWindowRect(handle))
+    except Exception:
+        return window
 
 
 def launch(target: str) -> None:

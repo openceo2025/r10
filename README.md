@@ -44,7 +44,7 @@ outputs: { "status": "本確" }
 | 文字の正規化・曖昧一致・候補吸着 | 済 |
 | 表の行・列・セルの解決、節の切り出し | 済 |
 | 画面取得（DPI 対応）・入力・ウィンドウ | 済 |
-| OCR（Windows OCR / RapidOCR / 記録再生） | 済 |
+| OCR（NDLOCR-Lite / Windows OCR / RapidOCR / 記録再生） | 済 |
 | 実行エンジン（全動詞・全修飾子） | 済 |
 | CLI（scan / shot / run / doctor） | 済 |
 | 練習用モック業務システム | 済 |
@@ -68,11 +68,18 @@ r10 run scenarios/attendance/daily_calculate.yaml --dry
 r10 run scenarios/attendance/daily_calculate.yaml
 ```
 
-**日本語では Windows OCR を使ってください。** RapidOCR の同梱モデルは中国語用で、
-かなが読めません（[DECISIONS.md](docs/DECISIONS.md) D-011）。
+**OCR は入っているものから自動で選ばれます。** 精度順に NDLOCR-Lite →
+Windows OCR → RapidOCR。`r10 doctor` で今どれが使えるか分かります。
 
-**文字が小さいと読めません。** ブラウザは 125〜200% に拡大してください
-（D-013）。これが原因の「見つからない」が最も多いはずです。
+- **NDLOCR-Lite**（国立国会図書館）が最も正確。別途チェックアウトが要ります:
+  `git clone https://github.com/ndl-lab/ndlocr-lite C:/tools/ndlocr-lite`
+  （置き場所を変えるなら `R10_NDLOCR_DIR` を設定）。`pip install -e ".[ocr-ndl]"`
+- **Windows OCR** は何も入れずに動く代替。小さい文字と 2 文字の値に弱いです
+- **RapidOCR は日本語では使えません**（同梱モデルが中国語でかなが読めない）
+
+**文字が小さいと読めません。** ブラウザは 125〜200% に拡大してください。
+NDLOCR でも 100% では `本確` を `本屋` と読み違えることがあります
+（[DECISIONS.md](docs/DECISIONS.md) D-013、D-016）。
 
 ## ドキュメント
 

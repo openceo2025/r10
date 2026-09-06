@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--window", default="socia")
+    parser.add_argument("--ocr", default=None, help="engine name (ndl / windows / rapid)")
     parser.add_argument("--out", default="tests/data/kintai_before.json")
     args = parser.parse_args()
 
@@ -30,17 +31,18 @@ def main() -> int:
     if info is None:
         print(f"ウィンドウ「{args.window}」が見つかりません")
         return 1
-    win.activate(info)
+    info = win.activate(info)
     time.sleep(0.5)
 
     frame = capture(info.region)
-    boxes = [b.shifted(*frame.origin) for b in ocr_module.select().read(frame.image)]
+    engine = ocr_module.select(args.ocr)
+    boxes = [b.shifted(*frame.origin) for b in engine.read(frame.image)]
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
         json.dumps(
-            {"engine": "windows", "region": list(info.rect),
+            {"engine": engine.name, "region": list(info.rect),
              "frames": [boxes_to_json(boxes)]},
             ensure_ascii=False,
             indent=1,

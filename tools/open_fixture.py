@@ -79,7 +79,7 @@ def main() -> int:
         print("socia のウィンドウが開きませんでした")
         return 1
 
-    win.activate(info)
+    info = win.activate(info)
     time.sleep(0.5)
     # The first paint of an --app window after a redirect is sometimes blank;
     # a reload settles it.

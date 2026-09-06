@@ -76,6 +76,7 @@ def build(script, *, dry=False, **kw) -> tuple[Runner, Hands]:
         sleeper=lambda _: None,
         activate_windows=False,
         ask=lambda label: "02286",
+        now=NOW,
         **kw,
     )
     return runner, hands
@@ -120,7 +121,6 @@ def test_a_whole_scenario_runs(tmp_path: Path):
     # Before the click the row says 未処理; afterwards 本確 plus the message.
     script = lambda n: calendar("未処理") if n <= 3 else calendar("本確", "計算が完了しました")
     runner, hands = build(script)
-    runner.ctx.now = NOW
 
     result = runner.run(load_scenario(path))
 
@@ -136,7 +136,6 @@ def test_verify_failure_points_at_the_business_not_the_scenario(tmp_path: Path):
     # The button was pressed but the status never changed.
     script = lambda n: calendar("未処理", "計算が完了しました" if n > 3 else None)
     runner, _ = build(script)
-    runner.ctx.now = NOW
 
     result = runner.run(load_scenario(path))
     assert not result.ok
@@ -149,7 +148,6 @@ def test_a_read_refuses_a_value_outside_its_catalogue(tmp_path: Path):
     path = write(tmp_path, "daily.yaml", SCENARIO)
     script = lambda n: calendar("エラー", "計算が完了しました") if n > 3 else calendar("未処理")
     runner, _ = build(script)
-    runner.ctx.now = NOW
 
     result = runner.run(load_scenario(path))
     assert not result.ok
@@ -159,7 +157,6 @@ def test_a_read_refuses_a_value_outside_its_catalogue(tmp_path: Path):
 def test_dry_run_never_touches_the_machine(tmp_path: Path):
     path = write(tmp_path, "daily.yaml", SCENARIO)
     runner, hands = build(lambda n: calendar("未処理"), dry=True)
-    runner.ctx.now = NOW
 
     result = runner.run(load_scenario(path))
     assert all(kind in ("click", "type") for kind, _ in hands.actions)

@@ -1,8 +1,15 @@
 """Engine selection.
 
-Order is decided by measured Japanese accuracy, not by portability: Windows OCR
-first, RapidOCR only as a fallback, with a loud warning because its bundled
-model is Chinese (see :mod:`r10.ocr.rapid`).
+Order is decided by measured Japanese accuracy, not by portability.
+
+1. **NDLOCR-Lite** when it is installed.  On a business screen at its native
+   100% zoom it read 22 of 23 target strings against Windows OCR's 14, and got
+   every table cell into the right row — removing the need to enlarge the
+   target application first (D-011, D-013).
+2. **Windows OCR** otherwise: less accurate on small text, but present on every
+   Japanese Windows machine with nothing to install.
+3. **RapidOCR** last, and only as a way to run somewhere else at all — its
+   bundled model is Chinese and cannot read kana (see :mod:`r10.ocr.rapid`).
 """
 
 from __future__ import annotations
@@ -11,6 +18,7 @@ import os
 from typing import Any
 
 from r10.ocr.base import EngineInfo, Engine, OcrUnavailable, merge_runs, scale_boxes
+from r10.ocr.ndl import NdlOcr
 from r10.ocr.rapid import RapidOcr
 from r10.ocr.replay import Recorder, Replay, Scripted
 from r10.ocr.windows_ocr import WindowsOcr
@@ -19,6 +27,7 @@ __all__ = [
     "Engine",
     "EngineInfo",
     "OcrUnavailable",
+    "NdlOcr",
     "RapidOcr",
     "Recorder",
     "Replay",
@@ -30,11 +39,13 @@ __all__ = [
     "select",
 ]
 
-PREFERENCE = ("windows", "rapid")
+PREFERENCE = ("ndl", "windows", "rapid")
 ENV_VAR = "R10_OCR"
 
 
 def _build(name: str, **options: Any):
+    if name == "ndl":
+        return NdlOcr(**options)
     if name == "windows":
         return WindowsOcr(**options)
     if name == "rapid":
