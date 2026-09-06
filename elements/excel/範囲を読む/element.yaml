@@ -1,0 +1,13 @@
+name: excel.範囲を読む
+title: セル範囲を一覧で取る
+description: |
+  【未着手】Excel は OCR ではなく COM で読む方が速くて正確なので、
+  将来この要素だけ別の Executor に差し替える可能性が高い（ARCHITECTURE 参照）。
+
+outputs:
+  行:
+
+steps:
+  - say: Excel のウィンドウを前面にする
+    window: "Excel"
+    timeout: 30

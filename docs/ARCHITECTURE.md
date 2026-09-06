@@ -6,7 +6,8 @@
         ChatGPT のチャット UI            ← 人がここで「教える」
                  │  YAML を書く／直す
                  ▼
-        scenarios/*.yaml                ← 業務手順（Procedure）
+  programs/*.r10   上位層（変数・条件・繰り返し）
+  elements/**/     実行要素（画面操作。1 要素 1 フォルダ、画像も同居）
                  │
                  ▼
    ┌─────────────────────────────────┐
@@ -79,7 +80,7 @@ corpport は「会社の仕事を型付きの機能として整理する」層�
 | corpport の概念 | r10 での実体 |
 |---|---|
 | Capability（型付き業務関数、AI に公開） | シナリオの `inputs` / `outputs` |
-| Procedure（非公開の実行手順） | `scenarios/*.yaml` 本体 |
+| Procedure（非公開の実行手順） | `elements/**/element.yaml` |
 | Executor | `executor.kind: r10` |
 | Catalog（取りうる値の集合） | セルロケータの `expect` |
 | Handle（呼び出し間で渡す状態） | `fragments/socia_session.yaml` が確立するログイン状態 |

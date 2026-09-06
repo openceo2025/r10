@@ -1,4 +1,4 @@
-name: attendance.daily.calculate
+name: socia.attendance.日次計算
 title: 勤怠 日次処理
 description: |
   対象日の勤怠を日次計算し、勤務表の当日行の状態が「本確」になったことを
@@ -6,7 +6,7 @@ description: |
 
   【叩き台】本物の socia を見ずに書いている。fixtures/socia のモックに対して
   書いてあるので、実機では表記・節名・待ち文字を必ず直すこと。
-  手順は `r10 run --dry` → `r10 scan` の出力を ChatGPT に貼る → 修正。
+  手順は dry 実行 → `r10 scan` の出力を ChatGPT に貼る → 修正。
 
 inputs:
   targetDate:
@@ -20,9 +20,8 @@ options:
   window: "socia"
 
 steps:
-  - say: socia にログイン済みであることを確かめる
-    uses: fragments/socia_session.yaml
-
+  # ログインは socia.session.ensure が受け持つ。上位層が先に呼ぶ前提で、
+  # この要素は画面操作だけの純粋な部品にしてある。
   - say: 勤務表を開く
     click: "勤務表"
 

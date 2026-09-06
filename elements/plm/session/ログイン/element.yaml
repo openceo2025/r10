@@ -1,0 +1,13 @@
+name: plm.session.ログイン
+title: PLM にログインする
+description: |
+  【未着手】ブラウザが記憶しているパスワード候補を押すだけの想定。
+  候補の行は ●●●●● で文字が読めないため、画像部品で指す。
+
+outputs:
+  状態:
+
+steps:
+  - say: PLM のウィンドウを前面にする
+    window: "PLM"
+    timeout: 30

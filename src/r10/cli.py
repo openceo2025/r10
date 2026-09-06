@@ -243,6 +243,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def cmd_studio(args: argparse.Namespace) -> int:
+    from r10.studio.app import main as studio_main
+
+    return studio_main([args.workspace])
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="r10", description="画面の文字を読んで業務システムを操作する"
@@ -277,6 +283,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="環境を自己診断する")
     doctor.set_defaults(func=cmd_doctor)
+
+    studio = sub.add_parser("studio", help="管理画面を開く")
+    studio.add_argument("workspace", nargs="?", default=".",
+                        help="programs/ と elements/ を置いた場所")
+    studio.set_defaults(func=cmd_studio)
 
     return parser
 

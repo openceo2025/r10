@@ -66,7 +66,7 @@ def test_the_daily_calculation_runs_end_to_end():
     open_page("menu.html")
     code = main([
         "run",
-        str(ROOT / "scenarios" / "attendance" / "daily_calculate.yaml"),
+        str(ROOT / "elements" / "socia" / "attendance" / "日次計算" / "element.yaml"),
         "--yes",
     ])
     assert code == 0

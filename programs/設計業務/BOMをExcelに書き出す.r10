@@ -1,0 +1,11 @@
+"""BOM を Excel に書き出す
+
+PLM から BOM を取り出して Excel に保存する。
+
+@schedule 毎週 水 09:00
+@input 機種
+"""
+
+plm.session.ログイン()
+plm.図番.検索(機種=機種)
+excel.保存(ブック="BOM.xlsx")

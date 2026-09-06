@@ -1,0 +1,12 @@
+"""部下の勤怠エラー確認
+
+管理対象者の勤務表エラーを拾って一覧にする。
+
+@schedule 毎日 17:00
+"""
+
+socia.session.ensure()
+エラー = socia.attendance.エラー一覧()
+
+for 件 in エラー:
+    notes.mail.下書き作成(宛先=件.社員番号, 本文=件.内容)

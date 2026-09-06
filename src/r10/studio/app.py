@@ -1,0 +1,1010 @@
+"""r10 の管理画面。
+
+タブは 5 枚:
+
+    業務      programs/ の木。上位層プログラム。どの階層でも実行できる
+    システム   elements/ の木。実行要素。全て共有され、あちこちから呼ばれる
+    予定      日付が土日込みで連続で並ぶ表。その日に走るものが見える
+    要対応    止まったもの、参照先の無い呼び出し、使われていない部品
+    履歴      実行の記録。1 件ずつ ChatGPT に丸ごと渡せる形で書き出せる
+
+木はフォルダそのものなので、細かい閲覧と編集は「エクスプローラーで開く」で
+Windows に投げる。専用エディタは、リンクが辿れることと画像部品が横に見える
+ことだけのために置いてある。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import tkinter as tk
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from pathlib import Path
+from tkinter import messagebox, ttk
+from typing import Any, Callable
+
+from r10.studio.editor import open_editor, reveal
+from r10.studio.model import (
+    ELEMENT_FILE,
+    IMAGE_SUFFIXES,
+    LINK_SUFFIX,
+    PROGRAM_SUFFIX,
+    WEEKDAYS,
+    Program,
+    Workspace,
+    agenda,
+)
+from r10.studio.overlay import Overlay
+
+BG = "#f4f5f7"
+CARD = "#ffffff"
+LINE = "#d8dce2"
+INK = "#1b1f24"
+SUB = "#6b7280"
+ACCENT = "#1f6feb"
+OKC = "#137a3e"
+WARN = "#a15c00"
+BAD = "#b42318"
+SIDEBAR = "#22272e"
+SIDEBAR_INK = "#c9d1d9"
+WEEKEND = "#b03a3a"
+
+UI = ("Meiryo UI", 10)
+UI_SMALL = ("Meiryo UI", 9)
+UI_BOLD = ("Meiryo UI", 11, "bold")
+
+
+def enable_dpi() -> None:
+    if sys.platform != "win32":
+        return
+    for call in (lambda: ctypes.windll.shcore.SetProcessDpiAwareness(2),
+                 lambda: ctypes.windll.user32.SetProcessDPIAware()):
+        try:
+            call()
+            return
+        except Exception:
+            continue
+
+
+# ---------------------------------------------------------------------------
+# 実行の記録（いまは種データ。実行エンジンと繋がったら本物に置き換わる）
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RunRecord:
+    program: str
+    when: str
+    took: str
+    status: str
+    summary: str
+    steps_done: int = 0
+    steps_total: int = 0
+    variables: dict[str, Any] = field(default_factory=dict)
+    log: list[str] = field(default_factory=list)
+    shots: list[str] = field(default_factory=list)
+
+
+SEED_RUNS = [
+    RunRecord(
+        "勤怠管理/日次処理", "9/5 09:12", "1分42秒", "ok", "状態 = 本確",
+        14, 14,
+        {"対象日": "9/5", "結果.状態": "本確", "結果.実働": "8:15"},
+        ["09:12:03 run    勤怠管理/日次処理 開始",
+         "09:12:04 call   socia.session.ensure",
+         "09:12:09 step 1 socia のウィンドウを前面にする  OK",
+         "09:12:11 step 4 メニューが表示されていることを確認する  OK",
+         "09:12:31 call   socia.attendance.日次計算(日付=9/5)",
+         "09:12:38 step 9 対象日を入力する  '9/5'",
+         "09:12:41 step 10 日次計算を実行する  「日次計算」(529, 518)",
+         "09:13:39 step 13 当日行の状態を読む  status=「本確」",
+         "09:13:45 run    完了  status=本確"],
+        ["runs/20260905_091203/step01.jpg", "runs/20260905_091203/step10.jpg",
+         "runs/20260905_091203/step13.jpg"],
+    ),
+    RunRecord(
+        "マネジメント/部下の勤怠エラー確認", "9/5 17:03", "48秒", "ok",
+        "エラー = 2 件", 9, 9,
+        {"エラー": "[{社員番号: 02287, 内容: 退勤打刻なし}, "
+                   "{社員番号: 02290, 内容: 休憩未入力}]"},
+        ["17:03:01 run    マネジメント/部下の勤怠エラー確認 開始",
+         "17:03:44 run    完了  件数=2"],
+        ["runs/20260905_170301/step01.jpg"],
+    ),
+    RunRecord(
+        "勤怠管理/月次締め", "8/31 17:04", "2分11秒", "bad",
+        "step 9 で停止", 8, 31,
+        {"未処理": "[9/28, 9/29]", "日": "9/29"},
+        ["17:04:02 run    勤怠管理/月次締め 開始",
+         "17:05:50 call   socia.attendance.月次確定()",
+         "17:06:13 step 9 確定を押す  FAILED",
+         "17:06:13 error  click \"確定\" を解決できません（NOT_FOUND）",
+         "17:06:13 error  画面で近かった文字: 「確認」0.67 / 「確定する」0.61",
+         "17:06:13 run    停止  step 9"],
+        ["runs/20260831_170402/step08.jpg", "runs/20260831_170402/failure.png"],
+    ),
+]
+
+
+def build_report(workspace: Workspace, record: RunRecord) -> str:
+    """1 回の実行を丸ごとテキストにする。ChatGPT にそのまま貼るためのもの。
+
+    ログ、プログラムの中身、呼ばれた実行要素の中身、画像部品のパス、読み取った
+    変数の中身まで全部入れる。**変数の中身も伏せない** — 開発段階では、なぜ
+    止まったかを追える情報が揃っていることの方が価値が高い、という判断
+    （運用に乗せる前に見直すこと）。
+    """
+    out: list[str] = []
+    add = out.append
+
+    add("=" * 72)
+    add(f"r10 実行レポート  {record.program}  {record.when}")
+    add("=" * 72)
+    add("")
+    add(f"結果      : {'成功' if record.status == 'ok' else '停止'}  {record.summary}")
+    add(f"所要      : {record.took}")
+    add(f"ステップ  : {record.steps_done} / {record.steps_total}")
+    add("")
+
+    add("-" * 72)
+    add("変数の中身")
+    add("-" * 72)
+    for key, value in record.variables.items():
+        add(f"{key} = {value}")
+    if not record.variables:
+        add("(なし)")
+    add("")
+
+    add("-" * 72)
+    add("ログ")
+    add("-" * 72)
+    out.extend(record.log or ["(なし)"])
+    add("")
+
+    add("-" * 72)
+    add("スクリーンショット")
+    add("-" * 72)
+    out.extend(record.shots or ["(なし)"])
+    add("")
+
+    program = next((p for p in workspace.programs
+                    if p.address.replace(".", "/") == record.program), None)
+    if program is not None:
+        add("-" * 72)
+        add(f"プログラム  {program.path}")
+        add("-" * 72)
+        try:
+            add(program.path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            add(f"(読めません: {exc})")
+        add("")
+
+        for address in program.calls:
+            element = workspace.element(address)
+            add("-" * 72)
+            if element is None:
+                add(f"実行要素  {address}  ← 見つかりません")
+                add("-" * 72)
+                add("")
+                continue
+            add(f"実行要素  {address}  ({element.file})")
+            add("-" * 72)
+            try:
+                add(element.file.read_text(encoding="utf-8"))
+            except OSError as exc:
+                add(f"(読めません: {exc})")
+            if element.parts:
+                add("")
+                add("画像部品:")
+                for part in element.parts:
+                    add(f"  {part}")
+            add("")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# 小道具
+# ---------------------------------------------------------------------------
+
+
+class Scroller(ttk.Frame):
+    """縦スクロールする入れ物。
+
+    ホイールは ``bind_all`` ではなく、マウスが乗っている間だけ結ぶ。
+    ``bind_all`` だと最後に作られた Scroller が全部を横取りしてしまう。
+    """
+
+    def __init__(self, parent, bg=BG):
+        super().__init__(parent)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0)
+        bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.body = tk.Frame(self.canvas, bg=bg)
+        self.body.bind("<Configure>", lambda _e: self.canvas.configure(
+            scrollregion=self.canvas.bbox("all")))
+        window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self.canvas.bind("<Configure>",
+                         lambda e: self.canvas.itemconfigure(window, width=e.width))
+        self.canvas.configure(yscrollcommand=bar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        for widget in (self.canvas, self.body):
+            widget.bind("<Enter>", self._grab)
+            widget.bind("<Leave>", self._release)
+
+    def _grab(self, _event=None) -> None:
+        self.canvas.bind_all("<MouseWheel>", self._wheel)
+
+    def _release(self, _event=None) -> None:
+        self.canvas.unbind_all("<MouseWheel>")
+
+    def _wheel(self, event) -> None:
+        self.canvas.yview_scroll(int(-event.delta / 120), "units")
+
+
+def button(parent, text, command, primary=False):
+    return tk.Button(
+        parent, text=text, font=("Meiryo UI", 9, "bold") if primary else UI_SMALL,
+        bg=ACCENT if primary else "#eef0f3", fg="white" if primary else INK,
+        bd=0, padx=14 if primary else 10, pady=6 if primary else 5,
+        command=command, cursor="hand2",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 木（業務／システム共通）
+# ---------------------------------------------------------------------------
+
+
+class TreeView(tk.Frame):
+    """フォルダをそのまま映す木。左が木、右が中身。"""
+
+    def __init__(self, parent, app: "Studio", root: Path, kind: str):
+        super().__init__(parent, bg=BG)
+        self.app = app
+        self.root_path = root
+        self.kind = kind  # "program" / "element"
+        self.paths: dict[str, Path] = {}
+
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=20, pady=(16, 8))
+        tk.Label(head, text="業務" if kind == "program" else "システム",
+                 bg=BG, fg=INK, font=("Meiryo UI", 17, "bold")).pack(side="left")
+        tk.Label(head, text=f"　{root}", bg=BG, fg=SUB,
+                 font=UI_SMALL).pack(side="left")
+        button(head, "フォルダを開く", lambda: reveal(self.root_path)).pack(side="right")
+        button(head, "再読み込み", self.refresh).pack(side="right", padx=6)
+
+        split = tk.Frame(self, bg=BG)
+        split.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+
+        left = tk.Frame(split, bg=CARD, highlightbackground=LINE,
+                        highlightthickness=1, width=420)
+        left.pack(side="left", fill="both")
+        left.pack_propagate(False)
+        self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
+        self.tree.pack(fill="both", expand=True, padx=2, pady=2)
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._select())
+        self.tree.bind("<Double-1>", lambda _e: self._open_editor())
+
+        right = tk.Frame(split, bg=CARD, highlightbackground=LINE,
+                         highlightthickness=1)
+        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
+        self.detail = Scroller(right, bg=CARD)
+        self.detail.pack(fill="both", expand=True, padx=14, pady=12)
+
+        self.refresh()
+
+    # -- 木を作る -----------------------------------------------------------
+
+    def refresh(self) -> None:
+        selected = self.selected_path()
+        self.tree.delete(*self.tree.get_children())
+        self.paths.clear()
+        if not self.root_path.exists():
+            return
+        self._insert_children("", self.root_path)
+        if selected is not None:
+            self._reselect(selected)
+
+    def _insert_children(self, parent: str, folder: Path) -> None:
+        try:
+            entries = sorted(folder.iterdir(),
+                             key=lambda p: (p.is_file(), p.name))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                if self.kind == "element" and (entry / ELEMENT_FILE).exists():
+                    node = self.tree.insert(parent, "end",
+                                            text=f"  ◆ {entry.name}", open=False)
+                    self.paths[node] = entry / ELEMENT_FILE
+                    continue
+                node = self.tree.insert(parent, "end", text=f"  {entry.name}",
+                                        open=True)
+                self.paths[node] = entry
+                self._insert_children(node, entry)
+            elif entry.suffix == PROGRAM_SUFFIX and self.kind == "program":
+                node = self.tree.insert(parent, "end", text=f"  ▸ {entry.stem}")
+                self.paths[node] = entry
+            elif entry.suffix == LINK_SUFFIX and self.kind == "program":
+                node = self.tree.insert(parent, "end",
+                                        text=f"  ⇢ {entry.stem}（流用）")
+                self.paths[node] = entry
+
+    def _reselect(self, path: Path) -> None:
+        for node, candidate in self.paths.items():
+            if candidate == path:
+                self.tree.selection_set(node)
+                self.tree.see(node)
+                return
+
+    def selected_path(self) -> Path | None:
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        return self.paths.get(selection[0])
+
+    # -- 右側 ---------------------------------------------------------------
+
+    def _clear(self) -> tk.Frame:
+        for child in self.detail.body.winfo_children():
+            child.destroy()
+        return self.detail.body
+
+    def _select(self) -> None:
+        path = self.selected_path()
+        if path is None:
+            return
+        if path.is_dir():
+            self._show_folder(path)
+        elif path.name == ELEMENT_FILE:
+            self._show_element(path.parent)
+        else:
+            self._show_program(path)
+
+    def _open_editor(self) -> None:
+        path = self.selected_path()
+        if path is not None and path.is_file():
+            open_editor(self, path, self.app.workspace)
+
+    def _header(self, box, title, subtitle) -> None:
+        tk.Label(box, text=title, bg=CARD, fg=INK,
+                 font=("Meiryo UI", 15, "bold"), anchor="w").pack(fill="x")
+        tk.Label(box, text=subtitle, bg=CARD, fg=SUB, font=UI_SMALL,
+                 anchor="w").pack(fill="x", pady=(2, 12))
+
+    def _show_folder(self, folder: Path) -> None:
+        box = self._clear()
+        under = self.app.workspace.programs_under(folder) if self.kind == "program" else []
+        rel = folder.relative_to(self.root_path)
+        self._header(box, folder.name, str(rel))
+
+        if self.kind == "program":
+            tk.Label(box, text=f"配下のプログラム  {len(under)} 件", bg=CARD,
+                     fg=INK, font=UI_BOLD, anchor="w").pack(fill="x")
+            tk.Label(box, text="フォルダはどの階層でも実行できる。"
+                              "選んだ場所より下を、名前順にまとめて走らせる。",
+                     bg=CARD, fg=SUB, font=UI_SMALL, anchor="w",
+                     wraplength=520, justify="left").pack(fill="x", pady=(2, 8))
+            for program in under:
+                tk.Label(box, text=f"　▸ {program.name}　{program.schedule.raw}",
+                         bg=CARD, fg=INK, font=UI, anchor="w").pack(fill="x")
+
+        row = tk.Frame(box, bg=CARD)
+        row.pack(anchor="w", pady=16)
+        if under:
+            button(row, f"▶ ここから下をまとめて実行（{len(under)}件）",
+                   lambda: self.app.start_run(under), primary=True
+                   ).pack(side="left", padx=(0, 6))
+        button(row, "エクスプローラーで開く", lambda: reveal(folder)).pack(side="left", padx=3)
+
+    def _show_program(self, path: Path) -> None:
+        box = self._clear()
+        program = next((p for p in self.app.workspace.programs
+                        if p.path == path), None)
+        if program is None:
+            self._header(box, path.stem, str(path))
+            return
+        self._header(box, program.title,
+                     f"{program.domain}　{program.schedule.raw}")
+        if program.description:
+            tk.Label(box, text=program.description, bg=CARD, fg=INK, font=UI,
+                     wraplength=520, justify="left", anchor="w").pack(
+                fill="x", pady=(0, 12))
+
+        if program.inputs:
+            tk.Label(box, text="入力", bg=CARD, fg=INK, font=UI_BOLD,
+                     anchor="w").pack(fill="x")
+            for spec in program.inputs:
+                tk.Label(box, text=f"　{spec}", bg=CARD, fg=INK, font=UI,
+                         anchor="w").pack(fill="x")
+            tk.Frame(box, bg=CARD, height=10).pack()
+
+        tk.Label(box, text=f"呼んでいる実行要素  {len(program.calls)}", bg=CARD,
+                 fg=INK, font=UI_BOLD, anchor="w").pack(fill="x")
+        known = {e.address for e in self.app.workspace.elements}
+        for call in program.calls:
+            found = call in known
+            row = tk.Frame(box, bg=CARD)
+            row.pack(fill="x")
+            label = tk.Label(row, text=f"　{call}", bg=CARD,
+                             fg=ACCENT if found else BAD, font=UI,
+                             cursor="hand2" if found else "arrow", anchor="w")
+            label.pack(side="left")
+            if found:
+                label.bind("<Button-1>",
+                           lambda _e, c=call: self.app.open_element(c))
+            else:
+                tk.Label(row, text="　← まだ無い", bg=CARD, fg=BAD,
+                         font=UI_SMALL).pack(side="left")
+
+        row = tk.Frame(box, bg=CARD)
+        row.pack(anchor="w", pady=16)
+        button(row, "▶ 実行", lambda: self.app.start_run([program]),
+               primary=True).pack(side="left", padx=(0, 6))
+        button(row, "エディタで開く",
+               lambda: open_editor(self, path, self.app.workspace)).pack(side="left", padx=3)
+        button(row, "エクスプローラーで開く", lambda: reveal(path)).pack(side="left", padx=3)
+
+    def _show_element(self, folder: Path) -> None:
+        box = self._clear()
+        element = next((e for e in self.app.workspace.elements
+                        if e.folder == folder), None)
+        if element is None:
+            self._header(box, folder.name, str(folder))
+            return
+        self._header(box, element.title, element.address)
+        if element.description:
+            tk.Label(box, text=element.description, bg=CARD, fg=INK, font=UI,
+                     wraplength=520, justify="left", anchor="w").pack(
+                fill="x", pady=(0, 12))
+
+        grid = tk.Frame(box, bg=CARD)
+        grid.pack(fill="x")
+        for label, value in (("入力", "、".join(element.inputs) or "—"),
+                             ("出力", "、".join(element.outputs) or "—"),
+                             ("手順", f"{element.steps} ステップ")):
+            row = tk.Frame(grid, bg=CARD)
+            row.pack(fill="x", pady=1)
+            tk.Label(row, text=label, bg=CARD, fg=SUB, width=6, anchor="w",
+                     font=UI_SMALL).pack(side="left")
+            tk.Label(row, text=value, bg=CARD, fg=INK, font=UI,
+                     anchor="w").pack(side="left")
+
+        callers = self.app.workspace.callers_of(element.address)
+        tk.Label(box, text=f"\n呼ばれている先  {len(callers)}", bg=CARD, fg=INK,
+                 font=UI_BOLD, anchor="w").pack(fill="x")
+        tk.Label(box, text="実行要素は共有される。直す前にここを見ること。",
+                 bg=CARD, fg=SUB, font=UI_SMALL, anchor="w").pack(fill="x")
+        for caller in callers or []:
+            link = tk.Label(box, text=f"　{caller.domain} / {caller.name}",
+                            bg=CARD, fg=ACCENT, font=UI, cursor="hand2",
+                            anchor="w")
+            link.pack(fill="x")
+            link.bind("<Button-1>",
+                      lambda _e, p=caller.path: open_editor(self, p, self.app.workspace))
+        if not callers:
+            tk.Label(box, text="　どこからも呼ばれていない", bg=CARD, fg=WARN,
+                     font=UI, anchor="w").pack(fill="x")
+
+        tk.Label(box, text=f"\n画像部品  {len(element.parts)}", bg=CARD, fg=INK,
+                 font=UI_BOLD, anchor="w").pack(fill="x")
+        strip = tk.Frame(box, bg=CARD)
+        strip.pack(anchor="w", pady=(6, 0))
+        self._thumbs = []
+        for part in element.parts:
+            cell = tk.Frame(strip, bg="#eef0f3", highlightbackground=LINE,
+                            highlightthickness=1)
+            cell.pack(side="left", padx=(0, 8))
+            try:
+                from PIL import Image, ImageTk
+
+                with Image.open(part) as raw:
+                    raw.thumbnail((130, 60))
+                    photo = ImageTk.PhotoImage(raw)
+                self._thumbs.append(photo)
+                tk.Label(cell, image=photo, bg="#eef0f3").pack(padx=5, pady=(5, 2))
+            except Exception:
+                tk.Frame(cell, bg="#d8dce2", width=110, height=40).pack(
+                    padx=5, pady=(5, 2))
+            tk.Label(cell, text=part.stem, bg="#eef0f3", fg=INK,
+                     font=("Meiryo UI", 8)).pack(padx=6, pady=(0, 5))
+        if not element.parts:
+            tk.Label(box, text="　まだ無い（Win+Shift+S で切り抜いて登録する）",
+                     bg=CARD, fg=SUB, font=UI_SMALL, anchor="w").pack(fill="x")
+
+        count = element.file_count
+        tk.Label(box, text=f"\nフォルダ内のファイル  {count} / 10", bg=CARD,
+                 fg=SUB if count <= 10 else BAD, font=UI_SMALL,
+                 anchor="w").pack(fill="x")
+
+        row = tk.Frame(box, bg=CARD)
+        row.pack(anchor="w", pady=16)
+        button(row, "エディタで開く",
+               lambda: open_editor(self, element.file, self.app.workspace),
+               primary=True).pack(side="left", padx=(0, 6))
+        button(row, "エクスプローラーで開く",
+               lambda: reveal(element.folder)).pack(side="left", padx=3)
+
+
+# ---------------------------------------------------------------------------
+# 予定
+# ---------------------------------------------------------------------------
+
+
+class AgendaView(tk.Frame):
+    """日付が土日込みで連続に並ぶ表。セクションで畳まないのが要点。"""
+
+    BACK = 3
+    AHEAD = 24
+
+    def __init__(self, parent, app: "Studio"):
+        super().__init__(parent, bg=BG)
+        self.app = app
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=20, pady=(16, 4))
+        tk.Label(head, text="予定", bg=BG, fg=INK,
+                 font=("Meiryo UI", 17, "bold")).pack(side="left")
+        button(head, "再読み込み", self.refresh).pack(side="right")
+        tk.Label(self, text="時間になったら実行を促す。無人では動かさない。",
+                 bg=BG, fg=SUB, font=UI_SMALL).pack(anchor="w", padx=20,
+                                                    pady=(0, 8))
+        self.scroller = Scroller(self)
+        self.scroller.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+        self.refresh()
+
+    def refresh(self) -> None:
+        for child in self.scroller.body.winfo_children():
+            child.destroy()
+        body = self.scroller.body
+        today = date.today()
+        start = today - timedelta(days=self.BACK)
+        for when, due in agenda(self.app.workspace, start, self.BACK + self.AHEAD):
+            self._day(body, when, due, today)
+
+    def _day(self, parent, when: date, due: list[Program], today: date) -> None:
+        is_today = when == today
+        weekend = when.weekday() >= 5
+        row = tk.Frame(parent, bg="#eaf1fb" if is_today else BG)
+        row.pack(fill="x", pady=1)
+
+        label = tk.Frame(row, bg=row["bg"], width=110)
+        label.pack(side="left", fill="y")
+        label.pack_propagate(False)
+        tk.Label(label, text=f"{when.month}/{when.day}", bg=row["bg"],
+                 fg=WEEKEND if weekend else INK,
+                 font=("Meiryo UI", 12, "bold") if is_today else ("Meiryo UI", 11),
+                 anchor="w").pack(side="left", padx=(6, 4))
+        tk.Label(label, text=WEEKDAYS[when.weekday()], bg=row["bg"],
+                 fg=WEEKEND if weekend else SUB, font=UI_SMALL).pack(side="left")
+
+        holder = tk.Frame(row, bg=row["bg"])
+        holder.pack(side="left", fill="x", expand=True, pady=3)
+        if not due:
+            tk.Label(holder, text="—", bg=row["bg"], fg="#c3c8d0",
+                     font=UI_SMALL, anchor="w").pack(fill="x")
+            return
+        for program in due:
+            card = tk.Frame(holder, bg=CARD, highlightbackground=LINE,
+                            highlightthickness=1)
+            card.pack(side="left", padx=(0, 6), pady=1)
+            past = when < today
+            mark, colour = ("✓", OKC) if past else ("·", SUB)
+            if past and program.name == "月次締め":
+                mark, colour = "✗", BAD
+            tk.Label(card, text=f"{mark} {program.name}", bg=CARD, fg=colour,
+                     font=UI_SMALL).pack(side="left", padx=(8, 4), pady=4)
+            tk.Label(card, text=program.schedule.time or "", bg=CARD, fg=SUB,
+                     font=("Meiryo UI", 8)).pack(side="left", padx=(0, 4))
+            tk.Button(card, text="▶", font=("Meiryo UI", 8), bg=CARD, fg=ACCENT,
+                      bd=0, padx=4, cursor="hand2",
+                      command=lambda p=program: self.app.start_run([p])
+                      ).pack(side="left")
+            tk.Button(card, text="編集", font=("Meiryo UI", 8), bg=CARD,
+                      fg=SUB, bd=0, padx=6, cursor="hand2",
+                      command=lambda p=program: open_editor(
+                          self, p.path, self.app.workspace)
+                      ).pack(side="left", padx=(0, 6))
+
+
+# ---------------------------------------------------------------------------
+# 要対応・履歴
+# ---------------------------------------------------------------------------
+
+
+class IssuesView(tk.Frame):
+    def __init__(self, parent, app: "Studio"):
+        super().__init__(parent, bg=BG)
+        self.app = app
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=20, pady=(16, 4))
+        tk.Label(head, text="要対応", bg=BG, fg=INK,
+                 font=("Meiryo UI", 17, "bold")).pack(side="left")
+        button(head, "再読み込み", self.refresh).pack(side="right")
+        tk.Label(self, text="止まった理由を調べて直す。ここが空なら安心して帰れる。",
+                 bg=BG, fg=SUB, font=UI_SMALL).pack(anchor="w", padx=20,
+                                                    pady=(0, 8))
+        self.scroller = Scroller(self)
+        self.scroller.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+        self.refresh()
+
+    def count(self) -> int:
+        workspace = self.app.workspace
+        stops = len([r for r in self.app.runs if r.status == "bad"])
+        return (stops + len(workspace.unresolved_calls())
+                + len(workspace.unused_elements()))
+
+    def refresh(self) -> None:
+        for child in self.scroller.body.winfo_children():
+            child.destroy()
+        body = self.scroller.body
+        workspace = self.app.workspace
+
+        for record in [r for r in self.app.runs if r.status == "bad"]:
+            self._card(body, "✗", BAD, f"{record.program} が停止",
+                       record.when,
+                       "\n".join(record.log[-3:]),
+                       [("レポートを見る", lambda r=record: self.app.show_report(r))])
+
+        unresolved = workspace.unresolved_calls()
+        if unresolved:
+            lines = "\n".join(f"{p.domain} / {p.name}  →  {call}"
+                              for p, call in unresolved[:8])
+            self._card(body, "⚠", WARN,
+                       f"参照先の無い呼び出しが {len(unresolved)} 件", "—",
+                       lines + "\n\nこれから作る実行要素。ここが「まだ無いもの」"
+                               "の一覧になる。",
+                       [("システムの木を開く", lambda: self.app.select_tab("system"))])
+
+        unused = workspace.unused_elements()
+        if unused:
+            lines = "\n".join(e.address for e in unused[:8])
+            self._card(body, "⚠", WARN,
+                       f"どこからも呼ばれていない実行要素が {len(unused)} 件", "—",
+                       lines, [])
+
+        fat = [e for e in workspace.elements if e.file_count > 10]
+        if fat:
+            self._card(body, "⚠", WARN,
+                       f"ファイルが 10 を超えるフォルダが {len(fat)} 件", "—",
+                       "\n".join(f"{e.address}  {e.file_count} ファイル" for e in fat),
+                       [])
+
+        if not body.winfo_children():
+            tk.Label(body, text="いまのところ何もありません。", bg=BG, fg=SUB,
+                     font=UI).pack(anchor="w", pady=20)
+
+    def _card(self, parent, mark, colour, title, when, detail, actions) -> None:
+        card = tk.Frame(parent, bg=CARD, highlightbackground=LINE,
+                        highlightthickness=1)
+        card.pack(fill="x", pady=4)
+        head = tk.Frame(card, bg=CARD)
+        head.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(head, text=f"{mark} {title}", bg=CARD, fg=colour,
+                 font=UI_BOLD).pack(side="left")
+        tk.Label(head, text=f"　{when}", bg=CARD, fg=SUB,
+                 font=UI_SMALL).pack(side="left")
+        tk.Label(card, text=detail, bg=CARD, fg=INK, font=UI_SMALL,
+                 justify="left", anchor="w").pack(fill="x", padx=14, pady=(0, 8))
+        if actions:
+            row = tk.Frame(card, bg=CARD)
+            row.pack(anchor="w", padx=12, pady=(0, 10))
+            for text, command in actions:
+                button(row, text, command).pack(side="left", padx=3)
+
+
+class HistoryView(tk.Frame):
+    def __init__(self, parent, app: "Studio"):
+        super().__init__(parent, bg=BG)
+        self.app = app
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=20, pady=(16, 8))
+        tk.Label(head, text="履歴", bg=BG, fg=INK,
+                 font=("Meiryo UI", 17, "bold")).pack(side="left")
+        button(head, "詳細を表示", self._detail, primary=True).pack(side="right")
+
+        holder = tk.Frame(self, bg=CARD, highlightbackground=LINE,
+                          highlightthickness=1)
+        holder.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+        self.table = ttk.Treeview(holder, columns=("when", "took", "result"),
+                                  show="tree headings", selectmode="browse")
+        self.table.heading("#0", text="  プログラム")
+        self.table.heading("when", text="実行")
+        self.table.heading("took", text="所要")
+        self.table.heading("result", text="結果")
+        self.table.column("#0", width=320)
+        self.table.column("when", width=110)
+        self.table.column("took", width=90)
+        self.table.column("result", width=220)
+        self.table.pack(fill="both", expand=True, padx=2, pady=2)
+        self.table.bind("<Double-1>", lambda _e: self._detail())
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.table.delete(*self.table.get_children())
+        for index, record in enumerate(self.app.runs):
+            mark = "✓" if record.status == "ok" else "✗"
+            self.table.insert("", "end", iid=str(index),
+                              text=f"  {mark} {record.program}",
+                              values=(record.when, record.took, record.summary))
+
+    def _detail(self) -> None:
+        selection = self.table.selection()
+        if not selection:
+            messagebox.showinfo("詳細", "行を選んでください。", parent=self)
+            return
+        self.app.show_report(self.app.runs[int(selection[0])])
+
+
+class ReportWindow(tk.Toplevel):
+    """1 回の実行を丸ごとテキストで出す窓。そのまま ChatGPT に貼る。"""
+
+    def __init__(self, parent, title: str, text: str):
+        super().__init__(parent)
+        self.title(f"レポート  {title}")
+        self.geometry("980x720")
+        self.configure(bg=BG)
+
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(bar, text=title, bg=BG, fg=INK,
+                 font=("Meiryo UI", 13, "bold")).pack(side="left")
+        button(bar, "全部コピー", self._copy, primary=True).pack(side="right")
+        tk.Label(self, text="ログ・プログラム・実行要素・画像のパス・変数の中身を"
+                            "すべて含む。ChatGPT にそのまま貼れる。",
+                 bg=BG, fg=SUB, font=UI_SMALL).pack(anchor="w", padx=16)
+
+        holder = tk.Frame(self, bg=CARD, highlightbackground=LINE,
+                          highlightthickness=1)
+        holder.pack(fill="both", expand=True, padx=14, pady=12)
+        self.text = tk.Text(holder, wrap="none", font=("MS Gothic", 10), bd=0,
+                            padx=10, pady=8, bg=CARD, fg=INK)
+        bar_y = ttk.Scrollbar(holder, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=bar_y.set)
+        bar_y.pack(side="right", fill="y")
+        self.text.pack(fill="both", expand=True)
+        self.text.insert("1.0", text)
+
+    def _copy(self) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(self.text.get("1.0", "end-1c"))
+        self.title(self.title() + "  — コピーしました")
+
+
+# ---------------------------------------------------------------------------
+# 本体
+# ---------------------------------------------------------------------------
+
+
+TABS = [("業務", "business"), ("システム", "system"), ("予定", "agenda"),
+        ("要対応", "issues"), ("履歴", "history")]
+
+
+class Studio(tk.Tk):
+    def __init__(self, root: Path):
+        super().__init__()
+        self.workspace = Workspace.load(root)
+        self.runs = list(SEED_RUNS)
+        self.title("r10")
+        self.geometry("1240x820")
+        self.configure(bg=BG)
+
+        self.overlay = Overlay(self, on_click=self.pause_run)
+        self.run_queue: list[Program] = []
+        self.run_index = 0
+        self.paused = False
+        self._job = None
+        self._pause_window: tk.Toplevel | None = None
+
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Treeview", font=UI, rowheight=26, background=CARD,
+                        fieldbackground=CARD)
+        style.configure("Treeview.Heading", font=UI_SMALL)
+
+        outer = tk.Frame(self, bg=BG)
+        outer.pack(fill="both", expand=True)
+
+        side = tk.Frame(outer, bg=SIDEBAR, width=176)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        tk.Label(side, text="  r10", bg=SIDEBAR, fg="white",
+                 font=("Meiryo UI", 17, "bold"), anchor="w").pack(
+            fill="x", pady=(18, 16), padx=12)
+
+        self.nav: dict[str, tk.Button] = {}
+        for label, key in TABS:
+            widget = tk.Button(side, text=f"  {label}", anchor="w", font=UI,
+                               bg=SIDEBAR, fg=SIDEBAR_INK,
+                               activebackground="#2d333b",
+                               activeforeground="white", bd=0, padx=14, pady=10,
+                               cursor="hand2",
+                               command=lambda k=key: self.select_tab(k))
+            widget.pack(fill="x")
+            self.nav[key] = widget
+
+        tk.Frame(side, bg=SIDEBAR).pack(fill="both", expand=True)
+        tk.Label(side, text=f"  {self.workspace.root}", bg=SIDEBAR, fg="#6e7681",
+                 font=("Meiryo UI", 8), anchor="w", wraplength=160,
+                 justify="left").pack(fill="x", padx=12, pady=(0, 10))
+
+        self.body = tk.Frame(outer, bg=BG)
+        self.body.pack(side="left", fill="both", expand=True)
+
+        self.views = {
+            "business": TreeView(self.body, self, self.workspace.programs_root,
+                                 "program"),
+            "system": TreeView(self.body, self, self.workspace.elements_root,
+                               "element"),
+            "agenda": AgendaView(self.body, self),
+            "issues": IssuesView(self.body, self),
+            "history": HistoryView(self.body, self),
+        }
+        self.current: str | None = None
+        self.select_tab("business")
+        self._badge()
+
+    # -- タブ ---------------------------------------------------------------
+
+    def select_tab(self, key: str) -> None:
+        if self.current is not None:
+            self.views[self.current].pack_forget()
+        self.views[key].pack(fill="both", expand=True)
+        self.current = key
+        for name, widget in self.nav.items():
+            widget.configure(bg="#2d333b" if name == key else SIDEBAR,
+                             fg="white" if name == key else SIDEBAR_INK)
+
+    def _badge(self) -> None:
+        count = self.views["issues"].count()
+        label = "要対応" + (f"   {count}" if count else "")
+        self.nav["issues"].configure(text=f"  {label}")
+
+    def refresh_all(self) -> None:
+        self.workspace.reload()
+        self.views["business"].refresh()
+        self.views["system"].refresh()
+        self.views["agenda"].refresh()
+        self.views["issues"].refresh()
+        self.views["history"].refresh()
+        self._badge()
+
+    def open_element(self, address: str) -> None:
+        element = self.workspace.element(address)
+        if element is not None:
+            open_editor(self, element.file, self.workspace)
+
+    def show_report(self, record: RunRecord) -> None:
+        ReportWindow(self, record.program, build_report(self.workspace, record))
+
+    # -- 実行（いまは進捗を見せるだけ。実行エンジンとはまだ繋いでいない） ----
+
+    def start_run(self, programs: list[Program]) -> None:
+        if not programs:
+            return
+        self.run_queue = list(programs)
+        self.run_index = 0
+        self.paused = False
+        self.overlay.set_level(0.0)
+        self.overlay.set_paused(False)
+        self.overlay.show()
+        self.iconify()
+        self._step(1.0 / (len(programs) * 60))
+
+    def _step(self, delta: float) -> None:
+        if not self.paused:
+            self.overlay.set_level(self.overlay.level + delta)
+        if self.overlay.level >= 1.0:
+            self._job = self.after(500, self._finish)
+            return
+        self._job = self.after(50, lambda: self._step(delta))
+
+    def _finish(self) -> None:
+        self.overlay.hide()
+        self.deiconify()
+        self.lift()
+        program = self.run_queue[-1] if self.run_queue else None
+        self.run_queue = []
+        if program is not None:
+            record = RunRecord(
+                f"{program.domain}/{program.name}".lstrip("/"),
+                "たったいま", "1分42秒", "ok", "（実行エンジンとは未接続）",
+                0, 0,
+                {"（この実行は模擬）": "上位層インタプリタはこれから作る"},
+                ["run    模擬実行", "run    完了"], [])
+            self.runs.insert(0, record)
+            self.views["history"].refresh()
+            self._badge()
+
+    def pause_run(self) -> None:
+        """丸をクリックしたとき。止めて、管理画面を前に戻す。
+
+        キーボードの割り込みは持たない。実行中は管理画面が引っ込んでいるので
+        Tk のキーバインドは届かず、届かせるには system-wide のフックが要る。
+        丸を押すだけで足りると触って分かったので、その複雑さは持ち込まない。
+        """
+        if not self.overlay.visible:
+            return
+        self.paused = True
+        self.overlay.set_paused(True)
+        self.deiconify()
+        self.lift()
+        self._show_pause_window()
+
+    def _show_pause_window(self) -> None:
+        if self._pause_window is not None and self._pause_window.winfo_exists():
+            self._pause_window.lift()
+            return
+        win = tk.Toplevel(self)
+        self._pause_window = win
+        win.title("一時停止中")
+        win.configure(bg=BG)
+        win.geometry("380x180")
+        win.transient(self)
+        win.attributes("-topmost", True)
+        tk.Label(win, text="一時停止中", bg=BG, fg=WARN,
+                 font=("Meiryo UI", 15, "bold")).pack(anchor="w", padx=22,
+                                                      pady=(20, 4))
+        tk.Label(win, text="画面はそのまま止まっています。\n"
+                           "触ってから再開しても、中止しても構いません。",
+                 bg=BG, fg=SUB, font=UI, justify="left").pack(anchor="w",
+                                                              padx=22)
+        row = tk.Frame(win, bg=BG)
+        row.pack(anchor="e", padx=18, pady=18)
+        button(row, "中止", self._abort).pack(side="left", padx=4)
+        button(row, "再開", self._resume, primary=True).pack(side="left")
+
+    def _close_pause_window(self) -> None:
+        if self._pause_window is not None and self._pause_window.winfo_exists():
+            self._pause_window.destroy()
+        self._pause_window = None
+
+    def _resume(self) -> None:
+        self._close_pause_window()
+        self.paused = False
+        self.overlay.set_paused(False)
+        self.iconify()
+
+    def _abort(self) -> None:
+        self._close_pause_window()
+        if self._job is not None:
+            self.after_cancel(self._job)
+            self._job = None
+        self.paused = False
+        self.overlay.hide()
+        self.deiconify()
+        program = self.run_queue[0] if self.run_queue else None
+        self.run_queue = []
+        if program is not None:
+            self.runs.insert(0, RunRecord(
+                f"{program.domain}/{program.name}".lstrip("/"),
+                "たったいま", "0分12秒", "bad", "人が中止しました", 0, 0,
+                {}, ["run    人が中止  画面はそのまま"], []))
+            self.views["history"].refresh()
+            self._badge()
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    root = Path(argv[0]) if argv and not argv[0].startswith("-") else Path.cwd()
+    enable_dpi()
+    app = Studio(root)
+    if "--selftest" in argv:
+        for _label, key in TABS:
+            app.select_tab(key)
+        app.update_idletasks()
+        app.destroy()
+        print("selftest ok")
+        return 0
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

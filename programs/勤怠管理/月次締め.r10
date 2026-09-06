@@ -1,0 +1,16 @@
+"""月次締め
+
+未処理の日を全部片付けてから月次を確定する。
+
+@schedule 毎月 末日 17:00
+@limit 40
+"""
+
+socia.session.ensure()
+
+未処理 = socia.attendance.未処理一覧()
+
+for 日 in 未処理:
+    socia.attendance.日次計算(日付=日.日付)
+
+socia.attendance.月次確定()

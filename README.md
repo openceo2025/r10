@@ -64,8 +64,8 @@ pip install -e ".[run,ocr-windows]"
 
 r10 doctor                                   # 環境の自己診断
 r10 scan --window socia                      # 画面の文字を一覧（ChatGPT に貼る）
-r10 run scenarios/attendance/daily_calculate.yaml --dry
-r10 run scenarios/attendance/daily_calculate.yaml
+r10 run elements/socia/attendance/日次計算/element.yaml --dry
+r10 run elements/socia/attendance/日次計算/element.yaml
 ```
 
 **OCR は入っているものから自動で選ばれます。** 精度順に NDLOCR-Lite →
@@ -103,12 +103,12 @@ python -m http.server 8010 -d fixtures/socia
 `http://127.0.0.1:8010/login.html` を開く。社員番号は何でもよい。
 勤務表で対象日に `9/5` のように入れて `日次計算` を押すと、少し待って
 当日行の状態が `未処理` → `本確` になり、`計算が完了しました` と出る。
-これが 1 本目の到達点で、`scenarios/attendance/daily_calculate.yaml` が
+これが 1 本目の到達点で、`elements/socia/attendance/日次計算/element.yaml` が
 実際にこれを行います。
 
 ```bash
 python tools/open_fixture.py --page menu.html --zoom 5   # 既知の状態に戻す
-r10 run scenarios/attendance/daily_calculate.yaml --yes
+r10 run elements/socia/attendance/日次計算/element.yaml --yes
 ```
 
 `?today=15` を付けると「今日」を固定できる（曜日に左右されずに試せる）。

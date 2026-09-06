@@ -1,0 +1,14 @@
+"""日次処理
+
+当日分の勤怠を日次計算して確定する。
+
+@schedule 毎日 09:00
+@input 対象日 = 今日
+"""
+
+socia.session.ensure()
+
+結果 = socia.attendance.日次計算(日付=対象日)
+
+if 結果.状態 != "本確":
+    socia.attendance.エラー記録(日付=対象日, 理由=結果.状態)

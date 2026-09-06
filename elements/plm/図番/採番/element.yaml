@@ -1,0 +1,15 @@
+name: plm.図番.採番
+title: 新しい図番を採る
+description: |
+  【未着手】採番画面で新規図番を発行し、採れた番号を返す。
+
+inputs:
+  機種:
+
+outputs:
+  図番:
+
+steps:
+  - say: PLM のウィンドウを前面にする
+    window: "PLM"
+    timeout: 30

@@ -1,0 +1,16 @@
+name: notes.session.ログイン
+title: Notes にログインする
+description: |
+  【未着手】Notes のウィンドウを前面にして、ログイン済みかを確かめる。
+  会社の PC で実物を見てから書く。
+
+options:
+  window: "Notes"
+
+outputs:
+  状態:
+
+steps:
+  - say: Notes のウィンドウを前面にする
+    window: "Notes"
+    timeout: 30
