@@ -23,7 +23,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from r10 import layout
+from r10 import layout, template
 from r10.matching import Intent, MatchPolicy, MatchResult, MatchStatus, find, snap
 from r10.normalize import to_minutes, to_number
 from r10.types import FULL_SCREEN, Region, Screen
@@ -32,18 +32,29 @@ from r10.variables import Context, VariableError, expand, expand_deep
 VERBS = (
     "launch", "window", "click", "click_near", "click_cell", "type", "paste",
     "key", "wait", "wait_gone", "scroll", "scroll_until", "read", "verify",
-    "confirm", "sleep", "uses",
+    "confirm", "sleep", "uses", "image",
 )
 MODIFIERS = (
     "say", "timeout", "retry", "optional", "in_section", "until",
-    "when_visible", "unless_visible",
+    "when_visible", "unless_visible", "scrolls",
 )
+# scroll_until が何回スクロールするか。`retry`（ステップ全体の再試行）とは別物。
+# 同じ名前を 2 つの意味で使っていたせいで、retry: 3 が 12 回スクロールした。
+DEFAULT_SCROLLS = 12
 # `window` is both a verb and a modifier; the parser decides by context.
-LOCATOR_KEYS = ("text", "in_section", "until", "occurrence")
+LOCATOR_KEYS = ("text", "image", "in_section", "until", "occurrence", "offset")
+# window: は「この画面を出せ」という 1 つの意図。無ければ起動する、まで含む
+WINDOW_KEYS = ("app", "title", "launch")
+# 画像は文字と同じ数え方をする。何番目かは**指定の中**に書く（修飾子ではない）。
+# `offset` は「探す場所」ではなく「押す場所」をずらす（D-040）。
+IMAGE_KEYS = ("name", "occurrence", "offset")
 CELL_KEYS = (
-    "in_row", "column", "right_of", "left_of", "in_section", "until", "expect",
-    "as", "occurrence", "side", "offset",
+    "in_row", "column", "right_of", "left_of", "text", "image", "value",
+    "in_section", "until", "expect", "as", "occurrence", "side", "offset",
 )
+# `read` with `rows: true` returns the whole table instead of one cell.  It is a
+# different shape with different keys, so it is checked separately.
+TABLE_KEYS = ("rows", "in_table", "columns", "where", "expect", "in_section", "until")
 DEFAULT_TIMEOUT = 10.0
 POLL_INTERVAL = 0.4
 
@@ -74,7 +85,8 @@ class Step:
     argument: Any
     modifiers: dict[str, Any] = field(default_factory=dict)
     index: int = 0
-    source: str = ""
+    source: str = ""  # 画面に出す短い名前
+    file: Path | None = None  # 実体の場所。画像部品を引く基点になる
 
     @property
     def say(self) -> str:
@@ -139,7 +151,7 @@ class RunResult:
 # ---------------------------------------------------------------------------
 
 
-def _as_steps(raw: Any, source: str) -> list[Step]:
+def _as_steps(raw: Any, source: str, file: Path | None = None) -> list[Step]:
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -166,7 +178,7 @@ def _as_steps(raw: Any, source: str) -> list[Step]:
             )
         verb = verbs[0]
         modifiers = {k: v for k, v in entry.items() if k != verb}
-        steps.append(Step(verb, entry[verb], modifiers, i, source))
+        steps.append(Step(verb, entry[verb], modifiers, i, source, file))
     return steps
 
 
@@ -190,7 +202,7 @@ def load_scenario(path: str | Path) -> Scenario:
         inputs=dict(data.get("inputs") or {}),
         outputs=dict(data.get("outputs") or {}),
         options=dict(data.get("options") or {}),
-        steps=_as_steps(data.get("steps"), file.name),
+        steps=_as_steps(data.get("steps"), file.name, file),
         path=file,
     )
 
@@ -258,6 +270,7 @@ def flatten(scenario: Scenario, *, _seen: tuple[str, ...] = ()) -> list[Step]:
                     merged.setdefault(mod, step.modifiers[mod])
             child.modifiers = merged
             child.source = f"{fragment.path.name if fragment.path else target}"
+            child.file = fragment.path
             out.append(child)
     for i, step in enumerate(out, start=1):
         step.index = i
@@ -269,17 +282,46 @@ def flatten(scenario: Scenario, *, _seen: tuple[str, ...] = ()) -> list[Step]:
 # ---------------------------------------------------------------------------
 
 
-def _check_locator(value: Any, where: str, out: list[Diagnostic]) -> None:
+def _check_locator(value: Any, where: str, out: list[Diagnostic],
+                   folder: Path | None = None) -> None:
     if isinstance(value, (str, list)):
         return
     if isinstance(value, dict):
         unknown = set(value) - set(LOCATOR_KEYS)
         if unknown:
             out.append(Diagnostic("error", f"不明なキー: {', '.join(sorted(unknown))}", where))
+        if "image" in value:
+            if "offset" in value:
+                # 押さない動詞に押す位置は要らない。書けると「効くのかも」と
+                # 思わせるので、その場で断る。
+                out.append(Diagnostic(
+                    "error", "offset は image（押す）にだけ書けます。"
+                             "wait / wait_gone / scroll_until は探すだけです",
+                    where))
+            if "text" in value:
+                out.append(Diagnostic(
+                    "error", "text と image は同時に書けません。どちらか一方に"
+                             "してください（探すのと押すのは同じ目で／D-032）", where))
+            _check_part(value.get("image"), where, out, folder)
+            return
         if "text" not in value:
-            out.append(Diagnostic("error", "text がありません", where))
+            out.append(Diagnostic("error", "text か image がありません", where))
         return
     out.append(Diagnostic("error", f"文字列か辞書である必要があります: {value!r}", where))
+
+
+def _check_part(name: Any, where: str, out: list[Diagnostic],
+                folder: Path | None) -> None:
+    """画像部品が実際に置かれているか。撮り忘れは保存時に分かるべき。"""
+    if not isinstance(name, str) or not name.strip():
+        out.append(Diagnostic("error", "image は画像部品の名前です", where))
+        return
+    if folder is not None and template.find_part(folder, name) is None:
+        names = "、".join(p.stem for p in template.parts_in(folder))
+        out.append(Diagnostic(
+            "error",
+            f"画像「{name}」がフォルダにありません（あるのは: {names or 'なし'}）"
+            "  → 管理画面の「スキャン」で撮ってください", where))
 
 
 def _check_cell(spec: Any, where: str, out: list[Diagnostic]) -> None:
@@ -289,10 +331,25 @@ def _check_cell(spec: Any, where: str, out: list[Diagnostic]) -> None:
     unknown = set(spec) - set(CELL_KEYS)
     if unknown:
         out.append(Diagnostic("error", f"不明なキー: {', '.join(sorted(unknown))}", where))
-    if not any(k in spec for k in ("in_row", "right_of", "left_of")):
-        out.append(
-            Diagnostic("error", "in_row / right_of / left_of のいずれかが必要です", where)
-        )
+    if "image" in spec:
+        # 画像しか手がかりが無い画面でも値を返せるようにする。画像が出ていた
+        # ことが答えなので、返すのは決め打ちの値でよい（D-036）。
+        if not str(spec.get("value", "")).strip():
+            out.append(Diagnostic(
+                "error", "image で読むときは value（画像が出ていたら返す値）が"
+                         "要ります", where))
+        for key in ("in_row", "right_of", "left_of", "text"):
+            if key in spec:
+                out.append(Diagnostic(
+                    "error", f"image と {key} は同時に書けません", where))
+        return
+    if not any(k in spec for k in ("in_row", "right_of", "left_of", "text")):
+        out.append(Diagnostic(
+            "error",
+            "どこを読むかがありません。表なら in_row + column、ラベルの隣なら "
+            "right_of / left_of、画面に出ている文字そのものなら text、"
+            "文字が無いなら image + value",
+            where))
     if "in_row" in spec and "column" not in spec:
         out.append(Diagnostic("error", "in_row には column が必要です", where))
     if spec.get("as") not in (None, "text", "number", "duration"):
@@ -317,6 +374,55 @@ def _check_cell(spec: Any, where: str, out: list[Diagnostic]) -> None:
             )
 
 
+def _check_table(spec: dict[str, Any], where: str, out: list[Diagnostic]) -> None:
+    """Rules for ``read: {名前: {rows: true, ...}}``.
+
+    The one rule worth arguing about is that every column named in ``where``
+    must also appear in ``expect``.  Filtering on an OCR'd value without a
+    catalogue drops the rows the OCR mangled *silently* — the scenario reports
+    "3 rows" when there were 4, and nobody ever learns which one went missing.
+    Requiring the catalogue turns that into a loud failure on the bad cell.
+    """
+    unknown = set(spec) - set(TABLE_KEYS)
+    if unknown:
+        out.append(Diagnostic("error", f"不明なキー: {', '.join(sorted(unknown))}", where))
+
+    if "in_table" not in spec:
+        out.append(Diagnostic(
+            "error", "in_table がありません（表の見出しをひとつ挙げてください）", where))
+
+    columns = spec.get("columns")
+    if not isinstance(columns, dict) or not columns:
+        out.append(Diagnostic("error", "columns は {取り出す名前: 見出し} が必要です", where))
+        columns = {}
+
+    expect = spec.get("expect")
+    if expect is not None and not isinstance(expect, dict):
+        out.append(Diagnostic(
+            "error", "rows のときの expect は {列名: [候補]} です（一覧全体ではなく列ごと）",
+            where))
+        expect = {}
+    expect = expect or {}
+    for name in expect:
+        if name not in columns:
+            out.append(Diagnostic("error", f"expect の {name} が columns にありません", where))
+
+    condition = spec.get("where")
+    if condition is not None and not isinstance(condition, dict):
+        out.append(Diagnostic("error", "where は {列名: 値} が必要です", where))
+        condition = {}
+    for name in (condition or {}):
+        if name not in columns:
+            out.append(Diagnostic("error", f"where の {name} が columns にありません", where))
+        elif name not in expect:
+            out.append(Diagnostic(
+                "error",
+                f"where で絞る {name} には expect の候補一覧が要ります"
+                "（OCR が崩れた行を黙って落とさないため）",
+                where,
+            ))
+
+
 def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Diagnostic]:
     out: list[Diagnostic] = []
     items = list(steps if steps is not None else scenario.steps)
@@ -338,8 +444,27 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
                 Diagnostic("error", f"不明な修飾子: {', '.join(sorted(unknown))}", where)
             )
 
+        if step.verb == "window" and isinstance(step.argument, dict):
+            unknown = set(step.argument) - set(WINDOW_KEYS)
+            if unknown:
+                out.append(Diagnostic(
+                    "error", f"不明なキー: {', '.join(sorted(unknown))}", where))
+            if not (step.argument.get("app") or step.argument.get("title")):
+                out.append(Diagnostic(
+                    "error", "window に app（または title）がありません", where))
+
+        if step.verb == "scroll_until" and "retry" in step.modifiers:
+            out.append(Diagnostic(
+                "warning",
+                f"スクロールの回数は scrolls で指定します（既定 {DEFAULT_SCROLLS}）。"
+                "retry はステップ全体の再試行なので、両方効いて回数が掛け算に"
+                "なります",
+                where))
+
+        origin = step.file or scenario.path
+        folder = origin.parent if origin else None
         if step.verb in ("click", "wait", "wait_gone", "scroll_until"):
-            _check_locator(step.argument, where, out)
+            _check_locator(step.argument, where, out, folder)
         elif step.verb == "click_near":
             if not isinstance(step.argument, dict):
                 out.append(Diagnostic("error", "click_near は辞書が必要です", where))
@@ -358,7 +483,28 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
                 out.append(Diagnostic("error", "read は {名前: セル指定} が必要です", where))
             else:
                 for name, spec in step.argument.items():
-                    _check_cell(spec, f"{where} / read.{name}", out)
+                    if isinstance(spec, dict) and spec.get("rows"):
+                        _check_table(spec, f"{where} / read.{name}", out)
+                    else:
+                        _check_cell(spec, f"{where} / read.{name}", out)
+        elif step.verb == "image":
+            name = step.argument
+            if isinstance(name, dict):
+                unknown = set(name) - set(IMAGE_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"不明なキー: {', '.join(sorted(unknown))}", where))
+                try:
+                    _offset(name.get("offset"))
+                except ScenarioError as exc:
+                    out.append(Diagnostic("error", str(exc), where))
+                name = name.get("name")
+            if not isinstance(name, str) or not name.strip():
+                out.append(Diagnostic(
+                    "error", 'image は画像部品の名前です（{name:, occurrence:} でも可）',
+                    where))
+            else:
+                _check_part(name, where, out, folder)
         elif step.verb == "verify":
             if not isinstance(step.argument, (dict, str, list)):
                 out.append(Diagnostic("error", "verify の書き方が不正です", where))
@@ -399,6 +545,7 @@ REASON_HINTS = {
     MatchStatus.NOT_FOUND: "表記を確認してください。`r10 scan` の結果を貼ると確実です",
     MatchStatus.AMBIGUOUS: "より具体的な文字にするか、in_section で範囲を絞ってください",
     MatchStatus.MULTIPLE: "occurrence を指定するか、in_section で範囲を絞ってください",
+    MatchStatus.FEATURELESS: "その画像には模様がありません。周囲を広めに含めて撮り直してください",
 }
 
 
@@ -428,6 +575,30 @@ def describe(step: Step, what: str, result: MatchResult, region: Region | None) 
 # ---------------------------------------------------------------------------
 # Running
 # ---------------------------------------------------------------------------
+
+
+def _offset(value: Any) -> tuple[int, int]:
+    """``offset: [20, 10]`` を (x, y) にする。
+
+    **基準は画像の中心**。既定の押し方（中心）からの差なので、「いままで
+    押していたところから右に 20、下に 10」がそのまま書ける（D-040）。
+    """
+    if value is None:
+        return (0, 0)
+    if isinstance(value, dict):
+        unknown = set(value) - {"x", "y"}
+        if unknown:
+            raise ScenarioError(
+                f"offset に書けるのは x と y です: {', '.join(sorted(unknown))}")
+        pair = (value.get("x", 0), value.get("y", 0))
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        pair = (value[0], value[1])
+    else:
+        raise ScenarioError(f"offset は [x, y] です: {value!r}")
+    try:
+        return (int(pair[0]), int(pair[1]))
+    except (TypeError, ValueError):
+        raise ScenarioError(f"offset は数字 2 つです: {value!r}") from None
 
 
 def _row_anchor(value: Any) -> tuple[Any, Any]:
@@ -493,6 +664,7 @@ class Runner:
         self.ctx = Context(ask=ask)
         self._default_section: Any = None
         self._default_until: Any = None
+        self.source: Path | None = None  # 画像部品を引く基点
 
     # -- helpers ------------------------------------------------------------
 
@@ -578,11 +750,18 @@ class Runner:
 
     def _read_cell(self, step: Step, name: str, spec: dict[str, Any]) -> Any:
         spec = expand_deep(spec, self.ctx)
+        if "image" in spec:
+            return self._read_image(step, name, spec)
         screen = self._look()
         region = self._scope(step, screen, spec.get("in_section"), spec.get("until"))
         where = f"read.{name}"
 
-        if "in_row" in spec:
+        if "text" in spec:
+            # 画面に出ている文字そのものを読む。表でもラベルの隣でもない、
+            # 「その語が出たか」を値として持ち帰りたいときのため。
+            box, _ = self._require(step, spec["text"], f"{where} の {spec['text']!r}")
+            raw = box.text
+        elif "in_row" in spec:
             anchor, row_column = _row_anchor(spec["in_row"])
             result = layout.cell(
                 screen,
@@ -596,7 +775,9 @@ class Runner:
                 detail = result.detail or MatchResult(result.status, str(spec.get("in_row")))
                 raise StepFailure(
                     describe(step, f"{where}（行 {spec.get('in_row')!r} / 列 "
-                                   f"{spec.get('column')!r}）", detail, region),
+                                   f"{spec.get('column')!r}）", detail, region)
+                    + "\n" + layout.explain_table(screen, row_column or spec.get("column"),
+                                                   region),
                     reason=result.status.value,
                 )
             raw = result.text
@@ -616,6 +797,91 @@ class Runner:
             raw = pick.text if pick is not None else ""
 
         return self._coerce(step, name, raw, spec)
+
+    def _read_rows(self, step: Step, name: str, spec: dict[str, Any]) -> list[dict]:
+        """``read: {名前: {rows: true, ...}}`` — the whole table, as a list.
+
+        This is the only read that produces something the upper layer can loop
+        over.  Everything that can go wrong goes wrong loudly: a header that
+        cannot be resolved stops the step, and so does a cell whose text does
+        not fit its ``expect`` catalogue.  The alternative — dropping the row —
+        would turn an OCR miss into a business decision nobody made.
+        """
+        spec = expand_deep(spec, self.ctx)
+        screen = self._look()
+        region = self._scope(step, screen, spec.get("in_section"), spec.get("until"))
+        where = f"read.{name}"
+
+        result = layout.table(screen, in_table=spec["in_table"], region=region)
+        if not result.ok:
+            detail = result.detail or MatchResult(result.status, str(spec["in_table"]))
+            raise StepFailure(
+                describe(step, f"{where}（表 {spec['in_table']!r}）", detail, region),
+                reason=result.status.value,
+            )
+
+        wanted: dict[str, layout.Column] = {}
+        for out_name, header in spec["columns"].items():
+            band = result.band(str(header))
+            if band is None:
+                raise StepFailure(
+                    f"✗ {step.label}: {where} の列「{header}」が表にありません\n"
+                    f"  表にある列: {'、'.join(c.name for c in result.columns)}\n"
+                    "  対処: columns の見出しを画面の表記に合わせてください",
+                    reason=MatchStatus.NOT_FOUND.value,
+                )
+            wanted[out_name] = band
+
+        catalogue = spec.get("expect") or {}
+        condition = {k: str(v) for k, v in (spec.get("where") or {}).items()}
+
+        rows: list[dict] = []
+        for index, entry in enumerate(result.rows, start=1):
+            values = {n: entry.cells.get(band.name, "") for n, band in wanted.items()}
+            for column, candidates in catalogue.items():
+                values[column] = self._snap_cell(
+                    step, where, index, column, values[column],
+                    [str(c) for c in candidates])
+            if all(values.get(k) == v for k, v in condition.items()):
+                rows.append(values)
+        return rows
+
+    def _snap_cell(self, step: Step, where: str, index: int, column: str,
+                   raw: str, candidates: list[str]) -> str:
+        outcome = snap(raw, candidates)
+        if outcome.ok:
+            return outcome.value or raw
+        lines = [
+            f"✗ {step.label}: {where} の {index} 行目、列「{column}」を判定できません",
+            f"  理由: {outcome.status.value.upper()}",
+            f"  画面の読み取り: 「{raw}」",
+            "  候補との近さ:",
+        ]
+        for value, score in outcome.scores:
+            lines.append(f"      「{value}」  {score:.2f}")
+        lines.append(
+            "  対処: expect の候補が実際の表記と合っているか確認してください。"
+            "行の切り出しがずれている場合は in_section で表を絞ってください")
+        raise StepFailure("\n".join(lines), reason=outcome.status.value)
+
+    def _read_image(self, step: Step, name: str, spec: dict[str, Any]) -> Any:
+        """画像が出ていることを、値として持ち帰る。
+
+        文字がまったく読めない画面でも、実行要素が何かを返せるようにするため
+        （docs/DECISIONS.md D-036）。**画像が出ていたこと自体が答え**なので、
+        返すのは作者が決めた値でよい。出ていなければ止まる。
+        """
+        picture, found = self._image_here(step, spec)
+        if found.status is MatchStatus.MULTIPLE:
+            raise StepFailure(f"✗ {step.label}:\n" + template.describe_many(picture, found),
+                              reason=found.status.value)
+        if not found.ok:
+            folder = self._part_folder(step)
+            raise StepFailure(
+                f"✗ {step.label}: read.{name}\n"
+                + template.describe_miss(picture, found, folder),
+                reason=found.status.value)
+        return spec.get("value")
 
     def _coerce(self, step: Step, name: str, raw: str, spec: dict[str, Any]) -> Any:
         expected = spec.get("expect")
@@ -665,31 +931,45 @@ class Runner:
             return f"（dry のため起動しません: {target}）"
         from r10 import window as win
 
-        win.launch(str(target))
+        app = win.launch(str(target))
         # 起動すると前面が変わる。次の window: で掴み直すまで、窓の見張りは外す。
         self.window_handle = None
         self.hands.guard = None
         self.eyes.blink()
-        return str(target)
+        return app.describe()
 
     def _do_window(self, step: Step) -> str:
+        """狙った窓を前面に出す。無ければ起動してもよい。
+
+        「もう開いていたか」は業務の関心事ではないので、上位層の `if` にしない。
+        **「この画面を出せ」という 1 つの意図**の中に畳む（docs/DECISIONS.md
+        D-034）。新しい制御構文をひとつも増やさずに済む。
+        """
         from r10 import window as win
 
-        title = expand(step.argument, self.ctx)
-        deadline = self.clock() + step.timeout
-        info = None
-        while True:
-            info = win.find_window(str(title))
-            if info is not None or self.clock() >= deadline:
-                break
-            self.sleeper(POLL_INTERVAL)
+        spec = expand_deep(step.argument, self.ctx)
+        if isinstance(spec, dict):
+            title = str(spec.get("app") or spec.get("title") or "")
+            start = spec.get("launch")
+        else:
+            title, start = str(spec), None
+
+        info, note = self._grab_window(title, step.timeout)
+        if info is None and start and not self.dry:
+            # 起動するのは**候補が 1 つも無いとき**だけ。題名が少し違うだけで
+            # 2 個目を立ち上げると実害が出る。
+            app = win.launch(title if start is True else str(start))
+            self.log(f"  「{title}」が無いので起動しました: {app.describe()}")
+            # 起動したものの**本当の名前**でも探す。人の呼び名（Codex）と
+            # 画面に出る名前（ChatGPT）が違うことがあるため。
+            for needle in dict.fromkeys([title, app.label]):
+                info, note = self._grab_window(needle, max(step.timeout, 20.0))
+                if info is not None:
+                    break
         if info is None:
-            titles = "\n".join(f"      「{w.title}」" for w in win.list_windows()[:12])
-            raise StepFailure(
-                f"✗ {step.label}: ウィンドウ「{title}」が見つかりません\n"
-                f"  開いているウィンドウ:\n{titles or '      (なし)'}",
-                reason="not_found",
-            )
+            raise StepFailure(self._no_window(step, title, note), reason="not_found")
+        if note:
+            self.log("  " + note)
         if self.activate_windows and not self.dry:
             # Re-read the rectangle: a restored window is not where a minimised
             # one said it was.
@@ -701,6 +981,33 @@ class Runner:
         self.eyes.blink()
         return f"{info.title}  {info.region}"
 
+    def _grab_window(self, title: str, timeout: float):
+        """時間内に窓を掴む。掴めない理由（別アプリ混在など）も一緒に返す。"""
+        from r10 import window as win
+
+        deadline = self.clock() + timeout
+        while True:
+            info, note = win.pick(win.match_windows(title))
+            if info is not None or self.clock() >= deadline or self.dry:
+                return info, note
+            self.sleeper(POLL_INTERVAL)
+
+    @staticmethod
+    def _no_window(step: Step, title: str, note: str) -> str:
+        from r10 import window as win
+
+        opened = "\n".join(
+            f"      「{w.title}」{f'  [{w.process}]' if w.process else ''}"
+            for w in win.list_windows()[:14])
+        lines = [f"✗ {step.label}: ウィンドウ「{title}」が見つかりません"]
+        if note and "候補がありません" not in note:
+            lines.append("  " + note)
+        lines.append("  開いているウィンドウ:")
+        lines.append(opened or "      (なし)")
+        lines.append("  題名でも実行ファイル名でも指定できます。起動していない"
+                     "なら window に launch: true を足してください")
+        return "\n".join(lines)
+
     def _do_click(self, step: Step) -> str:
         box, _ = self._require(step, step.argument, f"click {step.argument!r}")
         x, y = box.center
@@ -709,6 +1016,139 @@ class Runner:
         self.hands.click(x, y)
         self.eyes.blink()
         return f"「{box.text}」 ({x}, {y})"
+
+    def _do_image(self, step: Step) -> str:
+        """``image: "名前"`` — 切り抜いた絵を画面から探して、その中心を押す。
+
+        文字で指せないものだけのための逃げ道。探すのは**その手順を書いた
+        ファイルと同じフォルダに置かれた絵**だけで、上へは遡らない。
+        """
+        spec = expand_deep(step.argument, self.ctx)
+        if isinstance(spec, dict):
+            name, occurrence = str(spec.get("name", "")), spec.get("occurrence")
+            offset = _offset(spec.get("offset"))
+        else:
+            name, occurrence, offset = str(spec), None, (0, 0)
+        folder = self._part_folder(step)
+        part = template.find_part(folder, name)
+        if part is None:
+            available = "、".join(p.stem for p in template.parts_in(folder)) if folder else ""
+            raise StepFailure(
+                f"✗ {step.label}: 画像「{name}」がこの実行要素のフォルダにありません\n"
+                f"  あるのは: {available or '（1 枚もありません）'}\n"
+                "  対処: 管理画面の「スキャン」→「範囲を選ぶ」で撮ってください",
+                reason=MatchStatus.NOT_FOUND.value,
+            )
+
+        from PIL import Image
+
+        frame = self._frame(step)
+        with Image.open(part) as opened:
+            needle = opened.convert("RGB")
+        found = template.find_image(frame.image, needle, occurrence=occurrence)
+
+        if found.status is MatchStatus.MULTIPLE:
+            raise StepFailure(
+                f"✗ {step.label}:\n" + template.describe_many(name, found),
+                reason=found.status.value)
+        if found.status is MatchStatus.FEATURELESS:
+            raise StepFailure(
+                f"✗ {step.label}: 画像「{name}」には模様がありません。"
+                "画面じゅうと一致してしまうので押せません\n"
+                "  対処: 周囲を広めに含めて撮り直してください",
+                reason=found.status.value)
+        if not found.ok or found.peak is None:
+            raise StepFailure(
+                f"✗ {step.label}:\n" + template.describe_miss(name, found, folder),
+                reason=found.status.value)
+
+        cx, cy = found.peak.centre
+        left, top = frame.origin
+        centre = (cx + left, cy + top)
+        x, y = centre[0] + offset[0], centre[1] + offset[1]
+
+        if offset != (0, 0):
+            # ずらした先が撮った枠から出ていたら押さない。窓の外を押すと
+            # 別のアプリを操作してしまう（D-040）。
+            if not (left <= x < left + frame.width and top <= y < top + frame.height):
+                raise StepFailure(
+                    f"✗ {step.label}: 画像「{name}」から offset {offset} だけ"
+                    f"ずらすと ({x}, {y}) になり、見ている範囲の外に出ます\n"
+                    f"  範囲: ({left}, {top}) から {frame.width}x{frame.height}\n"
+                    "  対処: offset を小さくするか、押したいものを含めて撮り直して"
+                    "ください",
+                    reason="out_of_range")
+
+        box = found.peak.box
+        detail = (f"画像「{name}」 矩形 ({box[0] + left}, {box[1] + top})-"
+                  f"({box[2] + left}, {box[3] + top}) 中心 {centre}"
+                  + (f" offset {offset} → ({x}, {y})" if offset != (0, 0) else "")
+                  + f" 一致度 {found.peak.score:.2f}")
+        if self.dry:
+            return "解決: " + detail
+        self.hands.click(x, y)
+        self.eyes.blink()
+        return detail
+
+    def _part_folder(self, step: Step) -> Path | None:
+        """その手順を書いたファイルのフォルダ。
+
+        ``uses`` で差し込まれた手順は別のファイルから来るので、シナリオでは
+        なく**ステップの出どころ**を見る。呼ばれた側の絵は呼ばれた側の隣に
+        ある、という素直な規則にしておく。
+        """
+        origin = step.file or self.source
+        return Path(origin).parent if origin else None
+
+    def _frame(self, step: Step):
+        """画素そのものを撮る。見るときと同じ見張りを通す。
+
+        節（`in_section`）を使わないなら **OCR を回さない**。画像で待つときは
+        0.4 秒ごとにここへ来るので、1 回 8 秒の OCR を挟むと待つこと自体が
+        できなくなる。
+        """
+        problem = self._window_guard()
+        if problem:
+            raise StepFailure("✗ " + problem, reason="wrong_window")
+        heading = step.modifiers.get("in_section") or self._default_section
+        region = self._scope(step, self._look()) if heading else self.capture_region
+        return self.eyes.capturer(region)
+
+    def _image_spec(self, value: Any) -> dict | None:
+        """ロケータが画像を指しているなら、その指定を返す。"""
+        if isinstance(value, dict) and "image" in value:
+            return value
+        return None
+
+    def _image_here(self, step: Step, spec: dict):
+        """画像がいま画面にあるか。見つかった山（無ければ None）を返す。
+
+        待つ・スクロールするために使う。**押すときと同じ照合**を通すので、
+        「探すときは見つかったのに押せない」が起きない（D-032）。
+        """
+        name = str(expand(spec.get("image"), self.ctx))
+        folder = self._part_folder(step)
+        part = template.find_part(folder, name)
+        if part is None:
+            available = "、".join(p.stem for p in template.parts_in(folder)) if folder else ""
+            raise StepFailure(
+                f"✗ {step.label}: 画像「{name}」がこの実行要素のフォルダにありません\n"
+                f"  あるのは: {available or '（1 枚もありません）'}",
+                reason=MatchStatus.NOT_FOUND.value,
+            )
+        from PIL import Image
+
+        frame = self._frame(step)
+        with Image.open(part) as opened:
+            needle = opened.convert("RGB")
+        found = template.find_image(frame.image, needle,
+                                    occurrence=spec.get("occurrence"))
+        if found.status is MatchStatus.FEATURELESS:
+            raise StepFailure(
+                f"✗ {step.label}: 画像「{name}」には模様がありません。"
+                "画面じゅうと一致してしまうので使えません",
+                reason=found.status.value)
+        return name, found
 
     def _do_click_near(self, step: Step) -> str:
         spec = expand_deep(step.argument, self.ctx)
@@ -741,7 +1181,9 @@ class Runner:
         if not result.ok or result.click_point is None:
             detail = result.detail or MatchResult(result.status, str(spec.get("in_row")))
             raise StepFailure(
-                describe(step, f"click_cell（行 {spec.get('in_row')!r}）", detail, region),
+                describe(step, f"click_cell（行 {spec.get('in_row')!r}）", detail, region)
+                + "\n" + layout.explain_table(screen, row_column or spec.get("column"),
+                                               region),
                 reason=result.status.value,
             )
         x, y = result.click_point
@@ -768,6 +1210,9 @@ class Runner:
         return combo
 
     def _wait_for(self, step: Step, value: Any, *, gone: bool) -> str:
+        spec = self._image_spec(value)
+        if spec is not None:
+            return self._wait_for_image(step, spec, gone=gone)
         deadline = self.clock() + step.timeout
         last: MatchResult | None = None
         region: Region | None = None
@@ -797,6 +1242,30 @@ class Runner:
             reason="timeout",
         )
 
+    def _wait_for_image(self, step: Step, spec: dict, *, gone: bool) -> str:
+        """画像が出る（消える）まで待つ。文字の `wait` と同じ意味論。"""
+        deadline = self.clock() + step.timeout
+        best = 0.0
+        while True:
+            name, found = self._image_here(step, spec)
+            best = max(best, found.best)
+            if found.ok != gone:
+                return ("画像「%s」が消えました" % name if gone else
+                        "画像「%s」を見つけました 一致度 %.2f" % (name, found.best))
+            if self.clock() >= deadline or self.dry:
+                break
+            self.sleeper(POLL_INTERVAL)
+            self._checkpoint()
+        if gone:
+            raise StepFailure(
+                f"✗ {step.label}: 画像「{name}」が {step.timeout:.0f} 秒以内に"
+                "消えませんでした", reason="timeout")
+        raise StepFailure(
+            f"✗ {step.label}: 画像「{name}」が {step.timeout:.0f} 秒待っても"
+            f"現れませんでした\n"
+            f"  いちばん近かった一致度: {best:.2f}（必要 {template.MIN_SCORE:.2f}）",
+            reason="timeout")
+
     def _do_scroll(self, step: Step) -> str:
         spec = step.argument if isinstance(step.argument, dict) else {"amount": step.argument}
         direction = spec.get("direction", "down")
@@ -806,11 +1275,14 @@ class Runner:
         return f"{direction} x{amount}"
 
     def _do_scroll_until(self, step: Step) -> str:
-        limit = int(step.modifiers.get("retry", 12)) or 12
+        spec = self._image_spec(step.argument)
+        if spec is not None:
+            return self._scroll_until_image(step, spec)
+        limit = self._scroll_limit(step)
         for attempt in range(limit):
             result, _, _ = self._find(step, step.argument, fresh=True)
             if result.ok:
-                return f"{attempt} 回スクロールして見つかりました"
+                return f"{attempt} 回スクロールして「{result.box.text}」が見えました"                     if result.box is not None else f"{attempt} 回スクロールして見つかりました"
             if self.dry:
                 break
             self.hands.scroll("down", 3)
@@ -823,13 +1295,52 @@ class Runner:
             reason=result.status.value,
         )
 
+    @staticmethod
+    def _scroll_limit(step: Step) -> int:
+        """何回スクロールするか。`retry` とは別の目盛り。"""
+        try:
+            return max(1, int(step.modifiers.get("scrolls", DEFAULT_SCROLLS)))
+        except (TypeError, ValueError):
+            return DEFAULT_SCROLLS
+
+    def _scroll_until_image(self, step: Step, spec: dict) -> str:
+        """画像が見えるまでスクロールする。
+
+        押すときと同じ照合で探すので、ここで見つかったなら `image:` でも
+        押せる。文字で探して画素で押す、という食い違いが起きない（D-032）。
+        """
+        limit = self._scroll_limit(step)
+        best = 0.0
+        for attempt in range(limit):
+            name, found = self._image_here(step, spec)
+            best = max(best, found.best)
+            if found.ok:
+                return f"{attempt} 回スクロールして画像「{name}」が見えました"
+            if self.dry:
+                break
+            self.hands.scroll("down", 3)
+            self.eyes.blink()
+        raise StepFailure(
+            f"✗ {step.label}: 画像「{name}」が {limit} 回スクロールしても"
+            f"見えませんでした\n"
+            f"  いちばん近かった一致度: {best:.2f}（必要 {template.MIN_SCORE:.2f}）\n"
+            "  対処: 上下の向きが逆でないか、撮ったときと拡大率が同じかを"
+            "確かめてください",
+            reason=MatchStatus.NOT_FOUND.value)
+
     def _do_read(self, step: Step) -> str:
         got: dict[str, Any] = {}
         for name, spec in step.argument.items():
-            got[name] = self._read_cell(step, name, spec)
+            if isinstance(spec, dict) and spec.get("rows"):
+                got[name] = self._read_rows(step, name, spec)
+            else:
+                got[name] = self._read_cell(step, name, spec)
         self.reads.update(got)
         self.ctx.reads.update(got)
-        return ", ".join(f"{k}=「{v}」" for k, v in got.items())
+        return ", ".join(
+            f"{k}=（{len(v)} 行）" if isinstance(v, list) else f"{k}=「{v}」"
+            for k, v in got.items()
+        )
 
     def _do_verify(self, step: Step) -> str:
         argument = step.argument
@@ -883,6 +1394,7 @@ class Runner:
     # -- driver -------------------------------------------------------------
 
     def run(self, scenario: Scenario, inputs: dict[str, Any] | None = None) -> RunResult:
+        self.source = scenario.path
         steps = flatten(scenario)
         diagnostics = validate(scenario, steps)
         self._default_section = scenario.options.get("section")
@@ -1061,6 +1573,8 @@ class Runner:
             return Status.OK, self._do_click_near(step)
         if verb == "click_cell":
             return Status.OK, self._do_click_cell(step)
+        if verb == "image":
+            return Status.OK, self._do_image(step)
         if verb == "type":
             return Status.OK, self._do_type(step)
         if verb == "paste":

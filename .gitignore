@@ -6,3 +6,6 @@ __pycache__/
 *.egg-info/
 out/
 runs/
+
+# 実行ログは変数の中身をそのまま含む。追跡しない。
+logs/

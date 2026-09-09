@@ -94,7 +94,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
             print(f"節「{args.section}」が見つかりません（{hit.status.value}）")
             return 2
         scope = found
-    text = render_scan(screen, scope)
+    from r10.window import render_windows
+
+    text = render_windows() + "\n\n" + render_scan(screen, scope)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"{args.out} に書き出しました（{len(screen.boxes)} 件）")
@@ -118,7 +120,15 @@ def cmd_shot(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    from r10 import needs
+
     print("r10 doctor")
+    gaps = needs.missing()
+    if gaps:
+        print("  足りないもの   : " + "、".join(g.package for g in gaps))
+        print(f"    → {needs.INSTALL}")
+    else:
+        print("  必要なもの     : 揃っています")
     print(f"  DPI awareness : {ensure_dpi_aware()}")
 
     try:

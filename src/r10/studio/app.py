@@ -20,14 +20,14 @@ import sys
 import threading
 import tkinter as tk
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 from typing import Any, Callable
 
 from r10.control import Control
 from r10.session import RunResult, Session
-from r10.studio.editor import open_editor, reveal
+from r10.studio.editor import hide_editors, open_editor, reveal, show_editors
 from r10.studio.model import (
     ELEMENT_FILE,
     FILE_BUDGET,
@@ -35,13 +35,17 @@ from r10.studio.model import (
     REF_SUFFIX,
     WEEKDAYS,
     Program,
+    Schedule,
     Workspace,
     agenda,
     read_ref,
     reorder,
     write_meta,
 )
+from r10.studio.history import RunRecord, last_run_of, load_records
 from r10.studio.overlay import Overlay
+from r10.studio.scan import ScanPanel
+from r10.studio.timer import INTERVAL_MS, describe_late, due_now
 
 BG = "#f4f5f7"
 CARD = "#ffffff"
@@ -73,83 +77,6 @@ def enable_dpi() -> None:
             continue
 
 
-# ---------------------------------------------------------------------------
-# 実行の記録（いまは種データ。実行エンジンと繋がったら本物に置き換わる）
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class RunRecord:
-    program: str
-    when: str
-    took: str
-    status: str
-    summary: str
-    steps_done: int = 0
-    steps_total: int = 0
-    variables: dict[str, Any] = field(default_factory=dict)
-    log: list[str] = field(default_factory=list)
-    shots: list[str] = field(default_factory=list)
-    folder: str = ""
-
-    @classmethod
-    def of(cls, result: "RunResult") -> "RunRecord":
-        return cls(
-            program=result.program,
-            when=result.started.strftime("%m/%d %H:%M"),
-            took=f"{result.took:.0f} 秒",
-            status="ok" if result.status == "ok" else "bad",
-            summary=result.summary,
-            steps_done=result.steps_done,
-            steps_total=result.steps_total,
-            variables={k: v for k, v in result.variables.items()},
-            log=list(result.log),
-            shots=list(result.shots),
-            folder=str(result.folder or ""),
-        )
-
-
-SEED_RUNS = [
-    RunRecord(
-        "勤怠管理.日次処理", "9/5 09:12", "1分42秒", "ok", "状態 = 本確",
-        14, 14,
-        {"対象日": "9/5", "結果.状態": "本確", "結果.実働": "8:15"},
-        ["09:12:03 run    勤怠管理/日次処理 開始",
-         "09:12:04 call   socia.session.ensure",
-         "09:12:09 step 1 socia のウィンドウを前面にする  OK",
-         "09:12:11 step 4 メニューが表示されていることを確認する  OK",
-         "09:12:31 call   socia.attendance.日次計算(日付=9/5)",
-         "09:12:38 step 9 対象日を入力する  '9/5'",
-         "09:12:41 step 10 日次計算を実行する  「日次計算」(529, 518)",
-         "09:13:39 step 13 当日行の状態を読む  status=「本確」",
-         "09:13:45 run    完了  status=本確"],
-        ["runs/20260905_091203/step01.jpg", "runs/20260905_091203/step10.jpg",
-         "runs/20260905_091203/step13.jpg"],
-    ),
-    RunRecord(
-        "マネジメント.部下の勤怠エラー確認", "9/5 17:03", "48秒", "ok",
-        "エラー = 2 件", 9, 9,
-        {"エラー": "[{社員番号: 02287, 内容: 退勤打刻なし}, "
-                   "{社員番号: 02290, 内容: 休憩未入力}]"},
-        ["17:03:01 run    マネジメント/部下の勤怠エラー確認 開始",
-         "17:03:44 run    完了  件数=2"],
-        ["runs/20260905_170301/step01.jpg"],
-    ),
-    RunRecord(
-        "勤怠管理.月次締め", "8/31 17:04", "2分11秒", "bad",
-        "step 9 で停止", 8, 31,
-        {"未処理": "[9/28, 9/29]", "日": "9/29"},
-        ["17:04:02 run    勤怠管理/月次締め 開始",
-         "17:05:50 call   socia.attendance.月次確定()",
-         "17:06:13 step 9 確定を押す  FAILED",
-         "17:06:13 error  click \"確定\" を解決できません（NOT_FOUND）",
-         "17:06:13 error  画面で近かった文字: 「確認」0.67 / 「確定する」0.61",
-         "17:06:13 run    停止  step 9"],
-        ["runs/20260831_170402/step08.jpg", "runs/20260831_170402/failure.png"],
-    ),
-]
-
-
 def build_report(workspace: Workspace, record: RunRecord) -> str:
     """1 回の実行を丸ごとテキストにする。ChatGPT にそのまま貼るためのもの。
 
@@ -174,7 +101,13 @@ def build_report(workspace: Workspace, record: RunRecord) -> str:
     add("変数の中身")
     add("-" * 72)
     for key, value in record.variables.items():
-        add(f"{key} = {value}")
+        # 一覧（rows で読んだ表）は 1 行ずつ。30 行の表が 1 行になると読めない。
+        if isinstance(value, list):
+            add(f"{key} = {len(value)} 行")
+            for index, item in enumerate(value, start=1):
+                add(f"  {index:>3}. {item}")
+        else:
+            add(f"{key} = {value}")
     if not record.variables:
         add("(なし)")
     add("")
@@ -290,7 +223,16 @@ class TreeView(tk.Frame):
     そのまま出るので、エクスプローラで開いても同じものが見える。
     """
 
-    def __init__(self, parent, app: "Studio", root: Path, kind: str):
+    HINT = {
+        "program": "スキルをここへドラッグすると、呼べるようになります。",
+        "element": "画面を操作する手順。左へドラッグして使わせます。",
+    }
+    NEW_LABEL = {"program": "＋ プログラム", "element": "＋ スキル"}
+    TITLE = {"program": "プログラム", "element": "スキル"}
+    WIDTH = {"program": 380, "element": 380}
+
+    def __init__(self, parent, app: "Studio", root: Path, kind: str, *,
+                 detail_host=None, width: int | None = None):
         super().__init__(parent, bg=BG)
         self.app = app
         self.root_path = root
@@ -298,32 +240,31 @@ class TreeView(tk.Frame):
         self.paths: dict[str, Path] = {}
         self.clipboard: tuple[str, Path] | None = None
         self._drag: str | None = None
+        # 相手の列。スキル → プログラムのドラッグでショートカットを作るため
+        self.partner: "TreeView | None" = None
 
         head = tk.Frame(self, bg=BG)
-        head.pack(fill="x", padx=20, pady=(16, 4))
-        tk.Label(head, text="業務" if kind == "program" else "システム",
-                 bg=BG, fg=INK, font=("Meiryo UI", 17, "bold")).pack(side="left")
+        head.pack(fill="x", pady=(12, 4))
+        tk.Label(head, text=self.TITLE[kind], bg=BG, fg=INK,
+                 font=("Meiryo UI", 14, "bold")).pack(side="left")
         tk.Label(head, text=f"　{root.name}/", bg=BG, fg=SUB,
-                 font=UI_SMALL).pack(side="left")
-        button(head, "フォルダを開く", lambda: reveal(self.root_path)).pack(side="right")
-        button(head, "再読み込み", self.app.refresh_all).pack(side="right", padx=6)
-        button(head, "新しいグループ",
-               lambda: self._new_group()).pack(side="right", padx=6)
+                 font=("Meiryo UI", 8)).pack(side="left")
 
-        self.hint = tk.Label(
-            self, bg=BG, fg=SUB, font=UI_SMALL, anchor="w",
-            text="ドラッグで移動、Ctrl+ドラッグで複製、Alt+ドラッグで参照。"
-                 "右クリックで同じことができる。")
-        self.hint.pack(fill="x", padx=20, pady=(0, 6))
+        tools = tk.Frame(self, bg=BG)
+        tools.pack(fill="x", pady=(0, 4))
+        button(tools, self.NEW_LABEL[kind], lambda: self._new_item(),
+               primary=True).pack(side="left")
 
-        split = tk.Frame(self, bg=BG)
-        split.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+        # 高さを固定する。文の長さで列の頭がずれると、2 本の木が揃わない。
+        self.hint = tk.Label(self, bg=BG, fg=SUB, font=("Meiryo UI", 8),
+                             anchor="nw", wraplength=(width or self.WIDTH[kind]) - 8,
+                             justify="left", height=2, text=self.HINT[kind])
+        self.hint.pack(fill="x", pady=(0, 4))
 
-        left = tk.Frame(split, bg=CARD, highlightbackground=LINE,
-                        highlightthickness=1, width=430)
-        left.pack(side="left", fill="both")
-        left.pack_propagate(False)
-        self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
+        box = tk.Frame(self, bg=CARD, highlightbackground=LINE,
+                       highlightthickness=1)
+        box.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(box, show="tree", selectmode="browse")
         self.tree.pack(fill="both", expand=True, padx=2, pady=2)
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._select())
         self.tree.bind("<Double-1>", lambda _e: self._open_editor())
@@ -333,14 +274,20 @@ class TreeView(tk.Frame):
         self.tree.bind("<ButtonRelease-1>", self._drag_drop)
         self.tree.bind("<F2>", lambda _e: self._rename())
 
-        right = tk.Frame(split, bg=CARD, highlightbackground=LINE,
-                         highlightthickness=1)
-        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
-        self.detail = Scroller(right, bg=CARD)
-        self.detail.pack(fill="both", expand=True, padx=14, pady=12)
+        # 詳細は共有できる。2 本の木が同じ右半分を使い、選んだ方が映る。
+        self.owns_detail = detail_host is None
+        if detail_host is None:
+            right = tk.Frame(self, bg=CARD, highlightbackground=LINE,
+                             highlightthickness=1)
+            right.pack(fill="both", expand=True, pady=(8, 0))
+            self.detail = Scroller(right, bg=CARD)
+            self.detail.pack(fill="both", expand=True, padx=14, pady=12)
+        else:
+            self.detail = detail_host
 
         self.refresh()
-        self._placeholder()
+        if self.owns_detail:
+            self._placeholder()
 
     # -- 木を作る -----------------------------------------------------------
 
@@ -424,20 +371,59 @@ class TreeView(tk.Frame):
             return "参照を作る"
         return "移動"
 
+    def _pane_under(self, event) -> "TreeView | None":
+        """指を離した場所にある列。列をまたいだドラッグを拾うため。"""
+        try:
+            widget = self.winfo_toplevel().winfo_containing(event.x_root, event.y_root)
+        except tk.TclError:
+            return None
+        while widget is not None:
+            if isinstance(widget, TreeView):
+                return widget
+            widget = getattr(widget, "master", None)
+        return None
+
     def _drag_drop(self, event) -> None:
         source_node, self._drag = self._drag, None
-        self.hint.configure(text="ドラッグで移動、Ctrl+ドラッグで複製、"
-                                 "Alt+ドラッグで参照。右クリックで同じことができる。")
+        self.hint.configure(text=self.HINT[self.kind])
         if not source_node:
             return
+        source = self._node_path(source_node)
+        if source is None:
+            return
+
+        pane = self._pane_under(event)
+        if pane is not None and pane is not self:
+            self._drop_across(pane, source, event)
+            return
+
         target_node = self.tree.identify_row(event.y)
         if not target_node or target_node == source_node:
             return
-        source = self._node_path(source_node)
         into = self._drop_folder(self._node_path(target_node))
-        if source is None or into is None or source.parent == into:
+        if into is None or source.parent == into:
             return
         self._apply(self._action_name(event.state), source, into)
+
+    def _drop_across(self, pane: "TreeView", source: Path, event) -> None:
+        """列をまたいだドラッグ。**スキル → プログラムの一方向だけ**。
+
+        逆を許すと、プログラム（業務の流れ）がスキルの下に入り込む。上位層は
+        画面を触らない・下位層は変数を知らない、という 2 層の向きが崩れるので、
+        ここで断る。断り方は「できません」ではなく、何が正しいのかを言う。
+        """
+        if not (self.kind == "element" and pane.kind == "program"):
+            pane.hint.configure(
+                text="プログラムはスキルの下に置けません。"
+                     "スキルをプログラム側へドラッグしてください（逆向きです）。")
+            return
+        y = event.y_root - pane.tree.winfo_rooty()
+        into = pane._drop_folder(pane._node_path(pane.tree.identify_row(y)))
+        if into is None:
+            into = pane.root_path
+        if pane._apply("参照を作る", source, into):
+            pane.hint.configure(
+                text=f"「{into.name}」から {source.name} を呼べるようになりました。")
 
     # -- 右クリック ---------------------------------------------------------
 
@@ -461,6 +447,8 @@ class TreeView(tk.Frame):
             menu.add_command(label=f"「{what}」への参照を作る",
                              command=lambda: self._paste("ref"))
             menu.add_separator()
+        menu.add_command(label=self.NEW_LABEL[self.kind].replace("＋ ", "新しい"),
+                         command=self._new_item)
         menu.add_command(label="新しいグループ", command=self._new_group)
         if path is not None:
             menu.add_command(label="名前の変更  F2", command=self._rename)
@@ -472,7 +460,8 @@ class TreeView(tk.Frame):
 
     def _set_clipboard(self, mode: str, path: Path) -> None:
         self.clipboard = (mode, path)
-        self.hint.configure(text=f"「{path.name}」を{'複製' if mode == 'copy' else '移動'}"
+        self.hint.configure(text=f"「{path.name}」を"
+                                 f"{'複製' if mode == 'copy' else '移動'}"
                                  "する準備ができました。置きたい場所で右クリック。")
 
     def _paste(self, how: str) -> None:
@@ -565,6 +554,31 @@ class TreeView(tk.Frame):
             messagebox.showerror("できませんでした", str(exc), parent=self)
             return
         self.app.refresh_all()
+
+    def _new_item(self) -> None:
+        """作って、すぐ開く。空のフォルダを置いて終わりにしない。
+
+        ここで開いたエディタには「ChatGPT の返事を貼る」がある。木で作って、
+        開いて、貼って、保存する — それが 1 本の線になるようにしている。
+        """
+        into = self._drop_folder(self.selected_path()) or self.root_path
+        what = "プログラム" if self.kind == "program" else "実行要素"
+        name = simpledialog.askstring(
+            f"新しい{what}", f"「{into.name}」の下に作る{what}の名前", parent=self)
+        if not name:
+            return
+        try:
+            created = self.app.workspace.make_item(into, name, self.kind)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("できませんでした", str(exc), parent=self)
+            return
+        self.app.refresh_all()
+        open_editor(self, created, self.app.workspace)
+
+    def _scan(self) -> None:
+        """選んでいるフォルダを保存先にして、画面から取り込む。"""
+        into = self._drop_folder(self.selected_path()) or self.root_path
+        self.app.start_scan(into)
 
     def _trash(self) -> None:
         path = self.selected_path()
@@ -851,6 +865,65 @@ class TreeView(tk.Frame):
 # ---------------------------------------------------------------------------
 
 
+class Workbench(tk.Frame):
+    """プログラムとスキルを**同じ画面に**並べる。
+
+    別のタブに分かれていると、スキルをプログラムへドラッグできない——それが
+    2 つを繋ぐ唯一の操作なのに。左にプログラム、右隣にスキル、右半分に選んだ
+    ものの詳細。詳細は 1 つを共有し、最後に触った木のものが映る。
+
+    ドラッグは**スキル → プログラムの一方向だけ**通す（`_drop_across`）。
+    """
+
+    def __init__(self, parent, app: "Studio"):
+        super().__init__(parent, bg=BG)
+        self.app = app
+
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=20, pady=(16, 0))
+        tk.Label(head, text="プログラム", bg=BG, fg=INK,
+                 font=("Meiryo UI", 17, "bold")).pack(side="left")
+        tk.Label(head, text="　スキルを組み立てて、業務にする",
+                 bg=BG, fg=SUB, font=UI_SMALL).pack(side="left")
+
+        split = tk.Frame(self, bg=BG)
+        split.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+
+        right = tk.Frame(split, bg=CARD, highlightbackground=LINE,
+                         highlightthickness=1)
+        right.pack(side="right", fill="both", expand=True, padx=(12, 0))
+        self.detail = Scroller(right, bg=CARD)
+        self.detail.pack(fill="both", expand=True, padx=14, pady=12)
+
+        columns = tk.Frame(split, bg=BG)
+        columns.pack(side="left", fill="y")
+
+        self.programs = self._column(columns, self.app.workspace.programs_root,
+                                     "program")
+        self.elements = self._column(columns, self.app.workspace.elements_root,
+                                     "element", pad=(14, 0))
+        self.programs.partner = self.elements
+        self.elements.partner = self.programs
+        self.programs._placeholder()
+
+    def _column(self, parent, root: Path, kind: str, pad=(0, 0)) -> TreeView:
+        holder = tk.Frame(parent, bg=BG, width=TreeView.WIDTH[kind])
+        holder.pack(side="left", fill="y", padx=pad)
+        holder.pack_propagate(False)
+        pane = TreeView(holder, self.app, root, kind, detail_host=self.detail,
+                        width=TreeView.WIDTH[kind])
+        pane.pack(fill="both", expand=True)
+        return pane
+
+    def refresh(self) -> None:
+        self.programs.refresh()
+        self.elements.refresh()
+
+    def focus_tree(self, kind: str) -> None:
+        pane = self.programs if kind == "program" else self.elements
+        pane.tree.focus_set()
+
+
 class AgendaView(tk.Frame):
     """日付が土日込みで連続に並ぶ表。
 
@@ -869,28 +942,77 @@ class AgendaView(tk.Frame):
         tk.Label(head, text="予定", bg=BG, fg=INK,
                  font=("Meiryo UI", 17, "bold")).pack(side="left")
         button(head, "再読み込み", self.refresh).pack(side="right")
-        tk.Label(self, text="時間になったら実行を促す。無人では動かさない。"
-                           "　▲▼ は同じ時刻に走るものの順番で、全ての日に効く。",
+        tk.Label(self, text="管理画面を開いている間、時刻が来たら走らせる。"
+                           "　▲▼ は同じ時刻に走るものの順番で、全ての日に効く。"
+                           "　右のプログラムを日付へドラッグすると予定に入る。",
                  bg=BG, fg=SUB, font=UI_SMALL).pack(anchor="w", padx=20,
                                                     pady=(0, 8))
-        self.scroller = Scroller(self)
-        self.scroller.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+
+        split = tk.Frame(self, bg=BG)
+        split.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+
+        # 右にプログラムの木。予定は**プログラムの属性**なので、入れる操作は
+        # 「どれを」から始まる。木がここに無いと、一度別のタブへ行って名前を
+        # 覚えて戻る、という往復になる。
+        side = tk.Frame(split, bg=BG, width=TreeView.WIDTH["program"])
+        side.pack(side="right", fill="y", padx=(14, 0))
+        side.pack_propagate(False)
+        self.picker = TreeView(side, app, app.workspace.programs_root,
+                               "program", detail_host=None,
+                               width=TreeView.WIDTH["program"])
+        self.picker.pack(fill="both", expand=True)
+        self.picker.hint.configure(text="日付へドラッグすると予定に入ります。")
+        self.picker.tree.bind("<ButtonRelease-1>", self._dropped, add="+")
+
+        self.scroller = Scroller(split)
+        self.scroller.pack(side="left", fill="both", expand=True)
+        self._days: list[tuple[tk.Widget, date]] = []
         self.refresh()
 
     def refresh(self) -> None:
         for child in self.scroller.body.winfo_children():
             child.destroy()
+        self._days = []
         body = self.scroller.body
         today = date.today()
         start = today - timedelta(days=self.BACK)
         for when, due in agenda(self.app.workspace, start, self.BACK + self.AHEAD):
             self._day(body, when, due, today)
+        if hasattr(self, "picker"):
+            self.picker.refresh()
+
+    def _dropped(self, event) -> None:
+        """木から日付の上で指を離したら、その日に合う予定を用意して聞く。
+
+        予定はプログラムの属性なので、落とした日そのものが保存されるわけでは
+        ない。落とした日から**繰り返し方を推測**して（平日なら毎週その曜日、
+        月末なら毎月末日）、ダイアログに入れて人に確かめてもらう。
+        """
+        program = self.app.workspace.program(self.picker.selected_path() or Path("."))
+        if program is None:
+            return
+        when = self._day_under(event)
+        if when is None:
+            return
+        self.app.open_schedule(program, suggest=suggest_schedule(when))
+
+    def _day_under(self, event) -> "date | None":
+        for widget, when in self._days:
+            try:
+                x, y = widget.winfo_rootx(), widget.winfo_rooty()
+                if (x <= event.x_root < x + widget.winfo_width()
+                        and y <= event.y_root < y + widget.winfo_height()):
+                    return when
+            except tk.TclError:
+                continue
+        return None
 
     def _day(self, parent, when: date, due: list[Program], today: date) -> None:
         is_today = when == today
         weekend = when.weekday() >= 5
         block = tk.Frame(parent, bg=BG)
         block.pack(fill="x", pady=(6, 0))
+        self._days.append((block, when))
 
         header = tk.Frame(block, bg="#dce8fb" if is_today else "#e9ebef")
         header.pack(fill="x")
@@ -989,7 +1111,8 @@ class IssuesView(tk.Frame):
     def count(self) -> int:
         workspace = self.app.workspace
         stops = len([r for r in self.app.runs if r.status == "bad"])
-        return (stops + len(workspace.unresolved_calls())
+        return (stops + len(getattr(self.app, "late", []))
+                + len(workspace.unresolved_calls())
                 + len(workspace.unused_elements()))
 
     def refresh(self) -> None:
@@ -997,6 +1120,12 @@ class IssuesView(tk.Frame):
             child.destroy()
         body = self.scroller.body
         workspace = self.app.workspace
+
+        # 予定を過ぎたものが最初。走らなかったことは、止まったことより気づき
+        # にくい——画面には何も起きないので。
+        for message in getattr(self.app, "late", []):
+            self._card(body, "⏰", WARN, "予定の時刻を過ぎています", "—", message,
+                       [("予定を見る", lambda: self.app.select_tab("agenda"))])
 
         for record in [r for r in self.app.runs if r.status == "bad"]:
             self._card(body, "✗", BAD, f"{record.program} が停止",
@@ -1012,7 +1141,7 @@ class IssuesView(tk.Frame):
                        f"参照先の無い呼び出しが {len(unresolved)} 件", "—",
                        lines + "\n\nこれから作る実行要素。ここが「まだ無いもの」"
                                "の一覧になる。",
-                       [("システムの木を開く", lambda: self.app.select_tab("system"))])
+                       [("スキルの木を開く", lambda: self.app.select_tab("work"))])
 
         unused = workspace.unused_elements()
         if unused:
@@ -1134,8 +1263,22 @@ class ReportWindow(tk.Toplevel):
 # ---------------------------------------------------------------------------
 
 
-TABS = [("業務", "business"), ("予定", "agenda"), ("システム", "system"),
+TABS = [("プログラム", "work"), ("予定", "agenda"),
         ("要対応", "issues"), ("履歴", "history")]
+
+
+def suggest_schedule(when: date) -> Schedule:
+    """落とした日から、繰り返し方を推測する。
+
+    予定は日ではなくプログラムの属性なので、「この日に 1 回」は表せない。
+    落とした日が月末なら毎月末日、それ以外は毎週その曜日、と読み替える。
+    土日に落とされたらそのまま毎週土（日）にする——直したければダイアログで
+    直せばいい。**推測は必ず人に見せてから保存する。**
+    """
+    if (when + timedelta(days=1)).day == 1:
+        return Schedule("毎月", day=-1, time="09:00", raw="毎月 末日 09:00")
+    return Schedule("毎週", weekday=when.weekday(), time="09:00",
+                    raw=f"毎週 {WEEKDAYS[when.weekday()]} 09:00")
 
 
 class ScheduleDialog(tk.Toplevel):
@@ -1148,7 +1291,7 @@ class ScheduleDialog(tk.Toplevel):
     KINDS = (("毎日", "毎日"), ("毎週", "毎週"), ("毎月", "毎月"),
              ("手動", "予定なし（手動で実行）"))
 
-    def __init__(self, parent, program: Program, on_save):
+    def __init__(self, parent, program: Program, on_save, suggest=None):
         super().__init__(parent)
         self.program = program
         self.on_save = on_save
@@ -1163,7 +1306,8 @@ class ScheduleDialog(tk.Toplevel):
         tk.Label(self, text=program.address, bg=BG, fg=SUB,
                  font=UI_SMALL).pack(anchor="w", padx=22, pady=(0, 14))
 
-        schedule = program.schedule
+        # 木からドラッグして来たときは、落とした日から推測したものを見せる
+        schedule = suggest or program.schedule
         self.kind = tk.StringVar(value=schedule.kind)
         for value, label in self.KINDS:
             tk.Radiobutton(self, text=label, value=value, variable=self.kind,
@@ -1239,7 +1383,7 @@ class Studio(tk.Tk):
     def __init__(self, root: Path):
         super().__init__()
         self.workspace = Workspace.load(root)
-        self.runs = list(SEED_RUNS)
+        self.runs = load_records(self.workspace.root)
         self.title("r10")
         self.geometry("1240x820")
         self.configure(bg=BG)
@@ -1249,6 +1393,9 @@ class Studio(tk.Tk):
         self.control: Control | None = None
         self._worker: threading.Thread | None = None
         self._pause_window: tk.Toplevel | None = None
+        self._scan_panel: ScanPanel | None = None
+        self.late: list[str] = []  # 遅れて走らせなかったもの。要対応に出す
+        self._hidden_editors: list = []
 
         style = ttk.Style(self)
         try:
@@ -1289,17 +1436,52 @@ class Studio(tk.Tk):
         self.body.pack(side="left", fill="both", expand=True)
 
         self.views = {
-            "business": TreeView(self.body, self, self.workspace.programs_root,
-                                 "program"),
-            "system": TreeView(self.body, self, self.workspace.elements_root,
-                               "element"),
+            "work": Workbench(self.body, self),
             "agenda": AgendaView(self.body, self),
             "issues": IssuesView(self.body, self),
             "history": HistoryView(self.body, self),
         }
         self.current: str | None = None
-        self.select_tab("business")
+        self.select_tab("work")
         self._badge()
+        self.after(200, self._check_needs)
+
+    # -- 足りないもの -------------------------------------------------------
+
+    def _check_needs(self) -> None:
+        """押す前に、足りないものを画面で言う。
+
+        別のマシンで動かすと、スキャンを押した瞬間に ModuleNotFoundError が
+        出て、コンソールにしか出ないので画面は無反応に見えた（D-035）。
+        """
+        from r10 import needs
+
+        gaps = needs.missing()
+        if gaps:
+            messagebox.showwarning("足りないものがあります", needs.report(gaps),
+                                   parent=self)
+
+    def report_callback_exception(self, kind, value, trace) -> None:
+        """Tk のコールバックで落ちたものを、**画面に出す**。
+
+        既定では標準エラーへ流れて終わりなので、GUI しか見ていない人には
+        「押しても何も起きない」に見える。何が起きたかを必ず見せる。
+        """
+        import traceback
+
+        from r10 import needs
+
+        traceback.print_exception(kind, value, trace)
+        if isinstance(value, ModuleNotFoundError):
+            gaps = needs.missing() or [needs.Need(str(value.name), str(value.name), "")]
+            messagebox.showerror("足りないものがあります", needs.report(gaps),
+                                 parent=self)
+            return
+        messagebox.showerror(
+            "エラー",
+            f"{kind.__name__}: {value}\n\n"
+            "詳しい内容はコンソールに出ています。",
+            parent=self)
 
     # -- タブ ---------------------------------------------------------------
 
@@ -1317,17 +1499,65 @@ class Studio(tk.Tk):
         label = "要対応" + (f"   {count}" if count else "")
         self.nav["issues"].configure(text=f"  {label}")
 
+    # -- 定期実行 -----------------------------------------------------------
+
+    def start_timer(self) -> None:
+        """予定の点検を始める。管理画面が開いている間だけ動く。"""
+        self._tick()
+
+    def _tick(self) -> None:
+        try:
+            self.check_schedule()
+        finally:
+            self.after(INTERVAL_MS, self._tick)
+
+    def check_schedule(self, now: datetime | None = None) -> None:
+        """走らせるべきものがあれば 1 本走らせ、遅れたものは知らせる。
+
+        1 本ずつなのは、r10 が画面を占有するから。同じ時刻に 2 つ予定が
+        あっても順番に走る。次の点検で 2 本目が拾われる。
+        """
+        now = now or datetime.now()
+        run, late = due_now(self.workspace.programs, self.runs, now)
+
+        names = [describe_late(p, now) for p in late]
+        if names != self.late:
+            self.late = names
+            self.views["issues"].refresh()
+            self._badge()
+
+        if run and self.session is None and self._scan_panel is None:
+            self.start_run([run[0]])
+
+    def start_scan(self, folder: Path) -> None:
+        """管理画面を退かせて、画面の上に操作盤だけを残す。
+
+        引っ込めるのは、取り込みたいものが管理画面の裏にあるから。ただ最小化
+        するだけだと「いつ撮るか」を人が指示できないので、最前面に小さな盤を
+        残して、窓を並べ終えてから押してもらう。
+        """
+        if self._scan_panel is not None and self._scan_panel.winfo_exists():
+            self._scan_panel.lift()
+            return
+        self.iconify()
+        self._scan_panel = ScanPanel(self, folder, self._scan_finished)
+
+    def _scan_finished(self) -> None:
+        self._scan_panel = None
+        self.deiconify()
+        self.lift()
+        self.refresh_all()
+
     def refresh_all(self) -> None:
         self.workspace.reload()
-        self.views["business"].refresh()
-        self.views["system"].refresh()
+        self.views["work"].refresh()
         self.views["agenda"].refresh()
         self.views["issues"].refresh()
         self.views["history"].refresh()
         self._badge()
 
-    def open_schedule(self, program: Program) -> None:
-        ScheduleDialog(self, program, self.refresh_all)
+    def open_schedule(self, program: Program, suggest=None) -> None:
+        ScheduleDialog(self, program, self.refresh_all, suggest)
 
     def open_element(self, address: str) -> None:
         element = self.workspace.element(address)
@@ -1343,9 +1573,25 @@ class Studio(tk.Tk):
     # 問い合わせも `after` で本体側へ渡す。
 
     def start_run(self, programs: list[Program]) -> None:
-        if not programs or self.session is not None:
+        if not programs:
             return
         program = programs[0]
+        self.start_job(program.address, lambda session: session.run(program))
+
+    def start_element(self, folder: Path, inputs: dict[str, Any]) -> None:
+        """実行要素を 1 つだけ試す。上位層を作らずに動作を確かめるための道。"""
+        self.start_job(f"（試し）{Path(folder).name}",
+                       lambda session: session.try_element(folder, inputs))
+
+    def start_job(self, label: str, work) -> None:
+        """1 回の実行。走らせるものが何であれ、周りの世話はここで同じにする。
+
+        丸を出し、管理画面を引っ込め、別スレッドで走らせ、終わったら画面へ戻す。
+        プログラムでも実行要素でも同じ扱いにするのは、**試し撃ちも実行だから**
+        ——記録の残り方が違うと、あとで履歴が読めなくなる。
+        """
+        if self.session is not None:
+            return
         self.control = Control(on_progress=self._progress)
         self.session = Session(
             self.workspace,
@@ -1357,16 +1603,19 @@ class Studio(tk.Tk):
         self.overlay.set_paused(False)
         self.overlay.show()
         self.iconify()
+        # エディタも引っ込める。脇に画像部品が原寸で並んでいるので、出したまま
+        # 走らせると画像照合が自分のサムネイルを掴む（D-029）。
+        self._hidden_editors = hide_editors()
         self._worker = threading.Thread(
-            target=self._run_worker, args=(program,), daemon=True)
+            target=self._run_worker, args=(label, work), daemon=True)
         self._worker.start()
 
-    def _run_worker(self, program: Program) -> None:
+    def _run_worker(self, label: str, work) -> None:
         assert self.session is not None
         try:
-            result = self.session.run(program)
+            result = work(self.session)
         except Exception as exc:  # 予期しないものも握って画面へ返す
-            result = RunResult(program.address, datetime.now(), 0.0, "failed",
+            result = RunResult(label, datetime.now(), 0.0, "failed",
                                f"{type(exc).__name__}: {exc}")
         self.after(0, lambda: self._finished(result))
 
@@ -1376,6 +1625,8 @@ class Studio(tk.Tk):
     def _finished(self, result: RunResult) -> None:
         self._close_pause_window()
         self.overlay.hide()
+        show_editors(getattr(self, "_hidden_editors", []))
+        self._hidden_editors = []
         self.session = None
         self.control = None
         self.deiconify()
@@ -1483,13 +1734,30 @@ class Result(tk.Toplevel):
         super().__init__(parent)
         self.title("実行結果")
         self.configure(bg=BG)
-        self.geometry("560x380")
+        self.geometry("600x460")
+        self.minsize(520, 320)
         self.transient(parent)
 
         mark, colour, title = {
             "ok": ("●", OKC, "完了しました"),
             "stopped": ("■", WARN, "中断しました"),
         }.get(result.status, ("●", BAD, "止まりました"))
+
+        # ボタンを**先に**下端へ詰める。失敗の理由は長くなりがちで、上から
+        # 積むと押せない位置まで押し出される。実際に「レポートを見る」が
+        # 画面外に出て押せなかった（D-030）。詰める順で場所を確保しておく。
+        row = tk.Frame(self, bg=BG)
+        row.pack(side="bottom", fill="x", padx=20, pady=(8, 14))
+        record = RunRecord.of(result)
+        button(row, "閉じる", self.destroy).pack(side="right")
+        button(row, "レポートを見る",
+               lambda: parent.show_report(record), primary=True).pack(side="left")
+        if result.folder is not None:
+            button(row, "記録のフォルダを開く",
+                   lambda: reveal(result.folder)).pack(side="left", padx=4)
+            tk.Label(self, text=f"記録  {result.folder}", bg=BG, fg=SUB,
+                     font=("Meiryo UI", 8), anchor="w").pack(
+                side="bottom", fill="x", padx=22)
 
         tk.Label(self, text=f"{mark} {title}", bg=BG, fg=colour,
                  font=("Meiryo UI", 15, "bold")).pack(anchor="w", padx=22,
@@ -1499,30 +1767,28 @@ class Result(tk.Toplevel):
 
         card = tk.Frame(self, bg=CARD, highlightbackground=LINE,
                         highlightthickness=1)
-        card.pack(fill="x", padx=22, pady=14)
-        rows = [("所要", f"{result.took:.0f} 秒"),
-                ("手順", f"{result.steps_done} ステップ"),
-                ("結果", result.summary)]
-        for label, value in rows:
-            row = tk.Frame(card, bg=CARD)
-            row.pack(fill="x", padx=14, pady=5)
-            tk.Label(row, text=label, bg=CARD, fg=SUB, width=6, anchor="w",
+        card.pack(fill="both", expand=True, padx=22, pady=14)
+        for label, value in (("所要", f"{result.took:.0f} 秒"),
+                             ("手順", f"{result.steps_done} ステップ")):
+            line = tk.Frame(card, bg=CARD)
+            line.pack(fill="x", padx=14, pady=(6, 0))
+            tk.Label(line, text=label, bg=CARD, fg=SUB, width=6, anchor="w",
                      font=UI_SMALL).pack(side="left")
-            tk.Label(row, text=str(value)[:300], bg=CARD, fg=INK, font=UI,
-                     anchor="w", justify="left", wraplength=420).pack(side="left")
+            tk.Label(line, text=value, bg=CARD, fg=INK, font=UI).pack(side="left")
 
-        if result.folder is not None:
-            tk.Label(self, text=f"記録  {result.folder}", bg=BG, fg=SUB,
-                     font=("Meiryo UI", 8)).pack(anchor="w", padx=22)
-
-        row = tk.Frame(self, bg=BG)
-        row.pack(anchor="w", padx=20, pady=12)
-        record = RunRecord.of(result)
-        button(row, "レポートを見る",
-               lambda: parent.show_report(record), primary=True).pack(side="left")
-        if result.folder is not None:
-            button(row, "記録のフォルダを開く",
-                   lambda: reveal(result.folder)).pack(side="left", padx=4)
+        # 理由は何行にでもなるので、伸びるのではなくスクロールさせる
+        line = tk.Frame(card, bg=CARD)
+        line.pack(fill="both", expand=True, padx=14, pady=(6, 12))
+        tk.Label(line, text="結果", bg=CARD, fg=SUB, width=6, anchor="nw",
+                 font=UI_SMALL).pack(side="left", anchor="n")
+        text = tk.Text(line, wrap="word", bd=0, bg=CARD, fg=INK, font=UI,
+                       height=6, highlightthickness=0)
+        bar = ttk.Scrollbar(line, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        text.pack(side="left", fill="both", expand=True)
+        text.insert("1.0", str(result.summary))
+        text.configure(state="disabled")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1537,24 +1803,7 @@ def main(argv: list[str] | None = None) -> int:
         app.destroy()
         print("selftest ok")
         return 0
-    app.mainloop()
-    return 0
-
-
-if __name__ == "__main__":  # pragma: no cover
-    raise SystemExit(main())
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    root = Path(argv[0]) if argv and not argv[0].startswith("-") else Path.cwd()
-    enable_dpi()
-    app = Studio(root)
-    if "--selftest" in argv:
-        for _label, key in TABS:
-            app.select_tab(key)
-        app.update_idletasks()
-        app.destroy()
-        print("selftest ok")
-        return 0
+    app.start_timer()  # 予定の点検は、画面が開いている間だけ動く
     app.mainloop()
     return 0
 

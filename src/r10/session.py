@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from r10.control import Aborted, Control
-from r10.engine import Runner, Status, load_scenario
+from r10.engine import Runner, Status, flatten, load_scenario
 from r10.input import Hands
 from r10.program import Call, Interpreter, ProgramError
 from r10.screen import Eyes, capture
+from r10.studio.history import write_run
 from r10.studio.model import Program, Workspace
 
 SHOT_SCALE = 0.5
@@ -92,6 +93,9 @@ class Journal:
                                                  encoding="utf-8")
         except OSError:
             pass
+        # 機械が読み直せる形でも残す。管理画面はこれを見て履歴を復元し、
+        # 「9 時のぶんはもう走ったか」を答える。
+        write_run(self.folder, result)
 
 
 def _safe(text: str) -> str:
@@ -117,20 +121,27 @@ class Session:
         self.shots = shots
         self.steps_done = 0
         self.steps_total = 0
-        self._eyes: Eyes | None = None
+        self._eyes_by_engine: dict[str | None, Eyes] = {}
         self._hands: Hands | None = None
         self.journal: Journal | None = None
 
     # -- 目と手は 1 度だけ用意する（OCR の読み込みが重いため） ---------------
 
-    def _eyes_and_hands(self) -> tuple[Eyes, Hands]:
-        if self._eyes is None:
+    def _eyes_and_hands(self, engine: str | None = None) -> tuple[Eyes, Hands]:
+        """OCR エンジンごとに目を 1 つずつ持つ。
+
+        読み込みが重い（NDLOCR は初回 8 秒）ので使い回すが、**実行要素ごとに
+        エンジンを変えられる**ようにしてある。文書のような密な表と、アプリの
+        UI では、得意なエンジンが逆になる（docs/DECISIONS.md D-023）。
+        """
+        name = engine or self.ocr
+        if self._hands is None:
+            self._hands = Hands(dry=self.dry)
+        if name not in self._eyes_by_engine:
             from r10 import ocr as ocr_module
 
-            self._eyes = Eyes(ocr_module.select(self.ocr))
-            self._hands = Hands(dry=self.dry)
-        assert self._hands is not None
-        return self._eyes, self._hands
+            self._eyes_by_engine[name] = Eyes(ocr_module.select(name))
+        return self._eyes_by_engine[name], self._hands
 
     # -- 実行 ---------------------------------------------------------------
 
@@ -183,15 +194,70 @@ class Session:
         journal.close(result)
         return result
 
+    def try_element(self, folder: Path,
+                    inputs: dict[str, Any] | None = None) -> RunResult:
+        """実行要素を 1 つだけ、その場で動かす（最小のダミーラッピング）。
+
+        本来 r10 は上位層から実行要素を呼ぶ。だが**作っている最中に確かめる**
+        には、そのためだけのプログラムを毎回作らせるのは重い。ここでは
+        「入力を渡して、出力を見る」という上位層がやることだけを肩代わりする。
+
+        画面操作はまったく同じ道を通る（`_run_element`）ので、ここで動けば
+        上位層から呼んでも動く。**記録も普通の実行と同じように残る**——
+        試し撃ちも実行であって、証拠を残さない実行を作らない。
+        """
+        started = datetime.now()
+        clock = time.monotonic()
+        name = folder.name
+        journal = Journal(self.workspace.root, f"試し_{name}", started)
+        self.journal = journal
+        journal.write(f"try    {name} を単体で試す")
+
+        status, summary, outputs = "ok", "", {}
+        try:
+            outputs = self._run_element(Call(name, Path(folder), dict(inputs or {})))
+            summary = "、".join(f"{k}={v}" for k, v in outputs.items()) or "完了"
+        except Aborted:
+            status, summary = "stopped", "人が止めました。画面はそのままです"
+            journal.write("try    中断  " + summary)
+        except Exception as exc:
+            status, summary = "failed", str(exc)
+            journal.write(f"error  {type(exc).__name__}: {exc}")
+        else:
+            journal.write(f"try    完了  {summary}")
+
+        result = RunResult(
+            program=f"（試し）{name}",
+            started=started,
+            took=time.monotonic() - clock,
+            status=status,
+            summary=summary,
+            outputs=outputs,
+            variables={**dict(inputs or {}), **outputs},
+            log=list(journal.lines),
+            shots=list(journal.shots),
+            folder=journal.folder,
+            steps_done=self.steps_done,
+            steps_total=self.steps_total,
+        )
+        journal.close(result)
+        return result
+
     # -- 実行要素を 1 つ動かす ---------------------------------------------
 
     def _run_element(self, call: Call) -> dict[str, Any]:
         assert self.journal is not None
         scenario = load_scenario(call.folder / "element.yaml")
-        eyes, hands = self._eyes_and_hands()
+        eyes, hands = self._eyes_and_hands(scenario.options.get("ocr"))
+
+        # 手順の数だけ枠を積む。これが無いと、実行要素が動いている間じゅう
+        # 丸がまったく満ちない——1 本 80 秒かかることもあるのに、上位層の文が
+        # 終わるまで動かなかった（docs/DECISIONS.md D-038）。
+        total = len(flatten(scenario)) or 1
 
         def on_step(outcome) -> None:
             self.steps_done += 1
+            self.control.advance(outcome.step.index)
             if self.shots and not self.dry:
                 self.journal.shot(self.steps_done,
                                   f"{call.name}_{outcome.step.index}",
@@ -208,7 +274,11 @@ class Session:
             control=self.control,
             on_step=on_step,
         )
-        outcome = runner.run(scenario, call.inputs)
+        self.control.enter(total)
+        try:
+            outcome = runner.run(scenario, call.inputs)
+        finally:
+            self.control.leave()
         self.steps_total += len(outcome.outcomes)
 
         if not outcome.ok:

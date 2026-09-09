@@ -4,7 +4,9 @@ description: |
   勤務表から状態が「未処理」の行を全部拾い、日付の一覧として返す。
   上位層の for がこれを回す。
 
-  【叩き台】未検証。
+  表は見出し「日付」で同定する。状態は expect で候補に吸着させる
+  ——where で絞る列に候補一覧が要るのは、OCR が崩れた行を黙って
+  落とさないため。
 
 options:
   window: "socia"
@@ -22,9 +24,11 @@ steps:
       未処理:
         rows: true
         in_table: "日付"
+        in_section: "勤務表（当月）"
         columns:
           日付: "日付"
           状態: "状態"
+        expect:
+          状態: [未処理, 仮確, 本確]
         where:
           状態: "未処理"
-        expect: [未処理, 仮確, 本確]

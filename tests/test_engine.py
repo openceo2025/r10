@@ -64,7 +64,10 @@ def fake_capture(region=None) -> Frame:
 
 def build(script, *, dry=False, **kw) -> tuple[Runner, Hands]:
     eyes = Eyes(Scripted(script), capturer=fake_capture)
-    hands = Hands(dry=dry)
+    # 手は**必ず**不活性にする。dry はランナーの意味論（未検証で通す）を切り替える
+    # ためだけのもので、手の話ではない。ここを dry=dry にしていたせいで、テストを
+    # 回すたびに本物の画面を押して 9/5 と打っていた（docs/DECISIONS.md D-018）。
+    hands = Hands(dry=True)
     # A counted clock: waits reach their deadline after a few polls instead of
     # spending real seconds, so the suite stays fast.
     ticks = iter(range(0, 10_000))
@@ -376,9 +379,19 @@ def test_a_dry_run_needs_no_window():
     assert hands.actions
 
 
-def test_every_action_is_guarded():
-    """一手ごとに確かめる。最初の一回だけでは足りない。"""
+def test_every_action_is_guarded(monkeypatch):
+    """一手ごとに確かめる。最初の一回だけでは足りない。
+
+    見張りは dry でない手にしか働かないので、ここだけは dry にできない。
+    代わりに pyautogui への降り口を差し替えて、本物の画面には届かせない。
+    """
     from r10.input import Hands, WrongWindow
+
+    moved: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        "r10.input._gui",
+        lambda: SimpleNamespace(moveTo=lambda x, y: moved.append((x, y))),
+    )
 
     calls = {"n": 0}
 
@@ -391,6 +404,7 @@ def test_every_action_is_guarded():
     hands.move(2, 2)
     with pytest.raises(WrongWindow):
         hands.move(3, 3)
+    assert moved == [(1, 1), (2, 2)]  # 3 手目は見張りに止められて届いていない
 
 
 def test_looking_at_a_covered_window_says_so_instead_of_reporting_no_text():
@@ -429,9 +443,16 @@ def test_launch_drops_the_window_watch():
     runner.window_handle = 111
     hands.guard = lambda: "だめ"
 
+    from r10.apps import AppTarget
+
     opened: list[str] = []
     original = win.launch
-    win.launch = opened.append
+
+    def fake(target):
+        opened.append(target)
+        return AppTarget(target, "url", target)
+
+    win.launch = fake
     try:
         runner._do_launch(Step("launch", "http://example.invalid", {}, 1))
     finally:
@@ -440,3 +461,536 @@ def test_launch_drops_the_window_watch():
     assert opened == ["http://example.invalid"]
     assert runner.window_handle is None
     assert hands.guard is None
+
+
+# --- read: rows -------------------------------------------------------------
+
+
+TABLE = [
+    Box("勤務表（当月）", 20, 100, 120, 22),
+    Box("日付", 40, 200, 40, 20),
+    Box("状態", 200, 200, 40, 20),
+    Box("実働", 360, 200, 40, 20),
+    Box("9/3", 30, 240, 40, 20),
+    Box("本確", 190, 240, 40, 20),
+    Box("8:00", 350, 240, 50, 20),
+    Box("9/4", 30, 280, 40, 20),
+    Box("未処理", 190, 280, 60, 20),
+    Box("8:15", 350, 280, 50, 20),
+    Box("9/5", 30, 320, 40, 20),
+    Box("未処理", 190, 320, 60, 20),
+    Box("8:30", 350, 320, 50, 20),
+]
+
+ROWS_SCENARIO = """
+name: attendance.pending
+title: 未処理の一覧
+outputs:
+  未処理:
+steps:
+  - say: 未処理の行を読む
+    read:
+      未処理:
+        rows: true
+        in_table: "日付"
+        columns:
+          日付: "日付"
+          状態: "状態"
+        expect:
+          状態: [未処理, 仮確, 本確]
+        where:
+          状態: "未処理"
+"""
+
+
+def test_rows_returns_the_filtered_table(tmp_path):
+    path = write(tmp_path, "element.yaml", ROWS_SCENARIO)
+    runner, _ = build(lambda n: TABLE)
+    result = runner.run(load_scenario(path))
+    assert result.ok, [o.detail for o in result.failed]
+    assert result.outputs["未処理"] == [
+        {"日付": "9/4", "状態": "未処理"},
+        {"日付": "9/5", "状態": "未処理"},
+    ]
+
+
+def test_rows_reports_how_many_it_found(tmp_path):
+    """The count belongs in the log: an empty table is otherwise invisible."""
+    path = write(tmp_path, "element.yaml", ROWS_SCENARIO)
+    runner, _ = build(lambda n: TABLE)
+    result = runner.run(load_scenario(path))
+    assert "2 行" in result.outcomes[-1].detail
+
+
+def test_rows_stops_on_a_cell_that_fits_no_candidate(tmp_path):
+    """A mangled status must not be quietly filtered out of the result."""
+    broken = [b for b in TABLE if not (b.text == "未処理" and b.y == 280)]
+    broken.append(Box("木処王里", 190, 280, 60, 20))
+    path = write(tmp_path, "element.yaml", ROWS_SCENARIO)
+    runner, _ = build(lambda n: broken)
+    result = runner.run(load_scenario(path))
+    assert not result.ok
+    detail = result.failed[0].detail
+    assert "2 行目" in detail
+    assert "木処王里" in detail
+
+
+def test_rows_refuses_a_where_without_a_catalogue(tmp_path):
+    path = write(tmp_path, "element.yaml", """
+name: x
+outputs: {未処理:}
+steps:
+  - read:
+      未処理:
+        rows: true
+        in_table: "日付"
+        columns: {日付: "日付", 状態: "状態"}
+        where: {状態: "未処理"}
+""")
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("expect の候補一覧が要ります" in p for p in problems)
+
+
+def test_rows_refuses_a_flat_expect_list(tmp_path):
+    path = write(tmp_path, "element.yaml", """
+name: x
+outputs: {未処理:}
+steps:
+  - read:
+      未処理:
+        rows: true
+        in_table: "日付"
+        columns: {日付: "日付"}
+        expect: [未処理, 本確]
+""")
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("列ごと" in p for p in problems)
+
+
+def test_rows_refuses_a_column_it_cannot_find(tmp_path):
+    path = write(tmp_path, "element.yaml", """
+name: x
+outputs: {一覧:}
+steps:
+  - read:
+      一覧:
+        rows: true
+        in_table: "日付"
+        columns: {残業: "残業時間"}
+""")
+    runner, _ = build(lambda n: TABLE)
+    result = runner.run(load_scenario(path))
+    assert not result.ok
+    detail = result.failed[0].detail
+    assert "残業時間" in detail
+    assert "表にある列" in detail
+
+
+# --- the block that stops a test from touching the machine ------------------
+
+
+def test_a_test_cannot_reach_the_real_mouse():
+    """この番人が消えたら、また人の PC を勝手にクリックし始める。
+
+    実際に起きたことなので、消えていないことを毎回確かめる。テストを回すたびに
+    画面左上が押され、`9/5` が人の開いているアプリに打ち込まれていた
+    （docs/DECISIONS.md D-018）。
+    """
+    from r10.input import InputError, _gui
+
+    with pytest.raises(InputError) as exc:
+        _gui()
+    assert "テスト中" in str(exc.value)
+
+
+def test_the_block_can_be_opened_on_purpose(monkeypatch):
+    """実機テストだけが開けられる。開けたことは env に残るので追える。"""
+    from r10.input import ALLOW_ENV, _refuse_under_test
+
+    monkeypatch.setenv(ALLOW_ENV, "1")
+    _refuse_under_test()  # 例外が出なければ通っている
+
+
+def test_inert_hands_still_record_what_they_would_have_done():
+    """止めても記録は残る。だからテストは押した内容を検査できる。"""
+    from r10.input import Hands
+
+    hands = Hands(dry=True)
+    hands.click(340, 162)
+    hands.type_text("9/5")
+    assert hands.actions == [("click", (340, 162, 1)), ("type", "9/5")]
+
+
+# --- image: 画像で指す ------------------------------------------------------
+
+
+def painted():
+    """ボタンが 1 つある、動かない画面。"""
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (800, 600), (240, 240, 245))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((300, 200, 380, 230), fill=(30, 110, 220))
+    draw.text((312, 208), "OK", fill=(255, 255, 255))
+    return image
+
+
+def image_runner(screen_image, script=lambda n: []):
+    """画素を返す目を持つランナー。手は不活性のまま座標を記録する。"""
+    from r10.screen import Frame
+
+    eyes = Eyes(Scripted(script),
+                capturer=lambda region=None: Frame(screen_image, (0, 0)))
+    hands = Hands(dry=True)
+    ticks = iter(range(10_000))
+    runner = Runner(eyes, hands, clock=lambda: float(next(ticks)),
+                    sleeper=lambda _: None, activate_windows=False, now=NOW)
+    return runner, hands
+
+
+def with_part(tmp_path: Path, name: str, image, steps: str) -> Path:
+    folder = tmp_path / "elements" / "t"
+    folder.mkdir(parents=True, exist_ok=True)
+    image.save(folder / f"{name}.png")
+    return write(folder, "element.yaml", f"name: t\ntitle: t\nsteps:\n{steps}")
+
+
+def test_an_image_step_clicks_the_middle_of_the_match(tmp_path: Path):
+    screen = painted()
+    path = with_part(tmp_path, "確定ボタン", screen.crop((300, 200, 381, 231)),
+                     '  - say: 確定を押す\n    image: "確定ボタン"\n')
+    runner, hands = image_runner(screen)
+    result = runner.run(load_scenario(path))
+    assert result.ok, [o.detail for o in result.outcomes]
+    assert hands.actions == [("click", (340, 215, 1))]
+
+
+def test_an_image_step_reports_the_score(tmp_path: Path):
+    screen = painted()
+    path = with_part(tmp_path, "確定ボタン", screen.crop((300, 200, 381, 231)),
+                     '  - say: 確定を押す\n    image: "確定ボタン"\n')
+    runner, _ = image_runner(screen)
+    assert "一致度 1.00" in runner.run(load_scenario(path)).outcomes[0].detail
+
+
+def test_a_missing_part_is_caught_before_the_run(tmp_path: Path):
+    """撮り忘れは実行時ではなく保存時に分かるべき。"""
+    folder = tmp_path / "elements" / "t"
+    folder.mkdir(parents=True)
+    path = write(folder, "element.yaml",
+                 'name: t\ntitle: t\nsteps:\n  - image: "まだ撮っていない"\n')
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("がフォルダにありません" in p for p in problems)
+
+
+def test_an_image_that_is_not_on_screen_stops_with_its_score(tmp_path: Path):
+    from PIL import Image, ImageDraw
+
+    absent = Image.new("RGB", (40, 20), (255, 255, 255))
+    ImageDraw.Draw(absent).line((0, 0, 39, 19), fill=(0, 0, 0), width=2)
+    path = with_part(tmp_path, "無いもの", absent,
+                     '  - say: 無いものを押す\n    image: "無いもの"\n')
+    runner, hands = image_runner(painted())
+    result = runner.run(load_scenario(path))
+    assert not result.ok
+    assert "いちばん近かった一致度" in result.failed[0].detail
+    assert hands.actions == []  # 近いからといって押さない
+
+
+def test_a_featureless_part_is_refused_rather_than_clicked(tmp_path: Path):
+    from PIL import Image
+
+    path = with_part(tmp_path, "のっぺら", Image.new("RGB", (50, 25), (240, 240, 245)),
+                     '  - say: のっぺらを押す\n    image: "のっぺら"\n')
+    runner, hands = image_runner(painted())
+    result = runner.run(load_scenario(path))
+    assert not result.ok
+    assert "模様がありません" in result.failed[0].detail
+    assert hands.actions == []
+
+
+def test_the_same_picture_twice_stops_unless_told_which(tmp_path: Path):
+    from PIL import ImageDraw
+
+    screen = painted()
+    draw = ImageDraw.Draw(screen)
+    draw.rectangle((300, 400, 380, 430), fill=(30, 110, 220))
+    draw.text((312, 408), "OK", fill=(255, 255, 255))
+
+    part = screen.crop((300, 200, 381, 231))
+    path = with_part(tmp_path, "確定ボタン", part,
+                     '  - say: 確定を押す\n    image: "確定ボタン"\n')
+    runner, hands = image_runner(screen)
+    result = runner.run(load_scenario(path))
+    assert not result.ok and "2 個あります" in result.failed[0].detail
+    assert hands.actions == []
+
+    path = with_part(tmp_path, "確定ボタン", part,
+                     '  - say: 2 つ目を押す\n'
+                     '    image: {name: "確定ボタン", occurrence: 2}\n')
+    runner, hands = image_runner(screen)
+    assert runner.run(load_scenario(path)).ok
+    assert hands.actions == [("click", (340, 415, 1))]
+
+
+def test_read_can_take_the_text_itself(tmp_path: Path):
+    """「その語が画面に出たか」を値として持ち帰る形。
+
+    表でもラベルの隣でもない読み方が無かったので、ChatGPT が
+    `left_of: "実行"` のような苦しい書き方に逃げた（実際に起きた）。
+    """
+    path = write(tmp_path, "e.yaml",
+                 'name: t\ntitle: t\noutputs:\n  スキル名:\nsteps:\n'
+                 '  - say: スキル名を読む\n    read:\n      スキル名:\n'
+                 '        text: "mind-atlas-service-report"\n'
+                 '        expect: [mind-atlas-service-report]\n')
+    boxes = [Box("mind-atlas-service-report", 100, 100, 300, 20),
+             Box("実行", 450, 100, 40, 20)]
+    runner, _ = build(lambda n: boxes)
+    result = runner.run(load_scenario(path))
+    assert result.ok, [o.detail for o in result.failed]
+    assert result.outputs == {"スキル名": "mind-atlas-service-report"}
+
+
+def test_a_read_without_any_anchor_says_what_the_choices_are(tmp_path: Path):
+    path = write(tmp_path, "e.yaml",
+                 'name: t\ntitle: t\noutputs:\n  x:\nsteps:\n'
+                 '  - read:\n      x: {expect: [あ, い]}\n')
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("in_row + column" in p and "text" in p for p in problems)
+
+
+def test_waiting_can_be_told_to_watch_for_a_picture(tmp_path: Path):
+    """探すのと押すのを同じ目でやるための土台（D-032）。"""
+    screen = painted()
+    path = with_part(tmp_path, "確定ボタン", screen.crop((300, 200, 381, 231)),
+                     '  - say: 出るまで待つ\n    wait: {image: "確定ボタン"}\n'
+                     '  - say: 見えるまでスクロール\n'
+                     '    scroll_until: {image: "確定ボタン"}\n')
+    runner, hands = image_runner(screen)
+    result = runner.run(load_scenario(path))
+    assert result.ok, [o.detail for o in result.outcomes]
+    assert "一致度 1.00" in result.outcomes[0].detail
+    assert "0 回スクロール" in result.outcomes[1].detail
+    assert hands.actions == []  # 待つ・探すだけでは押さない
+
+
+def test_scrolling_for_a_picture_gives_up_and_says_how_close_it_got(tmp_path: Path):
+    from PIL import Image, ImageDraw
+
+    absent = Image.new("RGB", (40, 20), (255, 255, 255))
+    ImageDraw.Draw(absent).line((0, 0, 39, 19), fill=(0, 0, 0), width=2)
+    path = with_part(tmp_path, "無いもの", absent,
+                     '  - say: 見えるまでスクロール\n'
+                     '    scroll_until: {image: "無いもの"}\n    retry: 2\n')
+    runner, hands = image_runner(painted())
+    result = runner.run(load_scenario(path))
+    assert not result.ok
+    detail = result.failed[0].detail
+    assert "スクロールしても見えませんでした" in detail
+    assert "いちばん近かった一致度" in detail
+    assert any(kind == "scroll" for kind, _ in hands.actions)
+
+
+def test_a_locator_cannot_be_text_and_picture_at_once(tmp_path: Path):
+    """文字で探して画素で押す、が事故の形だった。同じ指定に混ぜさせない。"""
+    screen = painted()
+    path = with_part(tmp_path, "確定ボタン", screen.crop((300, 200, 381, 231)),
+                     '  - wait: {text: "OK", image: "確定ボタン"}\n')
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("同時に書けません" in p for p in problems)
+
+
+def test_a_picture_locator_needs_the_picture_to_exist(tmp_path: Path):
+    folder = tmp_path / "elements" / "t"
+    folder.mkdir(parents=True)
+    path = write(folder, "element.yaml",
+                 'name: t\ntitle: t\nsteps:\n  - wait: {image: "まだ撮ってない"}\n')
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("がフォルダにありません" in p for p in problems)
+
+
+def test_scrolls_is_the_scroll_count_and_retry_is_not(tmp_path: Path):
+    """同じ名前を 2 つの意味で使っていた。retry: 3 が 12 回スクロールしていた。"""
+    screen = painted()
+    part = screen.crop((300, 200, 381, 231))
+    blank = painted()
+    from PIL import ImageDraw
+
+    ImageDraw.Draw(blank).rectangle((300, 200, 381, 231), fill=(245, 245, 248))
+
+    path = with_part(tmp_path, "確定ボタン", part,
+                     '  - say: 探す\n    scroll_until: {image: "確定ボタン"}\n'
+                     '    scrolls: 3\n')
+    runner, hands = image_runner(blank)
+    runner.run(load_scenario(path))
+    assert len([a for a in hands.actions if a[0] == "scroll"]) == 3
+
+
+def test_retry_on_scroll_until_is_warned_about(tmp_path: Path):
+    screen = painted()
+    path = with_part(tmp_path, "確定ボタン", screen.crop((300, 200, 381, 231)),
+                     '  - say: 探す\n    scroll_until: {image: "確定ボタン"}\n'
+                     '    retry: 3\n')
+    warnings = [str(d) for d in validate(load_scenario(path))
+                if d.severity == "warning"]
+    assert any("scrolls で指定します" in w and "掛け算" in w for w in warnings)
+
+
+def test_an_image_can_be_read_as_a_fixed_value(tmp_path: Path):
+    """文字がまったく読めない画面でも、実行要素が値を返せるように（D-036）。
+
+    outputs を持てないと Capability として成立しない。画像が出ていたこと自体が
+    答えなので、返すのは作者が決めた値でよい。
+    """
+    screen = painted()
+    folder = tmp_path / "elements" / "t"
+    folder.mkdir(parents=True, exist_ok=True)
+    screen.crop((300, 200, 381, 231)).save(folder / "勤務入力.png")
+    path = write(folder, "element.yaml",
+                 'name: t\ntitle: t\noutputs:\n  状態:\nsteps:\n'
+                 '  - say: 出たことを読む\n    read:\n      状態:\n'
+                 '        image: "勤務入力"\n        value: "ログイン済み"\n'
+                 '  - say: 確認する\n    verify: {状態: "ログイン済み"}\n')
+    runner, _ = image_runner(screen)
+    result = runner.run(load_scenario(path))
+    assert result.ok, [o.detail for o in result.outcomes]
+    assert result.outputs == {"状態": "ログイン済み"}
+
+
+def test_reading_an_image_that_is_absent_stops(tmp_path: Path):
+    from PIL import Image, ImageDraw
+
+    absent = Image.new("RGB", (40, 20), (255, 255, 255))
+    ImageDraw.Draw(absent).line((0, 0, 39, 19), fill=(0, 0, 0), width=2)
+    path = with_part(tmp_path, "無いもの", absent,
+                     '  - read:\n      状態:\n        image: "無いもの"\n'
+                     '        value: "出た"\n')
+    runner, _ = image_runner(painted())
+    result = runner.run(load_scenario(path))
+    assert not result.ok
+    assert "いちばん近かった一致度" in result.failed[0].detail
+
+
+def test_reading_an_image_needs_a_value(tmp_path: Path):
+    screen = painted()
+    path = with_part(tmp_path, "勤務入力", screen.crop((300, 200, 381, 231)),
+                     '  - read:\n      状態:\n        image: "勤務入力"\n')
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("value" in p and "要ります" in p for p in problems)
+
+
+def test_reading_cannot_mix_an_image_with_a_text_anchor(tmp_path: Path):
+    screen = painted()
+    path = with_part(tmp_path, "勤務入力", screen.crop((300, 200, 381, 231)),
+                     '  - read:\n      状態:\n        image: "勤務入力"\n'
+                     '        value: "出た"\n        text: "OK"\n')
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("同時に書けません" in p for p in problems)
+
+
+# --- 画像クリックのオフセット -----------------------------------------------
+
+
+def marked(twice: bool = False):
+    """模様のある目印がある画面。無地だと照合が拒否される。"""
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (600, 400), (245, 245, 248))
+    draw = ImageDraw.Draw(image)
+
+    def mark(x: int, y: int) -> None:
+        draw.rectangle((x, y, x + 80, y + 30), fill=(30, 110, 220))
+        for i in range(4, 80, 9):
+            draw.line((x + i, y + 2, x + i + 4, y + 28), fill=(250, 250, 60), width=2)
+
+    mark(100, 100)
+    if twice:
+        mark(100, 250)
+    return image
+
+
+def offset_run(tmp_path: Path, step: str, screen=None):
+    screen = screen if screen is not None else marked()
+    source = marked()  # 目印そのものは常に同じ絵から切り出す
+    folder = tmp_path / "elements" / "t"
+    folder.mkdir(parents=True, exist_ok=True)
+    source.crop((100, 100, 181, 131)).save(folder / "目印.png")
+    path = write(folder, "element.yaml", "name: t\ntitle: t\nsteps:\n" + step)
+    runner, hands = image_runner(screen)
+    return runner.run(load_scenario(path)), hands, path
+
+
+def test_without_an_offset_the_centre_is_clicked(tmp_path: Path):
+    """既定は今まで通り。既存の element.yaml を壊さない。"""
+    result, hands, _ = offset_run(tmp_path, '  - image: "目印"\n')
+    assert result.ok
+    assert hands.actions == [("click", (140, 115, 1))]
+
+
+def test_a_positive_offset_moves_right_and_down(tmp_path: Path):
+    """「いままで押していたところから右に 20、下に 10」がそのまま書ける。"""
+    result, hands, _ = offset_run(
+        tmp_path, '  - image: {name: "目印", offset: [20, 10]}\n')
+    assert result.ok
+    assert hands.actions == [("click", (160, 125, 1))]
+
+
+def test_a_negative_offset_moves_left_and_up(tmp_path: Path):
+    result, hands, _ = offset_run(
+        tmp_path, '  - image: {name: "目印", offset: [-30, -25]}\n')
+    assert result.ok
+    assert hands.actions == [("click", (110, 90, 1))]
+
+
+def test_an_offset_works_with_occurrence(tmp_path: Path):
+    result, hands, _ = offset_run(
+        tmp_path, '  - image: {name: "目印", occurrence: 2, offset: [0, 40]}\n',
+        screen=marked(twice=True))
+    assert result.ok
+    assert hands.actions == [("click", (140, 305, 1))]
+
+
+def test_an_offset_that_leaves_the_view_is_refused(tmp_path: Path):
+    """ずらした先が見ている範囲の外なら押さない。別のアプリを触ってしまう。"""
+    result, hands, _ = offset_run(
+        tmp_path, '  - image: {name: "目印", offset: [9000, 0]}\n')
+    assert not result.ok
+    assert "範囲の外" in result.failed[0].detail
+    assert hands.actions == []
+
+
+def test_no_match_means_no_click_even_with_an_offset(tmp_path: Path):
+    from PIL import Image
+
+    blank = Image.new("RGB", (600, 400), (245, 245, 248))
+    result, hands, _ = offset_run(
+        tmp_path, '  - image: {name: "目印", offset: [20, 10]}\n', screen=blank)
+    assert not result.ok
+    assert hands.actions == []
+
+
+def test_the_log_shows_the_rectangle_the_centre_and_the_offset(tmp_path: Path):
+    """あとで追えるように、押した理由が 1 行に揃っていること。"""
+    result, _, _ = offset_run(
+        tmp_path, '  - image: {name: "目印", offset: [20, 10]}\n')
+    detail = result.outcomes[0].detail
+    assert "矩形" in detail and "中心 (140, 115)" in detail
+    assert "offset (20, 10) → (160, 125)" in detail
+    assert "一致度" in detail
+
+
+def test_an_offset_is_refused_where_nothing_is_clicked(tmp_path: Path):
+    """wait や scroll_until は探すだけ。書けると「効くのかも」と思わせる。"""
+    _, _, path = offset_run(
+        tmp_path, '  - wait: {image: "目印", offset: [10, 10]}\n')
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("image（押す）にだけ書けます" in p for p in problems)
+
+
+@pytest.mark.parametrize("written", ["20", "[1, 2, 3]", "{z: 1}"])
+def test_a_malformed_offset_is_named(tmp_path: Path, written: str):
+    _, _, path = offset_run(
+        tmp_path, f'  - image: {{name: "目印", offset: {written}}}\n')
+    problems = [str(d) for d in validate(load_scenario(path))]
+    assert any("offset" in p for p in problems)

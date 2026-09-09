@@ -15,11 +15,12 @@ Re-record with::
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-from r10.layout import cell, find_row, header_row_for
+from r10.layout import cell, find_row, header_row_for, section_region, table
 from r10.matching import MatchStatus, find, snap
 from r10.ocr.replay import boxes_from_json
 from r10.types import Box, Region, Screen
@@ -118,3 +119,123 @@ def test_border_noise_still_snaps_to_a_catalogue_value(screen: Screen, window: R
             MatchStatus.NOT_FOUND,
             MatchStatus.AMBIGUOUS,
         )
+
+
+# --- whole tables, on the real reading --------------------------------------
+
+
+@pytest.fixture(scope="module")
+def ndl() -> tuple[Screen, Region]:
+    """The same page read by NDLOCR instead of Windows OCR."""
+    payload = json.loads(
+        (Path(__file__).parent / "data" / "kintai_ndl.json").read_text(encoding="utf-8")
+    )
+    left, top, right, bottom = payload["region"]
+    return (
+        Screen.of(boxes_from_json(payload["frames"][0]), source="recorded-ndl"),
+        Region(left, top, right - left, bottom - top, "window:socia"),
+    )
+
+
+def calendar_table(screen: Screen, window: Region):
+    region, _ = section_region(screen, "勤務表（当月）", region=window)
+    return table(screen, in_table="日付", region=region or window)
+
+
+def test_the_real_calendar_splits_into_its_columns(screen: Screen, window: Region):
+    result = calendar_table(screen, window)
+    assert result.ok
+    assert [c.name for c in result.columns] == [
+        "日付", "曜日", "状態", "出勤", "退勤", "実働", "時間外",
+    ]
+    assert len(result.rows) == 9
+
+
+def test_unworked_days_read_as_empty_not_as_the_next_days_times(
+    screen: Screen, window: Region
+):
+    """9/5 onwards have no times.  Those cells must not borrow from above."""
+    rows = {r.cells["日付"]: r.cells for r in calendar_table(screen, window).rows}
+    assert rows["9/5"]["出勤"] == ""
+    assert rows["9/5"]["退勤"] == ""
+    assert rows["9/1"]["出勤"] == "09:00"
+
+
+def test_filtering_without_a_catalogue_would_silently_lose_a_row(
+    screen: Screen, window: Region
+):
+    """The reason ``where`` requires ``expect``, shown on real OCR output.
+
+    Windows OCR renders one 未処理 cell as 一几理 on this page.  Comparing the
+    raw text would quietly return four rows where there are five — a wrong
+    answer that looks like a right one.  The catalogue refuses that cell
+    instead, and the step stops.
+    """
+    statuses = [r.cells["状態"] for r in calendar_table(screen, window).rows]
+    naive = [s for s in statuses if s == "未処理"]
+    assert len(naive) == 4  # 一几理 has been dropped without a sound
+
+    refused = [s for s in statuses if not snap(s, STATUSES).ok]
+    assert "一几理" in refused
+
+
+def test_the_better_engine_reads_every_status(ndl):
+    """NDLOCR gets all five, which is why it is the documented default."""
+    screen, window = ndl
+    rows = calendar_table(screen, window).rows
+    statuses = [snap(r.cells["状態"], STATUSES) for r in rows]
+    assert all(s.ok for s in statuses)
+    assert [s.value for s in statuses].count("未処理") == 4
+
+
+# --- the shipped element, end to end ----------------------------------------
+
+ELEMENT = (
+    Path(__file__).parent / "data" / "workspace"
+    / "elements" / "socia" / "attendance" / "未処理一覧" / "element.yaml"
+)
+
+
+def run_element(boxes) -> "RunResult":
+    from types import SimpleNamespace
+
+    from r10.engine import Runner, load_scenario
+    from r10.input import Hands
+    from r10.ocr.replay import Scripted
+    from r10.screen import Eyes, Frame
+
+    eyes = Eyes(
+        Scripted(lambda n: boxes),
+        capturer=lambda region=None: Frame(SimpleNamespace(width=1920, height=1080), (0, 0)),
+    )
+    ticks = iter(range(10_000))
+    runner = Runner(
+        eyes,
+        Hands(dry=True),  # inert hands: this element only looks
+        clock=lambda: float(next(ticks)),
+        sleeper=lambda _: None,
+        activate_windows=False,
+        now=datetime(2026, 9, 6),
+    )
+    return runner.run(load_scenario(ELEMENT))
+
+
+@pytest.mark.skipif(not ELEMENT.exists(), reason="element not in this checkout")
+def test_the_shipped_list_element_reads_the_real_page(ndl):
+    screen, _ = ndl
+    result = run_element(screen.boxes)
+    assert result.ok, [o.detail for o in result.outcomes]
+    assert result.outputs["未処理"] == [
+        {"日付": "9/6", "状態": "未処理"},
+        {"日付": "9/7", "状態": "未処理"},
+        {"日付": "9/8", "状態": "未処理"},
+        {"日付": "9/9", "状態": "未処理"},
+    ]
+
+
+@pytest.mark.skipif(not ELEMENT.exists(), reason="element not in this checkout")
+def test_the_shipped_list_element_refuses_the_worse_reading(screen: Screen):
+    """Windows OCR mangles the statuses here.  Four of five is not an answer."""
+    result = run_element(screen.boxes)
+    assert not result.ok
+    assert "判定できません" in result.failed[0].detail

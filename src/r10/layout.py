@@ -33,6 +33,9 @@ from r10.matching import Intent, MatchPolicy, MatchResult, MatchStatus, find
 from r10.normalize import normalize
 from r10.types import FULL_SCREEN, Box, Region, Row, Screen
 
+# 見出し行と認めるのに要るセルの数。1 個の行は表の見出しではなく題名。
+MIN_HEADER_CELLS = 2
+
 
 def _is_ascii_alnum(ch: str) -> bool:
     return ch.isascii() and ch.isalnum()
@@ -331,6 +334,13 @@ def header_row_for(
     When a target row is supplied, the header is required to sit above it and
     the closest such header wins.  That is what keeps a page with four stacked
     tables from reading a column band out of the wrong table.
+
+    **A header row needs at least two cells.**  Without that rule a page title
+    can be taken for a header: OCR dropped ``勤務`` from the real header row, and
+    ``勤務`` then matched the title ``勤務表（当月）`` at 0.90 (it contains the
+    word).  r10 derived column bands from a one-box line and clicked the wrong
+    cell **without saying anything** (docs/DECISIONS.md D-039).  A table with a
+    single column is rare; a wrong click is not recoverable.
     """
     base = region or FULL_SCREEN
     scoped = screen.within(base)
@@ -340,6 +350,8 @@ def header_row_for(
     last_fail: MatchResult | None = None
     for row in screen.rows():
         if above is not None and row.y1 > above.y0:
+            continue
+        if len(row) < MIN_HEADER_CELLS:
             continue
         candidates = [b for b in row if base.contains(b)]
         if not candidates:
@@ -388,6 +400,41 @@ class CellResult:
         return None
 
 
+def explain_table(screen: Screen, column: str | Sequence[str] | None,
+                  region: Region | None = None) -> str:
+    """表のどこで詰まったのかを、人が切り分けられる文にする。
+
+    「NOT_FOUND」だけでは、**OCR が読めていないのか、列の切り出しが違うのか、
+    その値が本当に無いのか**が分からない。実測でも、同じ表で windows は通り、
+    ndl は行ごと 1 つの箱にまとめてしまって通らなかった（D-039）。だから
+    失敗したときは、r10 に見えている見出しと、その列の中身をそのまま並べる。
+    """
+    lines: list[str] = []
+    header, hit = header_row_for(screen, column or "", region=region)
+    if header is None:
+        rows = [r for r in screen.rows() if len(r) >= MIN_HEADER_CELLS]
+        shown = "／".join(r.text[:60] for r in rows[:4]) or "（表らしい行がありません）"
+        lines.append(f"  見出し行が見つかりません（探した列: {column!r}）")
+        lines.append(f"  表らしい行: {shown}")
+        return "\n".join(lines)
+
+    bands = column_bands(screen, header, region=region)
+    lines.append("  見出し行: " + "｜".join(c.name for c in bands))
+    target = None
+    if column is not None and hit.box is not None:
+        want = normalize(hit.box.text)
+        target = next((c for c in bands if normalize(c.name) == want), None)
+    if target is not None:
+        bottom = _table_bottom(screen, header, region or FULL_SCREEN)
+        inside = [b.text for b in screen.boxes
+                  if target.holds(b) and header.y1 <= b.cy < bottom]
+        shown = "、".join(inside[:12]) or "（空）"
+        lines.append(f"  「{target.name}」列の中身: {shown}")
+        lines.append("  ここに探している値がそのまま無ければ、"
+                     "OCR が隣とくっつけて読んでいます（別のエンジンを試してください）")
+    return "\n".join(lines)
+
+
 def cell(
     screen: Screen,
     *,
@@ -401,8 +448,7 @@ def cell(
 
     An empty cell is a success with empty text — that is a real answer on a
     screen ("no error recorded"), and conflating it with "could not find the
-    cell" would hide genuine state.
-    """
+    cell" would hide genuine state.\n"""
     row, row_hit = find_row(
         screen, in_row, region=region, occurrence=occurrence, column=row_column
     )
@@ -428,6 +474,92 @@ def cell(
         column=band,
         detail=row_hit,
     )
+
+
+# ---------------------------------------------------------------------------
+# Whole tables
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TableRow:
+    """One data row, already split into cells by column header."""
+
+    row: Row
+    cells: dict[str, str]
+
+    @property
+    def blank(self) -> bool:
+        return not any(v for v in self.cells.values())
+
+
+@dataclass(frozen=True)
+class TableResult:
+    status: MatchStatus
+    columns: tuple[Column, ...] = ()
+    rows: tuple[TableRow, ...] = ()
+    header: Row | None = None
+    detail: MatchResult | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status is MatchStatus.OK
+
+    def band(self, name: str) -> Column | None:
+        """The column whose header matches ``name``.
+
+        Matching goes through the same confusion-tolerant search used for
+        everything else, so a header OCR'd as ``日忖`` still resolves.
+        """
+        headers = Screen.of(c.header for c in self.columns)
+        hit = find(headers, name, policy=MatchPolicy.for_intent(Intent.LOCATE))
+        if not hit.ok or hit.box is None:
+            return None
+        return next((c for c in self.columns if c.header is hit.box), None)
+
+
+def table(
+    screen: Screen,
+    *,
+    in_table: str | Sequence[str],
+    region: Region | None = None,
+) -> TableResult:
+    """Every data row of the table whose header row declares ``in_table``.
+
+    This is :func:`cell` without the row anchor: instead of asking for one
+    intersection it hands back the whole grid, so the upper layer can loop over
+    it.  The table is identified by naming *one of its column headers* — pages
+    carry no other stable handle on a table, and a header the scenario already
+    wants to read is a name the author has anyway.
+
+    Rows are taken unscoped, exactly as in :func:`cell`, so a section boundary
+    that clips the right-hand cells does not truncate the data.  Blank rows are
+    dropped: a row that lands inside the table's vertical span but holds nothing
+    in any column is spacing, not data.
+    """
+    header, hit = header_row_for(screen, in_table, region=region)
+    if header is None:
+        return TableResult(hit.status, detail=hit)
+
+    base = region or FULL_SCREEN
+    bands = column_bands(screen, header, region=region)
+    bottom = _table_bottom(screen, header, base)
+
+    rows: list[TableRow] = []
+    for row in screen.rows():
+        if row.cy <= header.y1 or row.cy >= bottom:
+            continue
+        if not any(base.contains(b) for b in row):
+            continue
+        entry = TableRow(
+            row,
+            {c.name: join_fragments([b for b in row if c.holds(b)]) for c in bands},
+        )
+        if not entry.blank:
+            rows.append(entry)
+
+    return TableResult(MatchStatus.OK, columns=bands, rows=tuple(rows),
+                       header=header, detail=hit)
 
 
 # ---------------------------------------------------------------------------

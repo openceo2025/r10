@@ -193,6 +193,7 @@ class MatchStatus(Enum):
     NOT_FOUND = "not_found"
     AMBIGUOUS = "ambiguous"  # two differently-spelled candidates are too close
     MULTIPLE = "multiple"  # the same text appears more than once
+    FEATURELESS = "featureless"  # 画像のみ: 模様が無く、どこにでも一致してしまう
 
 
 @dataclass(frozen=True)

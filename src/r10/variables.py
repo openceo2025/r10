@@ -173,6 +173,10 @@ def resolve(body: str, ctx: Context) -> str:
 
 
 def _render(value: Any, fmt: str | None, ctx: Context) -> str:
+    if isinstance(value, list):
+        raise VariableError(
+            "一覧は文字列に埋め込めません（rows で読んだ値です）。"
+            "上位層の for で 1 行ずつ回してください")
     if fmt:
         moment = coerce_datetime(value, today=ctx.now)
         if moment is not None:

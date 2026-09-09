@@ -1,0 +1,57 @@
+name: codex.mind-atlas.プロモーションからサービスレポートを実行
+title: mind-atlas のプロモーションでサービスレポートスキルを実行する
+description: |
+  起動済みの Codex 画面を前面に出し、
+  mind-atlas の「プロモーション」スレッドを開いて、
+  mind-atlas-service-report スキルを呼び出し「実行」を押す。
+
+outputs:
+  スキル名:
+
+options:
+  window: "ChatGPT.exe"
+  ocr: windows
+
+steps:
+  - say: Codex の左側のスレッド一覧を操作できる位置を選択する
+    image: "スクロール中心"
+
+  - say: プロモーションが見えるまで左側のスレッド一覧をスクロールする
+    scroll_until: "プロモーション"
+    timeout: 30
+
+  - say: mind-atlas のプロモーションスレッドを開く
+    image: "プロモーション"
+
+  - say: メッセージ入力欄を選択する
+    image: "入力欄"
+
+  - say: mind-atlas-service-report スキルの呼び出しを貼り付ける
+    paste: '[$mind-atlas-service-report](C:\Users\satof\.codex\skills\mind-atlas-service-report\SKILL.md)'
+
+  - say: スキルの呼び出しを送信する
+    key: "enter"
+
+  - say: mind-atlas-service-report が画面に表示されるまで待つ
+    wait: "mind-atlas-service-report"
+    timeout: 30
+
+  - say: 表示されたスキル名を読む
+    read:
+      スキル名:
+        text: "mind-atlas-service-report"
+        expect: [mind-atlas-service-report]
+
+  - say: mind-atlas-service-report の実行ボタンを押す
+    click: "実行"
+    in_section: "mind-atlas-service-report"
+
+  - say: 実行後の画面でスキル名を読む
+    read:
+      スキル名:
+        text: "mind-atlas-service-report"
+        expect: [mind-atlas-service-report]
+
+  - say: mind-atlas-service-report が表示されていることを確認する
+    verify:
+      スキル名: "mind-atlas-service-report"

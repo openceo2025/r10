@@ -180,6 +180,31 @@ def test_for_walks_a_list_from_an_element(tmp_path: Path):
     assert [c.inputs for c in fake.calls[1:]] == [{"日付": "9/1"}, {"日付": "9/2"}]
 
 
+def test_for_walks_the_dicts_that_a_rows_read_produces(tmp_path: Path):
+    """``read: {rows: true}`` returns plain dicts; ``件.日付`` must still work."""
+    workspace = make(tmp_path, {"仕事": (
+        '"""仕事"""\n\n一覧 = 取る()\nfor 件 in 一覧.行:\n    処理(日付=件.日付)\n')},
+        {"a": {}, "b": {}})
+    ref(workspace, "仕事", "取る", "elements/a")
+    ref(workspace, "仕事", "処理", "elements/b")
+    fake = Fake({"取る": {"行": [{"日付": "9/4", "状態": "未処理"},
+                                {"日付": "9/5", "状態": "未処理"}]}})
+    run(workspace, "仕事", fake)
+    assert [c.inputs for c in fake.calls[1:]] == [{"日付": "9/4"}, {"日付": "9/5"}]
+
+
+def test_a_one_output_element_can_be_looped_directly(tmp_path: Path):
+    """``for 日 in 未処理一覧():`` — no need to name the output twice."""
+    workspace = make(tmp_path, {"仕事": (
+        '"""仕事"""\n\n未処理 = 取る()\nfor 件 in 未処理:\n    処理(日付=件.日付)\n')},
+        {"a": {}, "b": {}})
+    ref(workspace, "仕事", "取る", "elements/a")
+    ref(workspace, "仕事", "処理", "elements/b")
+    fake = Fake({"取る": {"未処理": [{"日付": "9/4"}]}})
+    run(workspace, "仕事", fake)
+    assert [c.inputs for c in fake.calls[1:]] == [{"日付": "9/4"}]
+
+
 def test_the_loop_limit_stops_a_runaway(tmp_path: Path):
     workspace = make(tmp_path, {"仕事": (
         '"""仕事\n\n@limit 3\n"""\n\n一覧 = 取る()\nfor 件 in 一覧.行:\n    処理()\n')},

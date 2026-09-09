@@ -31,6 +31,18 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def allow_real_input(monkeypatch):
+    """本物の入力を、このファイルの中でだけ許す。
+
+    r10.input は pytest の中から pyautogui へ降りるのを塞いでいる
+    （docs/DECISIONS.md D-018）。ここはその塞ぎを意図して開ける唯一の場所で、
+    開ける範囲もテスト 1 つ分に限る。同じ pytest の実行に紛れ込んだ他の
+    テストまで扉が開いたままにはしない。
+    """
+    monkeypatch.setenv("R10_ALLOW_INPUT", "1")
+
+
 def _fixture_is_served() -> bool:
     try:
         with urllib.request.urlopen(f"{BASE}/kintai.html", timeout=2) as response:

@@ -162,6 +162,14 @@ def as_text(value: Any, fmt: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _without_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
+    if (body and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)):
+        return body[1:]
+    return body
+
+
 @dataclass
 class Call:
     """実行要素を 1 つ動かす、という依頼。実際に動かすのは呼び出し側。"""
@@ -196,7 +204,9 @@ class Interpreter:
                  "  ".join(f"{k}={v}" for k, v in env.items()))
 
         budget = [program.limit or DEFAULT_LIMIT]
-        self._block(tree.body, env, program, budget, _depth)
+        # 先頭の docstring はメタ情報であって手順ではない。数に入れると、
+        # 何もしないうちから丸が 1/N だけ満ちる（D-038）。
+        self._block(_without_docstring(tree.body), env, program, budget, _depth)
 
         outputs = {}
         for name in self._outputs(program):
@@ -300,7 +310,11 @@ class Interpreter:
 
         items = self._value(node.iter, env, program, budget, depth)
         if isinstance(items, Record):
-            items = list(items)
+            # 一覧を返す実行要素をそのまま回せるように。返り値が一つで、それが
+            # 並びなら、その中身を回す（`for 行 in 未処理一覧():` と書ける）。
+            values = list(items)
+            items = (values[0] if len(values) == 1 and isinstance(values[0], list)
+                     else values)
         if items is None:
             items = []
         if not isinstance(items, (list, tuple)):
@@ -318,7 +332,8 @@ class Interpreter:
                     raise ProgramError(
                         f"繰り返しが上限（{program.limit}）を超えました。"
                         "@limit で増やせます", node.lineno, program.address)
-                env[node.target.id] = item
+                # 表の一行は辞書で来る。`行.日付` と書けるように包む。
+                env[node.target.id] = Record(item) if isinstance(item, dict) else item
                 self._block(node.body, env, program, budget, depth)
                 self.control.advance(index + 1)
         finally:

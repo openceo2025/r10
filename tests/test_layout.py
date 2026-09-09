@@ -13,6 +13,7 @@ from r10.layout import (
     join_fragments,
     near_point,
     section_region,
+    table,
 )
 from r10.matching import MatchStatus
 from r10.types import Box, Screen
@@ -203,3 +204,146 @@ def test_find_row_accepts_alternative_date_formats():
     row, hit = find_row(screen, ["09/05", "9/5"], region=calendar(screen))
     assert hit.ok and row is not None
     assert "未処理" in row.text
+
+
+# --- whole tables -----------------------------------------------------------
+
+
+def test_table_returns_every_data_row_split_into_cells():
+    screen = build_screen()
+    region, _ = section_region(screen, "勤務表（当月）")
+    result = table(screen, in_table="日付", region=region)
+
+    assert result.ok
+    assert [r.cells["日付"] for r in result.rows] == ["9/3", "9/4", "9/5", "9/6", "9/15"]
+    assert [r.cells["状態"] for r in result.rows] == [
+        "本確", "本確", "未処理", "仮確", "未処理",
+    ]
+
+
+def test_table_keeps_empty_cells_rather_than_shifting_them_left():
+    """9/6 has no times.  Those cells must read empty, not borrow 9/15's."""
+    screen = build_screen()
+    region, _ = section_region(screen, "勤務表（当月）")
+    saturday = next(
+        r for r in table(screen, in_table="日付", region=region).rows
+        if r.cells["日付"] == "9/6"
+    )
+    assert saturday.cells["出勤"] == ""
+    assert saturday.cells["退勤"] == ""
+    assert saturday.cells["状態"] == "仮確"
+
+
+def test_table_does_not_reach_into_the_next_section():
+    """Without a region the table still stops where its own section ends."""
+    screen = build_screen()
+    result = table(screen, in_table="日付")
+    assert result.ok
+    assert "8/12" not in [r.cells["日付"] for r in result.rows]
+
+
+def test_table_named_by_a_column_that_two_tables_share():
+    """Side-by-side tables both have エラー内容; the header found decides."""
+    screen = build_screen()
+    result = table(screen, in_table="勤務日（前月）")
+    assert result.ok
+    assert [r.cells["勤務日（前月）"] for r in result.rows] == ["8/12"]
+
+
+def test_table_band_tolerates_the_punctuation_ocr_swaps():
+    """Half-width parentheses are what OCR returns; normalisation absorbs it."""
+    screen = build_screen()
+    result = table(screen, in_table="勤務日（前月）")
+    assert result.band("勤務日(前月)") is not None
+    assert result.band("勤務日(前月)").name == "勤務日（前月）"
+
+
+def test_table_band_refuses_a_header_it_cannot_place():
+    """A two-character header one substitution away is *not* guessed at.
+
+    Nothing separates 状態 from 状熊 but a stroke, and a wrong column here
+    silently reads the neighbour's values for every row.  The band lookup
+    returns nothing and the caller stops.
+    """
+    screen = build_screen()
+    region, _ = section_region(screen, "勤務表（当月）")
+    result = table(screen, in_table="日付", region=region)
+    assert result.band("状熊") is None
+
+
+def test_table_reports_a_missing_header_rather_than_guessing():
+    screen = build_screen()
+    result = table(screen, in_table="存在しない見出し")
+    assert not result.ok
+    assert result.status is not MatchStatus.OK
+
+
+# --- 見出し行の条件と、詰まったときの説明 -----------------------------------
+
+
+def table_screen(*, header_has_column: bool = True):
+    """題名 + 見出し + 明細。実画面（Socia）の形に寄せてある。"""
+    boxes = [Box("勤務表（当月）", 10, 10, 120, 20)]
+    heads = [("状況", 20), ("日", 90), ("曜", 140)]
+    if header_has_column:
+        heads.append(("勤務", 200))
+    for text, x in heads:
+        boxes.append(Box(text, x, 50, 14 * len(text), 14))
+    for index, (state, day, week) in enumerate(
+            [("未", "8", "火"), ("未", "9", "水"), ("済", "10", "木")]):
+        y = 80 + index * 26
+        boxes += [Box(state, 20, y, 14, 14), Box(day, 90, y, 10, 14),
+                  Box(week, 140, y, 14, 14), Box("出勤1(FLEX)", 200, y, 90, 14)]
+    return Screen.of(boxes)
+
+
+def test_a_single_line_is_not_a_header_row():
+    """題名を見出し行と間違えない。
+
+    実測: OCR が見出しから「勤務」を落とし、「勤務」が題名『勤務表（当月）』に
+    0.90 で一致した。r10 は 1 行の題名から列を割り出し、**黙って違うセルを
+    押した**（docs/DECISIONS.md D-039）。
+    """
+    screen = table_screen(header_has_column=False)
+    header, hit = header_row_for(screen, "勤務")
+    assert header is None
+    assert hit.status is not MatchStatus.OK
+
+
+def test_a_real_header_row_is_still_found():
+    screen = table_screen()
+    header, hit = header_row_for(screen, "勤務")
+    assert header is not None and hit.ok
+    assert "状況" in header.text and "日" in header.text
+
+
+def test_a_cell_is_not_guessed_when_the_header_is_missing():
+    screen = table_screen(header_has_column=False)
+    got = cell(screen, in_row="8", column="勤務", row_column="日")
+    assert not got.ok
+    assert got.click_point is None
+
+
+def test_a_single_character_cell_resolves():
+    """1 文字のセル（日=8）でも行を特定できる。Socia の勤務表がこの形。"""
+    screen = table_screen()
+    got = cell(screen, in_row="8", column="勤務", row_column="日")
+    assert got.ok and got.text == "出勤1(FLEX)"
+
+
+def test_the_explanation_shows_the_headers_and_the_column_contents():
+    """NOT_FOUND だけでは、OCR の問題か表の問題かが切り分けられない。"""
+    from r10.layout import explain_table
+
+    text = explain_table(table_screen(), "日")
+    assert "見出し行:" in text and "状況" in text
+    assert "「日」列の中身:" in text
+    assert "8" in text and "9" in text
+
+
+def test_the_explanation_says_when_there_is_no_header_row():
+    from r10.layout import explain_table
+
+    lonely = Screen.of([Box("勤務表（当月）", 10, 10, 120, 20)])
+    text = explain_table(lonely, "日")
+    assert "見出し行が見つかりません" in text

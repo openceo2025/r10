@@ -65,6 +65,23 @@ def available_engines() -> list[EngineInfo]:
     return out
 
 
+_engines: dict[tuple, Any] = {}
+
+
+def _cached(name: str, **options: Any):
+    """同じエンジンを使い回す。**モデルの読み込みが重い**ため。
+
+    NDLOCR は初回 8 秒、RapidOCR も 0.5 秒かかる。画像で待つときは 0.4 秒ごとに
+    画面を読む場面もあるので、呼ぶたびに作り直すと待つこと自体ができない。
+    設定が違えば別のものとして持つ（docs/DECISIONS.md D-039）。
+    """
+    key = (name, tuple(sorted(options.items())))
+    engine = _engines.get(key)
+    if engine is None:
+        engine = _engines[key] = _build(name, **options)
+    return engine
+
+
 def select(name: str | None = None, **options: Any):
     """Pick an engine, honouring ``R10_OCR`` and then the preference order.
 
@@ -74,7 +91,7 @@ def select(name: str | None = None, **options: Any):
     """
     chosen = name or os.environ.get(ENV_VAR) or None
     if chosen:
-        engine = _build(chosen, **options)
+        engine = _cached(chosen, **options)
         usable, detail = engine.available()
         if not usable:
             raise OcrUnavailable(f"{chosen}: {detail}")
@@ -82,7 +99,7 @@ def select(name: str | None = None, **options: Any):
 
     tried: list[str] = []
     for candidate in PREFERENCE:
-        engine = _build(candidate, **options)
+        engine = _cached(candidate, **options)
         usable, detail = engine.available()
         if usable:
             return engine

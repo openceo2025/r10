@@ -1,16 +1,24 @@
-"""RapidOCR (ONNX Runtime) — cross-platform fallback.
+"""RapidOCR — PP-OCRv6 を載せた、3 つ目のエンジン。
 
-**Do not use this for Japanese with the bundled models.**  RapidOCR ships the
-Chinese PP-OCR recognition model: kana comes back as unrelated glyphs
-(``計算が完了しました`` → ``計算力完了LL左``) and simplified forms replace
-Japanese ones (``勤務表`` → ``勤务表``).  Kanji-only strings mostly survive,
-which makes the failure worse — it looks like it is working until a scenario
-waits for a message containing kana.
+**日本語を読める。** 以前ここには「日本語には使うな」と書いてあった
+（docs/DECISIONS.md D-011）。それは古い `rapidocr-onnxruntime` が中国語の
+PP-OCR モデルを積んでいたからで、かなが別の字に化けた。**新しい `rapidocr`
+3.x は既定が PP-OCRv6 で、日本語を読む**（D-036）。
 
-It is kept for three reasons: it runs where Windows OCR does not, it is the
-place a Japanese recognition model can be plugged in later
-(``rec_model_path``), and having a second engine keeps the OCR layer honestly
-pluggable rather than a Windows detail spread through the codebase.
+実測（同じ 1920x700 の画面、r10 開発機）:
+
+| | 拾えた数 | 時間 | 長い日本語の文 |
+|---|---|---|---|
+| windows | 61 | 0.5 秒 | 途中で切れる |
+| ndl | 9 | 8.2 秒 | 読めるが数が少ない |
+| **rapid (PP-OCRv6)** | 33 | 2.0 秒 | **ほぼ正確** |
+
+どれが良いかは画面による。Windows OCR は短い語を細かく拾うのが得意で、
+PP-OCRv6 は文としてまとまった日本語に強い。**決めつけずに、その画面で
+読み比べる**（管理画面の「スキャン」→「読み比べる」）。
+
+新旧どちらのパッケージでも動くようにしてある。新しい方（`rapidocr`）を
+優先する。
 """
 
 from __future__ import annotations
@@ -30,13 +38,17 @@ class RapidOcr:
         self.upscale = upscale
         self.options = options
         self._engine = None
+        self.modern = False
 
     def available(self) -> tuple[bool, str]:
-        try:
-            import rapidocr_onnxruntime  # noqa: F401
-        except Exception as exc:
-            return False, f"rapidocr-onnxruntime が import できません: {exc}"
-        return True, "RapidOCR（既定モデルは中国語。日本語のかなは読めない）"
+        import importlib.util
+
+        if importlib.util.find_spec("rapidocr") is not None:
+            return True, "RapidOCR 3.x（PP-OCRv6・日本語対応）"
+        if importlib.util.find_spec("rapidocr_onnxruntime") is not None:
+            return True, ("RapidOCR 1.x（旧モデル。日本語のかなが化ける。"
+                          "pip install rapidocr で新しい方に替えてください）")
+        return False, "rapidocr が import できません（pip install rapidocr）"
 
     def _ensure(self) -> None:
         if self._engine is not None:
@@ -44,8 +56,14 @@ class RapidOcr:
         usable, detail = self.available()
         if not usable:
             raise OcrUnavailable(detail)
-        from rapidocr_onnxruntime import RapidOCR
+        try:
+            from rapidocr import RapidOCR
 
+            self.modern = True
+        except ImportError:
+            from rapidocr_onnxruntime import RapidOCR
+
+            self.modern = False
         self._engine = RapidOCR(**self.options)
 
     def read(self, image: Any) -> list[Box]:
@@ -61,10 +79,22 @@ class RapidOcr:
                 PILImage.LANCZOS,
             )
 
-        result, _ = self._engine(np.array(source.convert("RGB")))
+        raw = self._engine(np.array(source.convert("RGB")))
+        if self.modern:
+            # 3.x は RapidOCROutput（txts / boxes / scores の 3 本）
+            # boxes は numpy 配列なので `or []` が使えない（真偽が曖昧になる）
+            quads = getattr(raw, "boxes", None)
+            texts = getattr(raw, "txts", None)
+            scores = getattr(raw, "scores", None)
+            items = ([] if quads is None or texts is None
+                     else list(zip(quads, texts,
+                                   scores if scores is not None else [1.0] * len(texts))))
+        else:
+            result = raw[0] if isinstance(raw, tuple) else raw
+            items = [(item[0], item[1], item[2]) for item in (result or [])]
+
         boxes: list[Box] = []
-        for item in result or []:
-            quad, text, score = item[0], item[1], item[2]
+        for quad, text, score in items:
             if not text:
                 continue
             xs = [float(p[0]) for p in quad]

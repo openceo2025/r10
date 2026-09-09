@@ -6,6 +6,8 @@ gadget and the scenarios do not change (docs/DECISIONS.md D-003).
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from typing import Any, Callable
 
@@ -16,6 +18,34 @@ class InputError(RuntimeError):
     """An action could not be performed as written."""
 
 
+ALLOW_ENV = "R10_ALLOW_INPUT"
+
+
+def _refuse_under_test() -> None:
+    """テスト中は、本物のマウスとキーボードに絶対に届かせない。
+
+    これは用心ではなく、実際に起きた事故への対処。``pytest`` を回すたびに
+    ``test_a_whole_scenario_runs`` が画面左上を本当にクリックし、``9/5`` を
+    本当に打ち込んでいた。合成した箱の座標（(30,20) や (340,162)）が、たまたま
+    人の開いているアプリの上だった。テストは全部緑で、誰も気づかない。
+
+    ここを ``Hands(dry=True)`` の徹底で守ろうとすると、いつか誰かが忘れる。
+    だから**プロセスごと塞ぐ**。pytest の中から pyautogui へ降りようとしたら、
+    静かに動かすのではなく、その場で失敗させる。
+
+    本当に画面を触るテスト（tests/test_live.py）だけが
+    ``R10_ALLOW_INPUT=1`` で明示的に開ける。
+    """
+    if os.environ.get(ALLOW_ENV) == "1":
+        return
+    if "pytest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ:
+        raise InputError(
+            "テスト中に本物のマウス／キーボードを動かそうとしました。"
+            "テストの手は Hands(dry=True) にしてください。\n"
+            f"  本当に画面を触るテストなら {ALLOW_ENV}=1 を立ててください"
+        )
+
+
 # pyautogui pauses after every call by default, which adds up over a long
 # scenario.  r10 does its own waiting through `wait`, so the global pause is
 # small and deliberate.
@@ -23,6 +53,7 @@ DEFAULT_PAUSE = 0.05
 
 
 def _gui() -> Any:
+    _refuse_under_test()
     ensure_dpi_aware()
     import pyautogui
 

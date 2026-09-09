@@ -31,9 +31,14 @@ ROOT = Path(__file__).resolve().parents[1]
 # ---------------------------------------------------------------------------
 
 
+# 本物のワークスペース（programs/ elements/）は空から始まる。作り話を混ぜない
+# ためで、例はここに置いてある（docs/DECISIONS.md D-022）。
+SEED = ROOT / "tests" / "data" / "workspace"
+
+
 @pytest.fixture(scope="module")
 def seeded() -> Workspace:
-    return Workspace.load(ROOT)
+    return Workspace.load(SEED)
 
 
 def test_the_seeded_workspace_loads(seeded: Workspace):
@@ -386,9 +391,220 @@ def test_agenda_covers_every_day(seeded: Workspace):
     assert len(days) == 7 and days[0][0] == date(2026, 9, 5)
 
 
-def test_report_contains_the_program_and_what_it_calls(seeded: Workspace):
-    from r10.studio.app import SEED_RUNS, build_report
+def a_record(**kw):
+    """レポート用の 1 件。作り話の種データはもう置いていないので、ここで作る。"""
+    from r10.studio.history import RunRecord
 
-    text = build_report(seeded, SEED_RUNS[0])
+    fields = dict(
+        program="勤怠管理.日次処理", when="9/5 09:12", took="102 秒",
+        status="ok", summary="状態 = 本確", steps_done=14, steps_total=14,
+        variables={"対象日": "9/5", "結果.状態": "本確"},
+        log=["09:12:03 run    開始", "09:13:45 run    完了"],
+        shots=["runs/20260905_091203/step01.jpg"],
+        folder="runs/20260905_091203",
+    )
+    fields.update(kw)
+    return RunRecord(**fields)
+
+
+def test_report_contains_the_program_and_what_it_calls(seeded: Workspace):
+    from r10.studio.app import build_report
+
+    text = build_report(seeded, a_record())
     assert "r10 実行レポート" in text and "変数の中身" in text
     assert "steps:" in text  # 呼ばれた実行要素の中身そのもの
+
+
+def test_report_writes_a_table_one_row_per_line(seeded: Workspace):
+    """A 30-row table on one line is unreadable in the chat window."""
+    from r10.studio.app import build_report
+
+    text = build_report(seeded, a_record(
+        variables={"未処理": [{"日付": "9/6", "状態": "未処理"},
+                              {"日付": "9/7", "状態": "未処理"}]}))
+    assert "未処理 = 2 行" in text
+    assert "1. {'日付': '9/6', '状態': '未処理'}" in text
+    assert "2. {'日付': '9/7', '状態': '未処理'}" in text
+
+
+# ---------------------------------------------------------------------------
+# 新しく作る／貼り替える
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def empty(tmp_path: Path) -> Workspace:
+    (tmp_path / "programs").mkdir()
+    (tmp_path / "elements").mkdir()
+    return Workspace.load(tmp_path)
+
+
+def test_a_new_program_is_born_with_a_file_not_an_empty_folder(empty: Workspace):
+    """空のフォルダを作って終わりだと、最初の 1 ファイルを作る手段が無い。"""
+    created = empty.make_item(empty.programs_root, "朝の確認", "program")
+    assert created.name == PROGRAM_FILE
+    text = created.read_text(encoding="utf-8")
+    assert text.startswith('"""朝の確認')
+    assert "@schedule" in text
+    program = empty.program(created.parent)
+    assert program is not None and program.title == "朝の確認"
+
+
+def test_a_new_element_names_itself_after_where_it_sits(empty: Workspace):
+    folder = empty.make_group(empty.elements_root, "codex")
+    created = empty.make_item(folder, "朝の確認", "element")
+    assert created.name == "element.yaml"
+    assert "name: codex.朝の確認" in created.read_text(encoding="utf-8")
+
+
+def test_a_new_item_refuses_a_name_with_a_period(empty: Workspace):
+    with pytest.raises(ValueError):
+        empty.make_item(empty.programs_root, "a.b", "program")
+
+
+@pytest.mark.parametrize(
+    "pasted, expected",
+    [
+        ("```yaml\nname: a\n```", "name: a\n"),
+        ("```\nname: a\n```", "name: a\n"),
+        ("name: a", "name: a\n"),
+        ("\n\n```python\nログイン()\n```\n\n", "ログイン()\n"),
+        ("name: a\r\nsteps: []\r\n", "name: a\nsteps: []\n"),
+    ],
+)
+def test_the_fence_comes_off_however_it_was_copied(pasted: str, expected: str):
+    from r10.studio.model import strip_fence
+
+    assert strip_fence(pasted) == expected
+
+
+# ---------------------------------------------------------------------------
+# 保存したものをその場で検査する
+# ---------------------------------------------------------------------------
+
+
+def test_the_checker_names_a_call_that_is_not_a_child(empty: Workspace):
+    from r10.studio.check import check_file
+
+    created = empty.make_item(empty.programs_root, "仕事", "program")
+    created.write_text('"""仕事"""\n\nログイン()\n', encoding="utf-8")
+    empty.reload()
+    problems = check_file(created, empty)
+    assert any("「ログイン」は直下にありません" in p for p in problems)
+
+
+def test_the_checker_names_a_refused_construct(empty: Workspace):
+    from r10.studio.check import check_file
+
+    created = empty.make_item(empty.programs_root, "仕事", "program")
+    created.write_text('"""仕事"""\n\nwhile True:\n    pass\n', encoding="utf-8")
+    empty.reload()
+    assert any("while は使えません" in p for p in check_file(created, empty))
+
+
+def test_the_checker_reports_broken_yaml_without_raising(empty: Workspace):
+    from r10.studio.check import check_file
+
+    folder = empty.make_group(empty.elements_root, "x")
+    created = empty.make_item(folder, "y", "element")
+    created.write_text("name: [unclosed\n", encoding="utf-8")
+    problems = check_file(created, empty)
+    assert problems and problems[0].startswith("✗")
+
+
+def test_the_checker_passes_a_good_element(empty: Workspace):
+    from r10.studio.check import check_file
+
+    folder = empty.make_group(empty.elements_root, "x")
+    created = empty.make_item(folder, "y", "element")
+    created.write_text(
+        "name: x.y\ntitle: y\noutputs:\n  状態:\nsteps:\n"
+        '  - say: 読む\n    read:\n      状態: {in_row: "9/5", column: "状態",'
+        " expect: [済, 未]}\n",
+        encoding="utf-8",
+    )
+    assert check_file(created, empty) == []
+
+
+def test_the_checker_ignores_files_it_has_no_opinion_about(empty: Workspace, tmp_path: Path):
+    from r10.studio.check import check_file
+
+    other = tmp_path / "memo.txt"
+    other.write_text("なんでもない", encoding="utf-8")
+    assert check_file(other, empty) == []
+
+
+# ---------------------------------------------------------------------------
+# 予定の推測（画面を出さずに確かめられる部分）
+# ---------------------------------------------------------------------------
+
+
+def test_a_weekday_becomes_a_weekly_schedule():
+    """予定はプログラムの属性なので「この日に 1 回」は表せない。
+
+    落とした日を繰り返し方に読み替える。読み替えた結果は必ず人に見せてから
+    保存する（docs/DECISIONS.md D-026）。
+    """
+    from r10.studio.app import suggest_schedule
+
+    wednesday = date(2026, 9, 9)
+    assert wednesday.weekday() == 2
+    got = suggest_schedule(wednesday)
+    assert got.kind == "毎週" and got.weekday == 2
+    assert got.raw == "毎週 水 09:00"
+
+
+def test_the_last_day_of_a_month_becomes_a_monthly_schedule():
+    got = suggest_schedule_at(date(2026, 9, 30))
+    assert got.kind == "毎月" and got.day == -1
+
+
+def suggest_schedule_at(when):
+    from r10.studio.app import suggest_schedule
+
+    return suggest_schedule(when)
+
+
+def test_a_day_that_is_not_month_end_stays_weekly():
+    assert suggest_schedule_at(date(2026, 9, 29)).kind == "毎週"
+
+
+def test_the_suggestion_round_trips_through_the_parser():
+    """推測した文字列を、そのまま Schedule.parse が読めること。"""
+    for when in (date(2026, 9, 7), date(2026, 9, 30)):
+        raw = suggest_schedule_at(when).raw
+        assert Schedule.parse(raw).occurs_on(when), raw
+
+
+# ---------------------------------------------------------------------------
+# 足りないものを、押す前に言う
+# ---------------------------------------------------------------------------
+
+
+def test_the_install_command_is_in_the_message():
+    """「依存関係を入れてください」では何を打てばいいか分からない。"""
+    from r10.needs import INSTALL, Need, report
+
+    text = report([Need("mss", "mss", "画面を撮る")])
+    assert "mss" in text and "画面を撮る" in text
+    assert INSTALL in text
+
+
+def test_nothing_missing_says_nothing():
+    from r10.needs import report
+
+    assert report([]) == ""
+
+
+def test_a_module_that_is_not_installed_is_reported():
+    from r10.needs import Need, missing
+
+    gaps = missing([Need("そんなモジュールはない", "nope", "ためし")])
+    assert [g.package for g in gaps] == ["nope"]
+
+
+def test_what_r10_actually_needs_is_installed_here():
+    """この環境で揃っていること。揃っていなければテストも通らないはず。"""
+    from r10.needs import missing
+
+    assert missing() == []

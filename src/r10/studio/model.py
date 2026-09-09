@@ -50,6 +50,9 @@ _WORD = r"[^\W\d]\w*"
 _CALL = re.compile(rf"(?<![.\w])({_WORD})\s*\(", re.UNICODE)
 _META = re.compile(r"^@(\w+)\s+(.*)$")
 
+NL = chr(10)
+CR = chr(13)
+
 WEEKDAYS = "月火水木金土日"
 ILLEGAL_NAME = re.compile(r'[\\/:*?"<>|.]')
 
@@ -649,6 +652,26 @@ class Workspace:
         self.reload()
         return folder
 
+    def make_item(self, into: Path, name: str, kind: str) -> Path:
+        """空のフォルダではなく、**中身のあるもの**を作る。
+
+        管理画面から新しく作れるのがグループ（ただのフォルダ）だけだと、
+        最初の 1 ファイルを作る手段が無くなる。木の上で作ったものがすぐ開けて、
+        すぐ ChatGPT の返事で置き換えられる状態にしておく。
+
+        雛形は最小限にする。どうせ丸ごと置き換わるものに、覚えることを
+        増やさない。
+        """
+        folder = self.make_group(into, name)
+        target = folder / (PROGRAM_FILE if kind == "program" else ELEMENT_FILE)
+        try:
+            address = ".".join(folder.relative_to(self.elements_root).parts)
+        except ValueError:
+            address = name
+        target.write_text(_seed(name, address, kind), encoding="utf-8")
+        self.reload()
+        return target
+
     def trash(self, path: Path) -> Path:
         """消さずに ``_trash/`` へ退ける。取り返しのつく操作にしておく。"""
         bin_folder = self.root / "_trash"
@@ -674,3 +697,43 @@ def agenda(workspace: Workspace, start: date, days: int) -> list[tuple[date, lis
     return [(start + timedelta(days=offset),
              workspace.due_on(start + timedelta(days=offset)))
             for offset in range(days)]
+
+
+def _seed(name: str, address: str, kind: str) -> str:
+    """新しく作ったものの中身。**そのまま実行できる必要はない** — 出発点。"""
+    if kind == "program":
+        return (
+            f'"""{name}' + NL + NL
+            + "（何をするプログラムか、1 行で）" + NL + NL
+            + "@schedule 手動" + NL
+            + '"""' + NL + NL
+        )
+    # 実行要素の name は、フォルダの位置がそのまま使える
+    return (
+        "# ChatGPT が出した element.yaml で、丸ごと置き換えて使う。" + NL
+        + "# エディタの「ChatGPT の返事を貼る」で置き換わる。" + NL
+        + f"name: {address}" + NL
+        + f"title: {name}" + NL
+        + "steps: []" + NL
+    )
+
+
+FENCE = "```"
+
+
+def strip_fence(text: str) -> str:
+    """チャットからコピーした文字列を、ファイルに書ける形にする。
+
+    「コピー」ボタンは中身だけをくれるが、手で選択すると柵ごと付いてくる。
+    どちらで来ても同じ結果になるようにしておく。
+    """
+    lines = text.replace(CR + NL, NL).split(NL)
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines and lines[0].lstrip().startswith(FENCE):
+        lines.pop(0)
+        if lines and lines[-1].strip().startswith(FENCE):
+            lines.pop()
+    return NL.join(lines) + NL
