@@ -1,15 +1,22 @@
 """Engine selection.
 
-Order is decided by measured Japanese accuracy, not by portability.
+Order when nothing is specified: NDLOCR-Lite if installed, then Windows OCR,
+then RapidOCR.  The order predates most of what has since been measured, and
+is kept only so that elements written without ``ocr:`` behave as they did.
 
-1. **NDLOCR-Lite** when it is installed.  On a business screen at its native
-   100% zoom it read 22 of 23 target strings against Windows OCR's 14, and got
-   every table cell into the right row — removing the need to enlarge the
-   target application first (D-011, D-013).
-2. **Windows OCR** otherwise: less accurate on small text, but present on every
-   Japanese Windows machine with nothing to install.
-3. **RapidOCR** last, and only as a way to run somewhere else at all — its
-   bundled model is Chinese and cannot read kana (see :mod:`r10.ocr.rapid`).
+What the measurements say now (docs/DECISIONS.md):
+
+- **Windows OCR** needs nothing installed, is fastest, reads short labels and
+  single-character table cells as separate boxes.  The only engine that
+  resolved Socia's ``日 = 8`` row (D-039).
+- **RapidOCR** (PP-OCRv6) reads Japanese sentences well; can drop a header
+  (D-037, D-039).
+- **NDLOCR-Lite** reads printed text well but **merges a table row into one
+  box** (``未 8 火``), so a single-character cell cannot be pointed at.  It
+  also needs a separate checkout and ~150MB of models (D-039, D-041).
+
+An element that names an engine gets that engine or a clear stop — never a
+silent substitute.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ __all__ = [
     "Scripted",
     "WindowsOcr",
     "available_engines",
+    "explain_unavailable",
     "merge_runs",
     "scale_boxes",
     "select",
@@ -105,3 +113,56 @@ def select(name: str | None = None, **options: Any):
             return engine
         tried.append(f"  {candidate}: {detail}")
     raise OcrUnavailable("使える OCR エンジンがありません:\n" + "\n".join(tried))
+
+
+# ---------------------------------------------------------------------------
+# 使えないときの直し方
+# ---------------------------------------------------------------------------
+
+REPO_EXTRA = {"windows": "ocr-windows", "rapid": "ocr-rapid", "ndl": "ocr-ndl"}
+
+
+def explain_unavailable(engine: str | None, detail: str, *, used_by: str = "") -> str:
+    """使えない OCR について、**次に打つもの**まで書いた文を返す。
+
+    「NDLOCR-Lite が見つかりません」だけでは、入れればいいのか、別の
+    エンジンにすればいいのかが決められない。両方の道を、その要素に即して
+    示す（D-041）。
+    """
+    who = f"「{used_by}」は " if used_by else ""
+    if engine is None:
+        return (f"{who}使える OCR がありません（{detail}）\n"
+                "  いちばん手軽なのは Windows OCR です:\n"
+                '    pip install -e ".[ocr-windows]"')
+
+    lines = [f"{who}ocr: {engine} を指定していますが、この PC では使えません",
+             f"  理由: {detail}"]
+    if engine == "ndl":
+        lines += [
+            "",
+            "  ■ まず、この要素に ndl が要るかを確かめてください。",
+            "    ndl は表の 1 行を 1 つの箱にまとめて読む（例: 「未 8 火」）ので、",
+            "    click_cell / in_row で 1 文字のセル（日 = 8 など）を指せません。",
+            "    表を扱う要素は ocr: windows にしてください（実測で通るのは windows）。",
+            "",
+            "  ■ それでも ndl を入れるなら（別フォルダへの配置が要ります）:",
+            "    git clone https://github.com/ndl-lab/ndlocr-lite.git "
+            + str(_ndl_suggested_dir()),
+            '    pip install -e ".[ocr-ndl]"',
+            "    ※ 上流の requirements.txt は使わないでください。numpy や opencv を",
+            "      古い版に固定して、共用の環境を巻き戻します。r10 に要る分は",
+            "      ocr-ndl に入っています。",
+        ]
+    elif engine in REPO_EXTRA:
+        lines += ["", "  入れるなら:", f'    pip install -e ".[{REPO_EXTRA[engine]}]"',
+                  "  入れずに済ませるなら、ocr: windows にしてください"
+                  "（Windows に最初から入っています）。"]
+    else:
+        lines += ["", f"  知らないエンジン名です。使えるのは: {', '.join(PREFERENCE)}"]
+    return "\n".join(lines)
+
+
+def _ndl_suggested_dir():
+    from r10.ocr.ndl import suggested_dir
+
+    return suggested_dir()

@@ -36,7 +36,20 @@ def _element(path: Path) -> list[str]:
         return [f"✗ 読めません: {exc}"]
     except Exception as exc:  # YAML そのものが壊れている
         return [f"✗ YAML として読めません: {exc}"]
-    return [str(d).strip() for d in validate(scenario)]
+    problems = [str(d).strip() for d in validate(scenario)]
+
+    # 指定した OCR がこの PC で使えるか。書いた時点で分かれば、走らせて
+    # ログインまで済ませてから止まる、を避けられる（D-041）。
+    engine = scenario.options.get("ocr")
+    if engine:
+        from r10 import ocr as ocr_module
+
+        try:
+            ocr_module.select(str(engine))
+        except ocr_module.OcrUnavailable as exc:
+            first, *_ = ocr_module.explain_unavailable(str(engine), str(exc)).splitlines()
+            problems.append(f"! {first}（走らせると止まります）")
+    return problems
 
 
 def _program(path: Path, workspace: Workspace) -> list[str]:

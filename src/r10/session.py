@@ -161,6 +161,12 @@ class Session:
             log=journal.write,
         )
 
+        # 画面に触る前に、呼ぶ実行要素すべてが走れる状態かを確かめる。
+        # 走り出してから気づくと、ログインだけ済ませて止まる（D-041）。
+        problems = self.preflight(self.reachable(program))
+        if problems:
+            return self._refused(program.address, started, clock, journal, problems)
+
         status, summary, outputs = "ok", "", {}
         try:
             outputs = machine.run(program, inputs or {})
@@ -213,6 +219,10 @@ class Session:
         self.journal = journal
         journal.write(f"try    {name} を単体で試す")
 
+        problems = self.preflight([(name, Path(folder))])
+        if problems:
+            return self._refused(f"（試し）{name}", started, clock, journal, problems)
+
         status, summary, outputs = "ok", "", {}
         try:
             outputs = self._run_element(Call(name, Path(folder), dict(inputs or {})))
@@ -239,6 +249,92 @@ class Session:
             folder=journal.folder,
             steps_done=self.steps_done,
             steps_total=self.steps_total,
+        )
+        journal.close(result)
+        return result
+
+    # -- 走る前の点検 -------------------------------------------------------
+
+    def reachable(self, program: Program) -> list[tuple[str, Path]]:
+        """このプログラムが呼ぶ実行要素を、子プログラムの先まで辿って並べる。
+
+        インタプリタと同じ規則で辿る（直下の子と .ref だけ）。ソースに書いて
+        あるのに呼ばれない分岐まで含むが、点検としてはその方が安全——
+        条件次第で走る要素が、走った日にだけ壊れる、を防げる。
+        """
+        from r10.studio.model import Ref
+
+        found: list[tuple[str, Path]] = []
+        seen: set[str] = set()
+
+        def walk(node: Program) -> None:
+            if node.address in seen:
+                return
+            seen.add(node.address)
+            names = node.callable_names
+            for call in node.calls:
+                target = names.get(call)
+                if isinstance(target, Program):
+                    walk(target)
+                elif isinstance(target, Ref):
+                    if target.kind == "element" and target.target is not None:
+                        found.append((call, Path(target.target)))
+                    elif target.kind == "program" and target.target is not None:
+                        child = self.workspace.program(target.target)
+                        if child is not None:
+                            walk(child)
+
+        walk(program)
+        return found
+
+    def preflight(self, elements: list[tuple[str, Path]]) -> list[str]:
+        """画面に触る前に分かる問題を、全部まとめて返す。
+
+        - 実行要素の書式の誤り（撮り忘れた画像を含む）
+        - `options.ocr` のエンジンがこの PC で使えないこと
+
+        どちらも**走り出してからでは遅い**。実際に、2 本目の実行要素が
+        `ocr: ndl` で、NDLOCR-Lite の無い PC では Socia にログインし終えた
+        あとで止まった（docs/DECISIONS.md D-041）。
+        """
+        from r10 import ocr as ocr_module
+        from r10.engine import ScenarioError, validate
+
+        problems: list[str] = []
+        checked: set[str | None] = set()
+        for name, folder in elements:
+            try:
+                scenario = load_scenario(folder / "element.yaml")
+            except ScenarioError as exc:
+                problems.append(f"「{name}」を読めません: {exc}")
+                continue
+            for diagnostic in validate(scenario):
+                if diagnostic.severity == "error":
+                    problems.append(f"「{name}」{str(diagnostic).strip()}")
+
+            engine = scenario.options.get("ocr") or self.ocr
+            if engine in checked:
+                continue
+            checked.add(engine)
+            try:
+                ocr_module.select(engine)
+            except ocr_module.OcrUnavailable as exc:
+                problems.append(ocr_module.explain_unavailable(
+                    str(engine) if engine else None, str(exc), used_by=name))
+        return problems
+
+    def _refused(self, label: str, started: datetime, clock: float,
+                 journal: Journal, problems: list[str]) -> RunResult:
+        """点検で止めたときの結果。**画面には何もしていない**ことを明記する。"""
+        journal.write("check  走る前に止めました（画面には何もしていません）")
+        for problem in problems:
+            journal.write("check  " + problem)
+        summary = ("走る前に止めました（画面には何もしていません）\n\n"
+                   + "\n\n".join(problems))
+        result = RunResult(
+            program=label, started=started, took=time.monotonic() - clock,
+            status="failed", summary=summary, log=list(journal.lines),
+            folder=journal.folder,
         )
         journal.close(result)
         return result

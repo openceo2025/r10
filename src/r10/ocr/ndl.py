@@ -46,9 +46,20 @@ DEFAULT_DIRS = (
 DETECT_SIZE = 1024
 
 
+def suggested_dir() -> Path:
+    """r10 のフォルダの隣の ``tools/ndlocr-lite``。
+
+    環境変数を立てなくても見つかる場所として、ここを既定の探し先に加えた。
+    r10 を ``C:/Users/…/sato/R10`` に置いているなら
+    ``C:/Users/…/sato/tools/ndlocr-lite`` になる（D-041）。
+    """
+    return Path(__file__).resolve().parents[4] / "tools" / "ndlocr-lite"
+
+
 def find_install() -> Path | None:
     configured = os.environ.get(ENV_DIR)
-    candidates = [configured] if configured else list(DEFAULT_DIRS)
+    candidates = ([configured] if configured
+                  else [*DEFAULT_DIRS, str(suggested_dir())])
     for candidate in candidates:
         if not candidate:
             continue
@@ -77,7 +88,12 @@ class NdlOcr:
     def available(self) -> tuple[bool, str]:
         root = self._root()
         if root is None:
-            where = str(self.install) if self.install else f"{ENV_DIR} / {DEFAULT_DIRS[0]}"
+            if self.install:
+                where = str(self.install)
+            elif os.environ.get(ENV_DIR):
+                where = f"{ENV_DIR}={os.environ[ENV_DIR]}"
+            else:
+                where = f"{DEFAULT_DIRS[0]} / {suggested_dir()}"
             return (
                 False,
                 f"NDLOCR-Lite が見つかりません（{where} に src/ocr.py がありません）",

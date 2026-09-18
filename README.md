@@ -77,14 +77,27 @@ r10 scan --window socia                      # 画面の文字を一覧（ChatGP
 r10 run elements/socia/attendance/日次計算/element.yaml --dry
 ```
 
-**OCR は入っているものから自動で選ばれます。** 精度順に NDLOCR-Lite →
-Windows OCR → RapidOCR。`r10 doctor` で今どれが使えるか分かります。
+**OCR は実行要素ごとに `options: {ocr: windows}` のように選びます。** 書かなければ、
+入っているものから NDLOCR-Lite → Windows OCR → RapidOCR の順で選ばれます。
+`r10 doctor` で今どれが使えるか分かります。
 
-- **NDLOCR-Lite**（国立国会図書館）が最も正確。別途チェックアウトが要ります:
-  `git clone https://github.com/ndl-lab/ndlocr-lite C:/tools/ndlocr-lite`
-  （置き場所を変えるなら `R10_NDLOCR_DIR` を設定）。`pip install -e ".[ocr-ndl]"`
-- **Windows OCR** は何も入れずに動く代替。小さい文字と 2 文字の値に弱いです
-- **RapidOCR は日本語では使えません**（同梱モデルが中国語でかなが読めない）
+- **Windows OCR** — 何も入れずに動きます。短い語や表の 1 文字のセルを別々に
+  拾えるので、**表を扱う要素はこれ**にしてください（実測、D-039）
+- **RapidOCR**（PP-OCRv6）— 長い日本語の文に強い。`pip install -e ".[ocr-rapid]"`
+- **NDLOCR-Lite**（国立国会図書館）— 印刷物のような文章に強い一方、**表の行を
+  1 つにまとめて読む**ので 1 文字のセルを指せません。入れるなら:
+
+  ```bash
+  git clone https://github.com/ndl-lab/ndlocr-lite.git ../tools/ndlocr-lite
+  pip install -e ".[ocr-ndl]"
+  ```
+
+  r10 の隣の `tools/ndlocr-lite` か `C:/tools/ndlocr-lite` なら環境変数は不要です
+  （別の場所なら `R10_NDLOCR_DIR`）。**上流の `requirements.txt` は使わないで
+  ください** — numpy や opencv を古い版に固定して、共用の環境を巻き戻します。
+
+指定したエンジンが入っていなければ、**画面に触る前に止まり**、入れ方と代わりの
+指定を出します（黙って別のエンジンには落ちません）。
 
 **文字が小さいと読めません。** ブラウザは 125〜200% に拡大してください
 （[DECISIONS.md](docs/DECISIONS.md) D-013、D-016）。
