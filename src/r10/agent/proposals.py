@@ -199,6 +199,9 @@ def apply(root: Path | str, proposal: Proposal, *, workspace=None) -> list[str]:
 
         if not where.is_dir():
             raise Refused(f"節がありません: {proposal.target}")
+        refusal = knowledge.refusal(root, where)
+        if refusal:
+            raise Refused(refusal)
         knowledge.add(where, proposal.extra.get("said", ""), proposal.body, by="slm")
         return [str(knowledge.path_of(where).relative_to(root))]
 

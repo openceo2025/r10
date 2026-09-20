@@ -69,15 +69,38 @@ def _mss(module):
     return getattr(module, "MSS", None)() if hasattr(module, "MSS") else module.mss()
 
 
+def primary_monitor(sct) -> dict:
+    """本命のモニタ 1 枚。**画面ぜんぶ＝メインのモニタ**と決める。
+
+    Windows は主モニタの左上を (0, 0) に置くので、そこを原点に持つものが
+    主モニタ。無ければ mss の 1 番目、それも無ければ全部の和。
+
+    3 画面を 1 枚に繋げて撮ると、r10 の見るもの・案内文の出る場所・判定器に
+    渡す絵が、どれも「3840 幅の真ん中」を基準にしてしまう。人が見ている
+    モニタと合わない（利用者の指摘）。窓を名指ししたとき（``window:``）は
+    その窓の矩形を撮るので、副モニタの窓も今までどおり扱える。
+    """
+    monitors = list(sct.monitors)
+    for monitor in monitors[1:]:
+        if monitor.get("is_primary"):
+            return monitor
+    for monitor in monitors[1:]:
+        if monitor.get("left") == 0 and monitor.get("top") == 0:
+            return monitor
+    if len(monitors) > 1:
+        return monitors[1]
+    return monitors[0]
+
+
 def capture(region: Region | None = None) -> Frame:
-    """Grab the whole virtual desktop, or one rectangle of it."""
+    """Grab the primary monitor, or one rectangle of the desktop."""
     ensure_dpi_aware()
     import mss
     from PIL import Image
 
     with _mss(mss) as sct:
         if region is None or region.w >= (1 << 29):
-            monitor = sct.monitors[0]  # index 0 is the union of all monitors
+            monitor = primary_monitor(sct)
             box = {
                 "left": monitor["left"],
                 "top": monitor["top"],

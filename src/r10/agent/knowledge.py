@@ -69,6 +69,36 @@ class Note:
                    dict(raw.get("region") or {}), str(raw.get("by") or "human"))
 
 
+# 節として使ってよい場所。ワークスペースの直下はどちらでもない。
+ROOTS = ("programs", "elements")
+
+
+def refusal(root: Path | str, folder: Path | str) -> str | None:
+    """そこを節として使えないなら、その理由。使えるなら ``None``。
+
+    **ワークスペースの直下には何も置かない。** 根に置かれた知識は、どの業務
+    にも効くように見えて、実際にはどこからも探されない場所に溜まる。実際に、
+    木で何も選んでいないまま「教える」を使ったら、根に ``knowledge.yaml`` が
+    できた（利用者の指摘）。
+
+    r10 の根の下はまず ``programs/`` と ``elements/`` の 2 つで、その下は
+    プロジェクトやスキルのフォルダ。覚えたことは**そのどれかに属する**。
+    """
+    root, folder = Path(root).resolve(), Path(folder).resolve()
+    if folder == root:
+        return ("ワークスペースの直下には覚えられません。\n"
+                "  どの業務（programs/…）か、どのスキル（elements/…）の話かを"
+                "選んでから教えてください")
+    try:
+        rel = folder.relative_to(root)
+    except ValueError:
+        return f"ワークスペースの外には覚えられません: {folder}"
+    if rel.parts[0] not in ROOTS:
+        return (f"programs/ か elements/ の中に覚えてください"
+                f"（いまの指定: {rel.as_posix()}）")
+    return None
+
+
 def path_of(folder: Path | str) -> Path:
     return Path(folder) / FILE
 

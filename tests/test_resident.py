@@ -276,3 +276,12 @@ def test_the_short_grammar_covers_every_verb_the_engine_knows():
 def test_a_draft_comes_back_without_its_fence(tmp_path: Path):
     judge = Judge(Scripted(words=["```yaml\nname: a.b\ntitle: c\n```"]))
     assert authoring.draft(judge, "何か") == "name: a.b\ntitle: c"
+
+
+def test_a_proposal_cannot_drop_knowledge_at_the_workspace_root(tmp_path: Path):
+    """提案の側からも同じ門を通す。承認 1 回で根が汚れない。"""
+    workspace(tmp_path)
+    book = Book(tmp_path)
+    book.propose(Proposal("knowledge", ".", "全体のこと", body="土日は動かさない"))
+    with pytest.raises(Refused, match="直下には覚えられません"):
+        book.approve(book.pending()[0])

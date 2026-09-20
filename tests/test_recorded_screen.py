@@ -239,3 +239,44 @@ def test_the_shipped_list_element_refuses_the_worse_reading(screen: Screen):
     result = run_element(screen.boxes)
     assert not result.ok
     assert "判定できません" in result.failed[0].detail
+
+
+def test_the_whole_screen_means_the_primary_monitor():
+    """**画面ぜんぶ＝メインのモニタ。** 3 枚を 1 枚に繋げて撮らない。
+
+    繋げて撮ると、見るものも、案内文の出る場所も、判定器に渡す絵も、
+    「3 枚ぶんの真ん中」を基準にしてしまう（利用者の指摘）。
+    """
+    from r10.screen import primary_monitor
+
+    class Fake:
+        monitors = [
+            {"left": 0, "top": 0, "width": 3840, "height": 1080},  # 和
+            {"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True},
+            {"left": 1920, "top": 0, "width": 1920, "height": 1080,
+             "is_primary": False},
+        ]
+
+    assert primary_monitor(Fake())["width"] == 1920
+
+
+def test_the_primary_is_found_by_its_origin_when_nothing_says_so():
+    from r10.screen import primary_monitor
+
+    class Fake:  # is_primary を持たない古い mss
+        monitors = [
+            {"left": -1920, "top": 0, "width": 3840, "height": 1080},
+            {"left": -1920, "top": 0, "width": 1920, "height": 1080},
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},
+        ]
+
+    assert primary_monitor(Fake())["left"] == 0
+
+
+def test_one_monitor_is_still_that_monitor():
+    from r10.screen import primary_monitor
+
+    class Fake:
+        monitors = [{"left": 0, "top": 0, "width": 1920, "height": 1080}]
+
+    assert primary_monitor(Fake())["width"] == 1920

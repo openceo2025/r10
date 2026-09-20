@@ -227,11 +227,25 @@ class TodayView(tk.Frame):
 def teach_here(app: Any, folder: Path | None = None) -> None:
     """画面を囲んで、言葉で教える。
 
-    囲んだ絵と言葉は、**その節**（いま選んでいるプログラムか実行要素、
-    無ければワークスペースの根）に残る。判定器がその場所を通るたびに
-    文脈へ入る。
+    囲んだ絵と言葉は**その節**（いま選んでいるプログラムか実行要素）に残る。
+    判定器がその場所を通るたびに文脈へ入る。
+
+    **どこの話か決まっていないなら、教わらない。** 根に置いた知識は、どの
+    業務にも効くように見えて、実際にはどこからも探されない場所に溜まる。
     """
-    where = Path(folder or _current_node(app))
+    where = Path(folder) if folder else _current_node(app)
+    if where is None:
+        messagebox.showinfo(
+            "どこの話ですか",
+            "どの業務（プログラム）か、どのスキル（実行要素）の話かを、\n"
+            "「プログラム」タブで選んでから教えてください。",
+            parent=app)
+        app.select_tab("work")
+        return
+    refusal = knowledge.refusal(app.workspace.root, where)
+    if refusal:
+        messagebox.showinfo("そこには覚えられません", refusal, parent=app)
+        return
     app.iconify()
     app.after(220, lambda: _pick(app, where))
 
@@ -282,11 +296,10 @@ def _explain(app: Any, where: Path, frame, box) -> None:
     app.refresh_all()
 
 
-def _current_node(app: Any) -> Path:
-    """いま選んでいる節。無ければ根。
+def _current_node(app: Any) -> Path | None:
+    """いま選んでいる節。選んでいなければ ``None``。
 
-    教わったことは**その場所**に置く。どこにも選ばれていないなら根に置く
-    ——「土日は動かさない」のような全体に効く話は、そこが正しい場所。
+    教わったことは**その場所**に置く。場所が決まらないなら覚えない。
     """
     view = getattr(app, "views", {}).get("work")
     for name in ("programs", "elements"):
@@ -294,7 +307,7 @@ def _current_node(app: Any) -> Path:
         path = tree.selected_path() if tree is not None else None
         if path is not None:
             return path if path.is_dir() else path.parent
-    return Path(app.workspace.root)
+    return None
 
 
 def _shown(app: Any, where: Path) -> str:

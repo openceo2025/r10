@@ -149,3 +149,30 @@ def test_if_the_judge_cannot_boil_it_down_the_words_are_kept_as_they_are(tmp_pat
     judge = Judge(Scripted(words=[]))
     note = knowledge.teach(judge, tmp_path, "ここは押しちゃだめ")
     assert note.text == "ここは押しちゃだめ"
+
+
+# --- ワークスペースの直下には置かない -----------------------------------------
+
+
+def test_the_workspace_root_is_not_a_place_to_remember_things(tmp_path: Path):
+    """根に置いた知識は、どこからも探されない場所に溜まる（実際に起きた）。"""
+    reason = knowledge.refusal(tmp_path, tmp_path)
+    assert reason and "直下には覚えられません" in reason
+
+
+def test_a_node_inside_the_tree_is_fine(tmp_path: Path):
+    node = tmp_path / "programs" / "勤怠管理"
+    node.mkdir(parents=True)
+    assert knowledge.refusal(tmp_path, node) is None
+    assert knowledge.refusal(tmp_path, tmp_path / "elements") is None
+
+
+def test_somewhere_else_under_the_workspace_is_refused(tmp_path: Path):
+    (tmp_path / "runs").mkdir()
+    reason = knowledge.refusal(tmp_path, tmp_path / "runs")
+    assert reason and "programs/ か elements/" in reason
+
+
+def test_outside_the_workspace_is_refused(tmp_path: Path):
+    reason = knowledge.refusal(tmp_path / "space", tmp_path / "elsewhere")
+    assert reason and "外には覚えられません" in reason
