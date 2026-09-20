@@ -16,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from r10.agent import knowledge
+from r10.agent.trail import Trail, now_line
 from r10.control import Aborted, Control
 from r10.engine import Runner, Status, flatten, load_scenario
 from r10.input import Hands
@@ -98,6 +100,11 @@ class Journal:
         write_run(self.folder, result)
 
 
+def _marked(scenario) -> bool:
+    """この実行要素に、判断の印（``judge:``）が付いているか。"""
+    return any(step.verb == "judge" for step in flatten(scenario))
+
+
 def _safe(text: str) -> str:
     keep = "".join(c for c in text if c.isalnum() or c in "ー_")
     return keep[:24] or "step"
@@ -110,7 +117,8 @@ class Session:
                  ask: Callable[[str, Any], Any] | None = None,
                  confirm: Callable[[str], bool] | None = None,
                  ocr: str | None = None, dry: bool = False,
-                 assume_yes: bool = False, shots: bool = True):
+                 assume_yes: bool = False, shots: bool = True,
+                 judge: Any | None = None, trail: "Trail | None" = None):
         self.workspace = workspace
         self.control = control or Control()
         self.ask = ask
@@ -124,6 +132,12 @@ class Session:
         self._eyes_by_engine: dict[str | None, Eyes] = {}
         self._hands: Hands | None = None
         self.journal: Journal | None = None
+        # パンくずと判定器。印の付いた手順が 1 つも無ければ、判定器は
+        # 作られない——**使わないなら要らない**（docs/DECISIONS.md D-042）。
+        self.trail = trail if trail is not None else Trail(workspace.root)
+        self._judge = judge
+        self._judge_tried = judge is not None
+        self._where: Path | None = None
 
     # -- 目と手は 1 度だけ用意する（OCR の読み込みが重いため） ---------------
 
@@ -152,6 +166,8 @@ class Session:
         self.journal = journal
         journal.write(f"run    {program.address} 開始"
                       + ("  （dry）" if self.dry else ""))
+        if not self.dry:
+            self.trail.add("run", f"{program.address} を始めた")
 
         machine = Interpreter(
             workspace=self.workspace,
@@ -198,6 +214,7 @@ class Session:
             steps_total=self.steps_total,
         )
         journal.close(result)
+        self._breadcrumb(result)
         return result
 
     def try_element(self, folder: Path,
@@ -251,6 +268,7 @@ class Session:
             steps_total=self.steps_total,
         )
         journal.close(result)
+        self._breadcrumb(result)
         return result
 
     # -- 走る前の点検 -------------------------------------------------------
@@ -302,6 +320,7 @@ class Session:
 
         problems: list[str] = []
         checked: set[str | None] = set()
+        wants_judge: list[str] = []
         for name, folder in elements:
             try:
                 scenario = load_scenario(folder / "element.yaml")
@@ -312,6 +331,9 @@ class Session:
                 if diagnostic.severity == "error":
                     problems.append(f"「{name}」{str(diagnostic).strip()}")
 
+            if _marked(scenario):
+                wants_judge.append(name)
+
             engine = scenario.options.get("ocr") or self.ocr
             if engine in checked:
                 continue
@@ -321,6 +343,18 @@ class Session:
             except ocr_module.OcrUnavailable as exc:
                 problems.append(ocr_module.explain_unavailable(
                     str(engine) if engine else None, str(exc), used_by=name))
+
+        # 判定器も OCR と同じ扱い。判断の印が付いた実行要素があるのに判定器が
+        # 立たないなら、**ログインを済ませてから止まる**のではなく、ここで言う。
+        if wants_judge and not self.dry:
+            from r10.judge import JudgeUnavailable
+
+            try:
+                self.judging()
+            except JudgeUnavailable as exc:
+                problems.append(
+                    f"「{wants_judge[0]}」は judge: で判定器に聞く手順を持っています\n"
+                    + str(exc))
         return problems
 
     def _refused(self, label: str, started: datetime, clock: float,
@@ -337,14 +371,65 @@ class Session:
             folder=journal.folder,
         )
         journal.close(result)
+        self._breadcrumb(result)
         return result
 
+    def _breadcrumb(self, result: RunResult) -> None:
+        """その日のパンくずに 1 行足す。
+
+        判定器には常にこれが渡る。**「さっきこれをやった」を忘れない**ため
+        だけにあり、実行の証拠（``runs/``）とは別物（D-045）。
+        """
+        if self.dry:
+            return
+        kind = {"ok": "done", "failed": "failed"}.get(result.status, "note")
+        head = (result.summary or "").strip().splitlines()
+        self.trail.add(kind, f"{result.program}: {head[0] if head else result.status}",
+                       status=result.status, took=round(result.took, 1),
+                       folder=str(result.folder) if result.folder else "")
+
     # -- 実行要素を 1 つ動かす ---------------------------------------------
+
+    # -- 判定器とパンくず ---------------------------------------------------
+
+    def judging(self, *, required: bool = True):
+        """判定器を 1 つだけ作って使い回す。
+
+        **要るまで作らない。** モデルの読み込みに 10 秒かかるので、印の
+        付いた手順が 1 つも無い実行を 10 秒待たせる理由がない。
+        """
+        if self._judge is None and not self._judge_tried:
+            self._judge_tried = True
+            from r10.judge import open_judge
+
+            log = self.journal.write if self.journal else None
+            self._judge = open_judge(log=log, record=self.trail.judged)
+        if self._judge is None and required:
+            from r10.judge import JudgeUnavailable
+
+            raise JudgeUnavailable("判定器が用意されていません")
+        return self._judge
+
+    def situation(self):
+        """判定器に毎回渡す周りの事情。
+
+        その日のパンくずと、いまいる節で教わったことを畳んで渡す。
+        「さっき日次処理を終えた」を知らない判定器は、同じことをもう一度
+        やれと言う（D-045）。
+        """
+        from r10.judge.prompt import Context as JudgeContext
+
+        learned: tuple[str, ...] = ()
+        if self._where is not None:
+            learned = knowledge.gather(self.workspace.root, self._where)
+        return JudgeContext(now=now_line(), trail=self.trail.lines(),
+                            knowledge=learned)
 
     def _run_element(self, call: Call) -> dict[str, Any]:
         assert self.journal is not None
         scenario = load_scenario(call.folder / "element.yaml")
         eyes, hands = self._eyes_and_hands(scenario.options.get("ocr"))
+        self._where = Path(call.folder)
 
         # 手順の数だけ枠を積む。これが無いと、実行要素が動いている間じゅう
         # 丸がまったく満ちない——1 本 80 秒かかることもあるのに、上位層の文が
@@ -369,6 +454,8 @@ class Session:
             log=self.journal.write,
             control=self.control,
             on_step=on_step,
+            judge=self.judging(required=False) if _marked(scenario) else None,
+            situation=self.situation,
         )
         self.control.enter(total)
         try:

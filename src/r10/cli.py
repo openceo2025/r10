@@ -146,6 +146,31 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if not usable_any:
         print("    → 使える OCR がありません。日本語では Windows OCR を推奨します")
 
+    # 判定器（SLM）。**使えなくても doctor は失敗にしない**——印を付けた
+    # 場所でしか呼ばれないので、使わない木なら要らない（D-042）。
+    print("  判定器（SLM）:")
+    from r10.judge.server import Server, find_exe, find_models
+
+    server = Server()
+    usable, detail = server.client().available()
+    print(f"    {'OK ' if usable else '－ '}{detail}")
+    if not usable:
+        exe = find_exe()
+        print(f"       llama-server : {exe or '見つかりません'}")
+        seeing = [m for m in find_models() if m.sees]
+        print("       モデル       : "
+              + (seeing[0].name if seeing else "目と耳を持つものが見つかりません"))
+        print("       → 判断の印（judge:）を使うときだけ要ります。"
+              "使うなら r10 judge で確かめてください")
+
+    try:
+        from r10 import audio
+
+        mic = audio.Microphone()
+        print(f"  マイク         : OK  {mic.available()[1]}")
+    except Exception as exc:
+        print(f"  マイク         : －  {exc}".splitlines()[0])
+
     try:
         from r10 import window as win
 
@@ -156,6 +181,44 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"  ウィンドウ     : NG  {exc}")
     return 0 if usable_any else 1
+
+
+# ---------------------------------------------------------------------------
+# judge
+# ---------------------------------------------------------------------------
+
+
+def cmd_judge(args: argparse.Namespace) -> int:
+    """判定器に 1 回だけ聞いてみる。**入れた直後に効く確かめ方**。
+
+        r10 judge "今日は日次処理をやる日ですか" やる やらない --look
+    """
+    from r10.judge import JudgeUnavailable, open_judge
+    from r10.judge.marks import to_png
+
+    try:
+        judge = open_judge(log=lambda m: print(f"  {m}"))
+    except JudgeUnavailable as exc:
+        print(exc)
+        return 1
+
+    images: list[bytes] = []
+    if args.look:
+        images.append(to_png(capture().image))
+        print("  いまの画面を見せます")
+
+    decision = judge.choose(args.question, args.choices, images=images,
+                            kind="r10 judge")
+    print()
+    if decision.ask:
+        print(f"  決められませんでした: {decision.reason}")
+        print(f"  人に聞くなら: {decision.question}")
+    else:
+        print(f"  選んだのは: 「{decision.choice}」")
+    print(f"  差 {decision.margin:.2f}　{decision.latency_ms} ms　{decision.model}")
+    for name, value in decision.scores.items():
+        print(f"      {value:+.2f}  {name}")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +356,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="環境を自己診断する")
     doctor.set_defaults(func=cmd_doctor)
+
+    judge = sub.add_parser("judge", help="判定器に 1 回聞いてみる")
+    judge.add_argument("question", help="決めたいこと")
+    judge.add_argument("choices", nargs="+", help="選択肢（2 つ以上）")
+    judge.add_argument("--look", action="store_true", help="いまの画面も見せる")
+    judge.set_defaults(func=cmd_judge)
 
     studio = sub.add_parser("studio", help="管理画面を開く")
     studio.add_argument("workspace", nargs="?", default=".",

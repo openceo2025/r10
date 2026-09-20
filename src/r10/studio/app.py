@@ -2,11 +2,14 @@
 
 タブは 5 枚:
 
-    業務      programs/ の木。上位層プログラム。どの階層でも実行できる
-    システム   elements/ の木。実行要素。全て共有され、あちこちから呼ばれる
+    プログラム  programs/ と elements/ の木を左右に並べる。組み立てる場所
     予定      日付が土日込みで連続で並ぶ表。その日に走るものが見える
+    きょう    常駐している r10 が今日やったこと。判断の根拠と承認待ちも
     要対応    止まったもの、参照先の無い呼び出し、使われていない部品
     履歴      実行の記録。1 件ずつ ChatGPT に丸ごと渡せる形で書き出せる
+
+閉じている間は常駐も止まる。r10 は人の PC を借りて動く道具で、画面が要る
+（docs/DECISIONS.md D-049）。
 
 木はフォルダそのものなので、細かい閲覧と編集は「エクスプローラーで開く」で
 Windows に投げる。専用エディタは、リンクが辿れることと画像部品が横に見える
@@ -25,6 +28,7 @@ from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 from typing import Any, Callable
 
+from r10.agent.trail import Trail
 from r10.control import Control
 from r10.session import RunResult, Session
 from r10.studio.editor import hide_editors, open_editor, reveal, show_editors
@@ -46,6 +50,7 @@ from r10.studio.history import RunRecord, last_run_of, load_records
 from r10.studio.overlay import Overlay
 from r10.studio.scan import ScanPanel
 from r10.studio.timer import INTERVAL_MS, describe_late, due_now
+from r10.studio.today import TodayView, teach_here
 
 BG = "#f4f5f7"
 CARD = "#ffffff"
@@ -885,6 +890,8 @@ class Workbench(tk.Frame):
                  font=("Meiryo UI", 17, "bold")).pack(side="left")
         tk.Label(head, text="　スキルを組み立てて、業務にする",
                  bg=BG, fg=SUB, font=UI_SMALL).pack(side="left")
+        button(head, "新しいスキルを作る", self.app.make_skill,
+               primary=True).pack(side="right")
 
         split = tk.Frame(self, bg=BG)
         split.pack(fill="both", expand=True, padx=20, pady=(0, 16))
@@ -1263,8 +1270,18 @@ class ReportWindow(tk.Toplevel):
 # ---------------------------------------------------------------------------
 
 
-TABS = [("プログラム", "work"), ("予定", "agenda"),
+TABS = [("プログラム", "work"), ("予定", "agenda"), ("きょう", "today"),
         ("要対応", "issues"), ("履歴", "history")]
+
+
+def _front_title() -> str:
+    """いま前面にある窓の題。録画の 1 手目にする。"""
+    try:
+        from r10 import window as win
+
+        return win.title_of(win.foreground_handle())
+    except Exception:
+        return ""
 
 
 def suggest_schedule(when: date) -> Schedule:
@@ -1388,7 +1405,22 @@ class Studio(tk.Tk):
         self.geometry("1240x820")
         self.configure(bg=BG)
 
-        self.overlay = Overlay(self, on_click=self.pause_run)
+        # 常駐の持ちもの。パンくずは 1 日 1 本、判定器は要るまで作らない。
+        self.trail = Trail(self.workspace.root)
+        self._judge: Any = None
+        self._judge_tried = False
+        self.judge_state = "判定器: まだ起こしていません"
+        self.mic_state = ""
+        self.mic: Any = None
+        self.resident: Any = None
+        self._talk_started = 0.0
+        self._watcher: Any = None
+        self._recorder: Any = None
+        self._recording: tuple[str, str] = ("", "")
+
+        self.overlay = Overlay(self, on_click=self.pause_run,
+                               on_press=self.talk_start,
+                               on_release=self.talk_stop)
         self.session: Session | None = None
         self.control: Control | None = None
         self._worker: threading.Thread | None = None
@@ -1438,6 +1470,7 @@ class Studio(tk.Tk):
         self.views = {
             "work": Workbench(self.body, self),
             "agenda": AgendaView(self.body, self),
+            "today": TodayView(self.body, self),
             "issues": IssuesView(self.body, self),
             "history": HistoryView(self.body, self),
         }
@@ -1445,6 +1478,9 @@ class Studio(tk.Tk):
         self.select_tab("work")
         self._badge()
         self.after(200, self._check_needs)
+        # 常駐。丸は出しっぱなしにして、**いつでも話しかけられる場所**を
+        # 1 つ作る（docs/DECISIONS.md D-049）。
+        self.after(400, self.start_resident)
 
     # -- 足りないもの -------------------------------------------------------
 
@@ -1498,6 +1534,10 @@ class Studio(tk.Tk):
         count = self.views["issues"].count()
         label = "要対応" + (f"   {count}" if count else "")
         self.nav["issues"].configure(text=f"  {label}")
+        # 承認待ちは**見えていないと溜まる**。タブの横で数える（D-046）。
+        waiting = self.views["today"].waiting()
+        self.nav["today"].configure(
+            text="  きょう" + (f"   {waiting}" if waiting else ""))
 
     # -- 定期実行 -----------------------------------------------------------
 
@@ -1552,6 +1592,7 @@ class Studio(tk.Tk):
         self.workspace.reload()
         self.views["work"].refresh()
         self.views["agenda"].refresh()
+        self.views["today"].refresh()
         self.views["issues"].refresh()
         self.views["history"].refresh()
         self._badge()
@@ -1598,9 +1639,16 @@ class Studio(tk.Tk):
             control=self.control,
             ask=self._ask,
             confirm=self._confirm,
+            # 判定器とパンくずは常駐のものをそのまま渡す。実行の中で下した
+            # 判断も、同じ 1 日の記録に並ぶ（D-045）。
+            judge=self.judging(wake=False),
+            trail=self.trail,
         )
+        from r10.studio.overlay import RUN
+
         self.overlay.set_level(0.0)
         self.overlay.set_paused(False)
+        self.overlay.set_mode(RUN)
         self.overlay.show()
         self.iconify()
         # エディタも引っ込める。脇に画像部品が原寸で並んでいるので、出したまま
@@ -1623,8 +1671,15 @@ class Studio(tk.Tk):
         self.after(0, lambda: self.overlay.set_level(value))
 
     def _finished(self, result: RunResult) -> None:
+        from r10.studio.overlay import IDLE
+
         self._close_pause_window()
-        self.overlay.hide()
+        # 丸は消さない。**常駐しているのだから、終わっても居る**。
+        # 消えると「もう話しかけられない」に見える（D-049）。
+        self.overlay.set_level(0.0)
+        self.overlay.set_mode(IDLE)
+        if self.resident is not None:
+            self.resident.to_root()
         show_editors(getattr(self, "_hidden_editors", []))
         self._hidden_editors = []
         self.session = None
@@ -1634,6 +1689,7 @@ class Studio(tk.Tk):
         self.runs.insert(0, RunRecord.of(result))
         self.views["history"].refresh()
         self.refresh_all()
+        self._refresh_today()
         Result(self, result)
 
     # -- 実行中に人へ聞く ---------------------------------------------------
@@ -1670,15 +1726,276 @@ class Studio(tk.Tk):
         return bool(self._on_main(lambda: messagebox.askokcancel(
             "確認", message, parent=self)))
 
+    # -- 常駐 ---------------------------------------------------------------
+
+    def start_resident(self) -> None:
+        """丸を出して待つ。**判定器はまだ起こさない。**
+
+        起こすのに 10 秒かかるので、開いた瞬間に 10 秒固まるのは割に合わない。
+        最初に話しかけられたとき、または判断の印に当たったときに起こす。
+        """
+        from r10.agent.resident import Resident
+        from r10.studio.overlay import IDLE
+
+        self.resident = Resident(
+            self.workspace, trail=self.trail, log=lambda m: None,
+            run=lambda program: self.after(0, lambda: self.start_run([program])),
+            speak=self.say)
+        self.overlay.set_mode(IDLE)
+        self.overlay.show()
+        self.trail.add("start", "管理画面を開きました")
+        self._refresh_today()
+
+    def judging(self, *, wake: bool = True):
+        """判定器を 1 つだけ作って使い回す。無ければ入れ方を画面に出す。"""
+        from r10.judge import JudgeUnavailable, open_judge
+
+        if self._judge is not None or not wake:
+            return self._judge
+        if self._judge_tried:
+            return None
+        self._judge_tried = True
+        self.judge_state = "判定器: 起こしています…"
+        self._refresh_today()
+        try:
+            self._judge = open_judge(record=self.trail.judged)
+        except JudgeUnavailable as exc:
+            self.judge_state = "判定器: 使えません"
+            self._refresh_today()
+            messagebox.showwarning("判定器を使えません", str(exc), parent=self)
+            return None
+        usable, detail = self._judge.available()
+        self.judge_state = f"判定器: {detail}"
+        if self.resident is not None:
+            self.resident.judge = self._judge
+        self._refresh_today()
+        return self._judge
+
+    def situation(self):
+        """判定器に渡す周りの事情。常駐側と同じものを使う。"""
+        if self.resident is not None:
+            return self.resident.context()
+        from r10.agent.trail import now_line
+        from r10.judge.prompt import Context as JudgeContext
+
+        return JudgeContext(now=now_line(), trail=self.trail.lines())
+
+    def say(self, text: str) -> None:
+        """人に言う。いまは画面に出すだけ（声は後で）。"""
+        self.deiconify()
+        self.lift()
+        messagebox.showinfo("r10", text, parent=self)
+
+    def _refresh_today(self) -> None:
+        view = self.views.get("today") if hasattr(self, "views") else None
+        if view is not None:
+            view.refresh()
+
+    # -- 押しボタン（プッシュトーク） ---------------------------------------
+
+    def talk_start(self) -> None:
+        """丸を押している間だけ録る。離したら判定器に渡す。"""
+        from r10.audio import Microphone, NoMicrophone
+        from r10.studio.overlay import LISTEN
+
+        if self.session is not None:
+            return  # 実行中は丸が止めるボタン
+        if self.mic is None:
+            try:
+                self.mic = Microphone()
+            except NoMicrophone as exc:
+                messagebox.showwarning("マイクを使えません", str(exc), parent=self)
+                return
+        try:
+            self.mic.start()
+        except Exception as exc:
+            messagebox.showwarning("マイクを使えません", str(exc), parent=self)
+            return
+        self._talk_started = datetime.now().timestamp()
+        self.mic_state = "聞いています…"
+        self.overlay.set_mode(LISTEN)
+        self._talk_fill()
+
+    def _talk_fill(self) -> None:
+        """押している間、丸を満たしていく。上限に当たったら自分で止める。"""
+        from r10.audio import MAX_SECONDS
+        from r10.studio.overlay import LISTEN
+
+        if self.overlay.mode != LISTEN:
+            return
+        held = datetime.now().timestamp() - self._talk_started
+        self.overlay.set_level(min(1.0, held / MAX_SECONDS))
+        if held >= MAX_SECONDS:
+            self.talk_stop()
+            return
+        self.after(100, self._talk_fill)
+
+    def talk_stop(self) -> None:
+        from r10.studio.overlay import IDLE
+
+        if self.mic is None or not self.mic.recording:
+            return
+        wav = self.mic.stop()
+        self.overlay.set_level(0.0)
+        self.overlay.set_mode(IDLE)
+        self.mic_state = ""
+        self._heard(wav)
+
+    def _heard(self, wav: bytes) -> None:
+        """録れた声を、常駐の頭に渡す。
+
+        **書き起こさずに音のまま渡す。** 短すぎる押し間違いだけ、判定器に
+        行く前に捨てる（1 秒未満は押し損ねだった、という実測）。
+        """
+        from r10.audio import seconds_of
+
+        if seconds_of(wav) < 0.4:
+            return
+        judge = self.judging()
+        if judge is None or self.resident is None:
+            return
+        self.trail.add("note", f"声で呼ばれました（{seconds_of(wav):.1f} 秒）")
+        self.mic_state = "考えています…"
+        self._refresh_today()
+        threading.Thread(target=self._decide, args=(wav,), daemon=True).start()
+
+    def _decide(self, wav: bytes) -> None:
+        """別スレッドで判定器に聞き、決まったら本体側で動く。"""
+        assert self.resident is not None
+        try:
+            act = self.resident.hear(wav)
+        except Exception as exc:  # 判定器が落ちても管理画面は落とさない
+            # except を抜けると exc は消える。lambda に持ち込まず、いま文にする。
+            message = f"{type(exc).__name__}: {exc}"
+            self.after(0, lambda: self._talk_failed(message))
+            return
+        self.after(0, lambda: self._act(act, wav))
+
+    def _talk_failed(self, message: str) -> None:
+        self.mic_state = ""
+        self.trail.add("failed", f"声を判断できませんでした: {message}")
+        self._refresh_today()
+        messagebox.showwarning("判断できません", message, parent=self)
+
+    def _act(self, act, wav: bytes) -> None:
+        assert self.resident is not None
+        self.mic_state = ""
+        self._refresh_today()
+        if act.kind == "ask":
+            answer = simpledialog.askstring("r10", act.question, parent=self)
+            if not answer:
+                self.trail.add("note", "返事がありませんでした")
+                self._refresh_today()
+                return
+            act = self.resident.answered(act, answer, wav=wav)
+        if act.kind == "teach":
+            teach_here(self)
+            return
+        if act.kind == "wait":
+            self.trail.add("note", "何もしないことにしました")
+            self._refresh_today()
+            return
+        self.resident.perform(act)
+        self._refresh_today()
+
+    # -- やってみせてもらう -------------------------------------------------
+
+    def make_skill(self) -> None:
+        """「新しいスキルを作る」の入口。作り方を 3 つ並べる。"""
+        from r10.studio.make import MakeDialog
+
+        MakeDialog(self)
+
+    def start_recording(self, name: str, want: str = "") -> None:
+        """人の操作を見て、手順にする。丸を押すと録り終わる。
+
+        管理画面は引っ込める。**録りたいのは業務の画面であって、r10 の画面
+        ではない。**
+        """
+        from r10.agent.record import Recorder, Watcher
+        from r10.screen import capture
+        from r10.studio.overlay import REC
+
+        if self.session is not None or self._watcher is not None:
+            return
+        from r10 import ocr as ocr_module
+        from r10.screen import Eyes
+
+        try:
+            eyes = Eyes(ocr_module.select(None))
+        except ocr_module.OcrUnavailable as exc:
+            messagebox.showwarning("OCR がありません", str(exc), parent=self)
+            return
+
+        self._recorder = Recorder(eyes)
+        self._recording = (name, want)
+        self._watcher = Watcher(self._recorder.add, capture=capture)
+        title = _front_title()
+        if title:
+            from r10.agent.record import Moment
+
+            self._recorder.add(Moment("window", 0.0, text=title))
+        self.trail.add("note", f"{name} の記録を始めました")
+        self.overlay.set_mode(REC)
+        self.overlay.show()
+        self._hidden_editors = hide_editors()
+        self.iconify()
+        self._watcher.start()
+
+    def stop_recording(self) -> None:
+        """録り終わる。絵を置いて、**提案として**積む。"""
+        from r10.studio.make import _propose
+        from r10.studio.overlay import IDLE
+
+        if self._watcher is None:
+            return
+        self._watcher.stop()
+        self._watcher = None
+        self.overlay.set_mode(IDLE)
+        show_editors(getattr(self, "_hidden_editors", []))
+        self._hidden_editors = []
+        self.deiconify()
+        self.lift()
+
+        name, want = self._recording
+        draft = self._recorder.draft()
+        self._recorder = None
+        if not draft.steps:
+            self.trail.add("note", f"{name} の記録には何も入りませんでした")
+            self._refresh_today()
+            messagebox.showinfo("何も録れませんでした",
+                                "丸を押す前に、操作をしてみてください。",
+                                parent=self)
+            return
+
+        # 絵は先に置く。提案の中身（YAML）はその絵を名前で指すので、承認
+        # したときに揃っていないと走らない。
+        folder = self.workspace.elements_root / name
+        draft.save(folder)
+        body = draft.yaml(f"録画.{name}", name)
+        _propose(self, name, want or name, body,
+                 f"記録　{len(draft.steps)} 手" +
+                 (f"　絵 {len(draft.pictures)} 枚" if draft.pictures else ""))
+        self.trail.add("note",
+                       f"{name} を {len(draft.steps)} 手で録りました"
+                       + (f"（{draft.unnamed} か所は名前を付けられませんでした）"
+                          if draft.unnamed else ""))
+        self._refresh_today()
+
     # -- 止める -------------------------------------------------------------
 
     def pause_run(self) -> None:
         """丸をクリックしたとき。止めて、管理画面を前に戻す。
 
+        録っている最中なら、止めるのは実行ではなく録画のほう。
+
         キーボードの割り込みは持たない。実行中は管理画面が引っ込んでいるので
         Tk のキーバインドは届かず、届かせるには system-wide のフックが要る。
         丸を押すだけで足りると触って分かったので、その複雑さは持ち込まない。
         """
+        if self._watcher is not None:
+            self.stop_recording()
+            return
         if self.control is None or not self.overlay.visible:
             return
         self.control.pause()

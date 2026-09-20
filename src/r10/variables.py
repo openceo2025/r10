@@ -165,9 +165,20 @@ def resolve(body: str, ctx: Context) -> str:
 
     if name.startswith("read."):
         key = name[len("read.") :]
-        if key not in ctx.reads:
-            raise VariableError(f"まだ read されていない値です: {key}")
-        return _render(ctx.reads[key], fmt, ctx)
+        if key in ctx.reads:
+            return _render(ctx.reads[key], fmt, ctx)
+        # ``read.今日の行.日`` — 1 行まるごと持っている値（judge の行や
+        # 表の 1 行）から、列を 1 つ取り出す。行を選ぶのと、その行の中の
+        # どこを押すかは別の話なので、指せる必要がある。
+        head, dot, column = key.partition(".")
+        if dot and isinstance(ctx.reads.get(head), dict):
+            row = ctx.reads[head]
+            if column not in row:
+                raise VariableError(
+                    f"{head} に列「{column}」がありません"
+                    f"（あるのは: {'、'.join(row) or 'なし'}）")
+            return _render(row[column], fmt, ctx)
+        raise VariableError(f"まだ read されていない値です: {key}")
 
     raise VariableError(f"解釈できない変数です: ${{{body}}}")
 

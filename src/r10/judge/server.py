@@ -1,0 +1,304 @@
+"""判定器を動かす場所を見つけ、要れば自分で立ち上げる。
+
+利用者に「まず llama-server をこの引数で起動してください」と毎朝打たせない。
+入っていれば見つけて、立ち上げて、健康になるまで待つ。**入っていなければ、
+黙って別のやり方に落ちずに、入れ方を出して止まる**（OCR と同じ立場、
+docs/DECISIONS.md D-041）。
+
+探す場所は決め打ちしない。環境変数 → よくある場所 → PATH の順。モデルも
+同じで、LM Studio が置いた場所をそのまま使う——すでに手元にあるものを使う
+のがいちばん早い、という利用者の指示による。
+
+**画像と音が要る。** 判定器は画面を見て、押しボタンを聞く。だから
+``mmproj``（目と耳の重み）を持たないモデルは候補にしない。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from r10.judge.backend import DEFAULT_URL, JudgeUnavailable, Llama
+
+ENV_URL = "R10_JUDGE_URL"
+ENV_MODEL = "R10_JUDGE_MODEL"
+ENV_LLAMA = "R10_LLAMA_DIR"
+ENV_OFF = "R10_JUDGE_OFF"
+
+EXE = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+LLAMA_DIRS = (r"C:\tools\llama.cpp", r"C:\tools\llama-cpp", "/usr/local/bin", "/opt/llama.cpp")
+MODEL_DIRS = (
+    Path.home() / ".cache" / "lm-studio" / "models",
+    Path.home() / ".lmstudio" / "models",
+    Path(r"C:\tools\models"),
+)
+# 12GB の VRAM に載り、目と耳の両方を持つものを先に見る。
+PREFERRED = ("gemma-4-e4b", "gemma-4-e2b", "gemma-3n-e4b", "gemma-4-12b", "gemma-3-12b")
+START_TIMEOUT = 180.0
+CONTEXT = 8192
+
+
+def settings_path() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".config")
+    return Path(base) / "r10" / "judge.json"
+
+
+@dataclass
+class Settings:
+    """この PC で判定器をどう動かすか。``judge.json`` に残す。"""
+
+    url: str = DEFAULT_URL
+    model: str = ""  # gguf の場所。空なら探す
+    mmproj: str = ""  # 目と耳の重み。空なら model の隣から探す
+    autostart: bool = True
+    layers: int = 99  # -ngl。GPU に載せる層
+    context: int = CONTEXT
+    passes: int = 2
+    margin: float = 0.7
+    extra: list[str] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "Settings":
+        path = path or settings_path()
+        found = cls()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        for key, value in raw.items():
+            if hasattr(found, key):
+                setattr(found, key, value)
+        found.url = os.environ.get(ENV_URL, found.url)
+        found.model = os.environ.get(ENV_MODEL, found.model)
+        return found
+
+    def save(self, path: Path | None = None) -> Path:
+        path = path or settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+        return path
+
+
+# ---------------------------------------------------------------------------
+# 探す
+# ---------------------------------------------------------------------------
+
+
+def find_exe() -> Path | None:
+    configured = os.environ.get(ENV_LLAMA)
+    roots = [configured] if configured else list(LLAMA_DIRS)
+    roots.append(str(Path(__file__).resolve().parents[4] / "tools" / "llama.cpp"))
+    for root in roots:
+        if not root:
+            continue
+        candidate = Path(root) / EXE
+        if candidate.exists():
+            return candidate
+    from shutil import which
+
+    found = which(EXE)
+    return Path(found) if found else None
+
+
+@dataclass(frozen=True)
+class Model:
+    """目と耳を持つモデル 1 つ。"""
+
+    path: Path
+    mmproj: Path | None
+
+    @property
+    def name(self) -> str:
+        return self.path.stem
+
+    @property
+    def sees(self) -> bool:
+        return self.mmproj is not None
+
+
+def find_models(dirs=MODEL_DIRS) -> list[Model]:
+    """置いてある gguf のうち、目と耳を持つものを好みの順に並べる。"""
+    out: list[Model] = []
+    for root in dirs:
+        root = Path(root)
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*.gguf")):
+            name = path.name.lower()
+            if name.startswith("mmproj"):
+                continue
+            out.append(Model(path, mmproj_for(path)))
+    out.sort(key=_rank)
+    return out
+
+
+def mmproj_for(model: Path) -> Path | None:
+    """同じフォルダの ``mmproj*.gguf``。LM Studio はここに置く。"""
+    found = sorted(model.parent.glob("mmproj*.gguf"))
+    return found[0] if found else None
+
+
+def _rank(model: Model) -> tuple:
+    name = model.path.name.lower()
+    for index, wanted in enumerate(PREFERRED):
+        if wanted in name:
+            return (0 if model.sees else 1, index, name)
+    return (0 if model.sees else 1, len(PREFERRED), name)
+
+
+def pick_model(settings: Settings) -> Model | None:
+    if settings.model:
+        path = Path(settings.model)
+        if path.exists():
+            mmproj = Path(settings.mmproj) if settings.mmproj else mmproj_for(path)
+            return Model(path, mmproj if mmproj and mmproj.exists() else None)
+        return None
+    seeing = [m for m in find_models() if m.sees]
+    return seeing[0] if seeing else None
+
+
+# ---------------------------------------------------------------------------
+# 立ち上げる
+# ---------------------------------------------------------------------------
+
+
+class Server:
+    """``llama-server`` を 1 つ抱える。すでに動いていれば何もしない。"""
+
+    def __init__(self, settings: Settings | None = None):
+        self.settings = settings or Settings.load()
+        self.process: subprocess.Popen | None = None
+        self.model: Model | None = None
+        self.log_path: Path | None = None
+
+    def client(self) -> Llama:
+        return Llama(self.settings.url, model="")
+
+    def alive(self) -> bool:
+        usable, _ = self.client().available()
+        return usable
+
+    def ensure(self, *, timeout: float = START_TIMEOUT,
+               log=None) -> Llama:
+        """動いている判定器を返す。要れば立ち上げて、待つ。"""
+        say = log or (lambda _m: None)
+        client = self.client()
+        usable, detail = client.available()
+        if usable:
+            return client
+        if os.environ.get(ENV_OFF):
+            raise JudgeUnavailable(f"{ENV_OFF} が立っているので判定器は使いません")
+        if not self.settings.autostart:
+            raise JudgeUnavailable(explain(detail, self))
+        self.start(log=say)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            usable, detail = client.available()
+            if usable:
+                say(f"judge  用意できました: {detail}")
+                return client
+            if self.process is not None and self.process.poll() is not None:
+                raise JudgeUnavailable(explain(self.tail(), self))
+            time.sleep(1.0)
+        raise JudgeUnavailable(
+            f"判定器が {int(timeout)} 秒たっても応答しません。\n{self.tail()}")
+
+    def start(self, *, log=None) -> None:
+        say = log or (lambda _m: None)
+        exe = find_exe()
+        if exe is None:
+            raise JudgeUnavailable(explain("llama-server が見つかりません", self))
+        model = pick_model(self.settings)
+        if model is None:
+            raise JudgeUnavailable(explain("使えるモデルが見つかりません", self))
+        self.model = model
+
+        port = self.settings.url.rsplit(":", 1)[-1].strip("/")
+        command = [str(exe), "-m", str(model.path),
+                   "-ngl", str(self.settings.layers),
+                   "-c", str(self.settings.context),
+                   "--port", port, "--host", "127.0.0.1"]
+        if model.mmproj is not None:
+            command += ["--mmproj", str(model.mmproj)]
+        command += [str(item) for item in self.settings.extra]
+
+        folder = Path(os.environ.get("TEMP") or Path.home()) / "r10"
+        folder.mkdir(parents=True, exist_ok=True)
+        self.log_path = folder / "llama-server.log"
+        say(f"judge  {model.name} を立ち上げます（{exe}）")
+        handle = open(self.log_path, "w", encoding="utf-8", errors="replace")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.process = subprocess.Popen(command, stdout=handle, stderr=handle,
+                                        creationflags=flags)
+
+    def stop(self) -> None:
+        if self.process is None:
+            return
+        try:
+            self.process.terminate()
+            self.process.wait(timeout=10)
+        except Exception:  # pragma: no cover - 落とせなければ放っておく
+            pass
+        self.process = None
+
+    def tail(self, lines: int = 12) -> str:
+        if self.log_path is None or not self.log_path.exists():
+            return ""
+        try:
+            text = self.log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        return "\n".join(text.splitlines()[-lines:])
+
+
+# ---------------------------------------------------------------------------
+# 使えないときの直し方
+# ---------------------------------------------------------------------------
+
+
+def explain(detail: str, server: "Server | None" = None) -> str:
+    """次に打つものまで書いた文にする。"""
+    settings = server.settings if server else Settings.load()
+    lines = ["判定器（SLM）を使えません", f"  理由: {detail}", ""]
+
+    exe = find_exe()
+    if exe is None:
+        lines += [
+            "  ■ llama.cpp を入れてください（CUDA 版の zip を展開するだけです）:",
+            "    https://github.com/ggml-org/llama.cpp/releases",
+            r"    展開先を C:\tools\llama.cpp にすると、r10 が自分で見つけます",
+            f"    別の場所なら {ENV_LLAMA} にそのフォルダを入れてください",
+            "",
+        ]
+    else:
+        lines += [f"  llama-server: {exe}", ""]
+
+    models = [m for m in find_models() if m.sees]
+    if not models:
+        lines += [
+            "  ■ 目と耳を持つモデル（gguf ＋ mmproj）が見つかりません。",
+            "    LM Studio で gemma-4-E4B-it を入れると、ここから見つかります:",
+            f"    {MODEL_DIRS[0]}",
+            f"    別の場所なら {ENV_MODEL} に gguf の場所を入れてください",
+            "",
+        ]
+    else:
+        lines += ["  使えるモデル:"] + [f"    {m.name}" for m in models[:5]] + [""]
+
+    lines += [
+        "  ■ 自分で立ち上げるなら:",
+        f"    llama-server -m <model.gguf> --mmproj <mmproj.gguf> "
+        f"-ngl 99 -c {settings.context} --port {settings.url.rsplit(':', 1)[-1]}",
+        "",
+        f"  設定は {settings_path()} にあります（autostart を false にすると",
+        "  r10 は自分で立ち上げません）。",
+    ]
+    if server is not None and server.tail():
+        lines += ["", "  直前のログ:", *(f"    {line}" for line in server.tail().splitlines())]
+    return "\n".join(lines)

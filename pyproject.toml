@@ -30,6 +30,9 @@ ocr-windows = ["winsdk>=1.0.0b10; sys_platform=='win32'"]
 # numpy / opencv / PyYAML を古い版に**固定**し、GUI 用の flet なども入れるので
 # 使わない（D-041）。lxml は ndl_parser が要る（抜けていた）。
 ocr-ndl = ["onnxruntime>=1.20", "opencv-python-headless>=4.9", "numpy>=1.26", "networkx>=3.0", "tqdm>=4.60", "PyYAML>=6.0", "lxml>=5.0"]
+# 押しボタン（プッシュトーク）。**入れなくても録れる**——Windows 標準の MCI を
+# 使う道が r10.audio にある。入れると 16bit で素直に録れるだけ（D-048）。
+voice = ["sounddevice>=0.4", "numpy>=1.26"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

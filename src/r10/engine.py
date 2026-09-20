@@ -32,7 +32,7 @@ from r10.variables import Context, VariableError, expand, expand_deep
 VERBS = (
     "launch", "window", "click", "click_near", "click_cell", "type", "paste",
     "key", "wait", "wait_gone", "scroll", "scroll_until", "read", "verify",
-    "confirm", "sleep", "uses", "image",
+    "confirm", "sleep", "uses", "image", "judge",
 )
 MODIFIERS = (
     "say", "timeout", "retry", "optional", "in_section", "until",
@@ -55,6 +55,12 @@ CELL_KEYS = (
 # `read` with `rows: true` returns the whole table instead of one cell.  It is a
 # different shape with different keys, so it is checked separately.
 TABLE_KEYS = ("rows", "in_table", "columns", "where", "expect", "in_section", "until")
+# `judge` は**印を付けた判断の場所**。ここだけで SLM が呼ばれる（D-042）。
+JUDGE_KEYS = ("question", "choices", "rows", "in_section", "until", "look",
+              "ask", "margin")
+ROWS_KEYS = ("in_table", "columns", "where", "in_section", "until")
+# 人が確かめられる数に抑える。これを超える表は where で絞ってもらう。
+MAX_MARKS = 20
 DEFAULT_TIMEOUT = 10.0
 POLL_INTERVAL = 0.4
 
@@ -423,6 +429,51 @@ def _check_table(spec: dict[str, Any], where: str, out: list[Diagnostic]) -> Non
             ))
 
 
+def _check_judge(spec: Any, where: str, out: list[Diagnostic]) -> None:
+    """``judge:`` の書き方を見る。**選ばせるものが無い judge は書き損じ。**"""
+    if not isinstance(spec, dict):
+        out.append(Diagnostic(
+            "error", "judge は {question:, choices: […]} か {question:, rows: {…}} です",
+            where))
+        return
+    unknown = set(spec) - set(JUDGE_KEYS)
+    if unknown:
+        out.append(Diagnostic("error", f"不明なキー: {', '.join(sorted(unknown))}", where))
+    if not str(spec.get("question") or "").strip():
+        out.append(Diagnostic(
+            "error", "question がありません。何を決めたいのかを日本語で書いてください",
+            where))
+
+    has_choices = isinstance(spec.get("choices"), list) and spec["choices"]
+    rows = spec.get("rows")
+    if has_choices and rows:
+        out.append(Diagnostic(
+            "error", "choices と rows は同時に書けません。どちらか 1 つです", where))
+    elif has_choices:
+        if len(spec["choices"]) < 2:
+            out.append(Diagnostic(
+                "error", "choices は 2 つ以上必要です（1 つなら判断ではありません）",
+                where))
+        if len(spec["choices"]) > MAX_MARKS:
+            out.append(Diagnostic(
+                "error", f"choices が多すぎます（{MAX_MARKS} 個まで）", where))
+    elif rows:
+        if not isinstance(rows, dict):
+            out.append(Diagnostic("error", "rows は {in_table: 見出し} です", where))
+        else:
+            bad = set(rows) - set(ROWS_KEYS)
+            if bad:
+                out.append(Diagnostic(
+                    "error", f"rows の不明なキー: {', '.join(sorted(bad))}", where))
+            if not str(rows.get("in_table") or "").strip():
+                out.append(Diagnostic(
+                    "error", "rows に in_table がありません（表の列見出しを 1 つ）",
+                    where))
+    else:
+        out.append(Diagnostic(
+            "error", "choices か rows のどちらかが要ります", where))
+
+
 def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Diagnostic]:
     out: list[Diagnostic] = []
     items = list(steps if steps is not None else scenario.steps)
@@ -505,6 +556,13 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
                     where))
             else:
                 _check_part(name, where, out, folder)
+        elif step.verb == "judge":
+            if not isinstance(step.argument, dict) or not step.argument:
+                out.append(Diagnostic(
+                    "error", "judge は {名前: 判断の指定} が必要です", where))
+            else:
+                for name, spec in step.argument.items():
+                    _check_judge(spec, f"{where} / judge.{name}", out)
         elif step.verb == "verify":
             if not isinstance(step.argument, (dict, str, list)):
                 out.append(Diagnostic("error", "verify の書き方が不正です", where))
@@ -526,7 +584,7 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
     produced = {
         name
         for step in items
-        if step.verb == "read" and isinstance(step.argument, dict)
+        if step.verb in ("read", "judge") and isinstance(step.argument, dict)
         for name in step.argument
     }
     for name in scenario.outputs:
@@ -601,6 +659,31 @@ def _offset(value: Any) -> tuple[int, int]:
         raise ScenarioError(f"offset は数字 2 つです: {value!r}") from None
 
 
+def _short(value: Any, limit: int = 60) -> str:
+    """判定器と記録に渡す短い形。長い一覧を丸ごと渡さないための刈り込み。"""
+    if isinstance(value, dict):
+        text = "、".join(f"{k}={v}" for k, v in value.items() if v != "")
+    elif isinstance(value, list):
+        text = f"（{len(value)} 行）"
+    else:
+        text = "" if value is None else str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _row_note(entry: Any, columns: Sequence[str] | None) -> str:
+    cells = getattr(entry, "cells", {}) or {}
+    if columns:
+        return "、".join(f"{c}={cells.get(str(c), '')}" for c in columns)
+    return "、".join(f"{k}={v}" for k, v in cells.items() if v)
+
+
+def _row_value(entry: Any, columns: Sequence[str] | None) -> dict[str, str]:
+    cells = dict(getattr(entry, "cells", {}) or {})
+    if columns:
+        return {str(c): cells.get(str(c), "") for c in columns}
+    return cells
+
+
 def _row_anchor(value: Any) -> tuple[Any, Any]:
     """``in_row`` is either the text, or {text, column} to pin it to a column."""
     if isinstance(value, dict):
@@ -636,6 +719,8 @@ class Runner:
         now: "datetime | None" = None,
         control: "Any | None" = None,
         on_step: "Callable[[StepOutcome], None] | None" = None,
+        judge: "Any | None" = None,
+        situation: "Callable[[], Any] | None" = None,
     ) -> None:
         self.eyes = eyes
         self.hands = hands
@@ -656,6 +741,10 @@ class Runner:
         # 手順の切れ目で止まるのはこれ。
         self.control = control
         self.on_step = on_step
+        # 判定器。**印の付いた手順（judge:）でしか触らない。** 無いまま印の
+        # ある手順に来たら、黙って進まずに止まる（D-042）。
+        self.judge = judge
+        self.situation = situation
         # 狙っている窓。手を出す前に毎回これが前面にあるか確かめる。
         self.window_handle: int | None = None
         self.window_title: str = ""
@@ -1342,6 +1431,184 @@ class Runner:
             for k, v in got.items()
         )
 
+    # -- 判断（印を付けた場所だけ） -----------------------------------------
+
+    def _do_judge(self, step: Step) -> str:
+        """``judge:`` — ここだけで SLM に聞く。
+
+        返ってくるのは選択肢のどれか 1 つで、それは ``read`` と同じ入れ物に
+        入る。**選ぶのは判定器、動くのは r10** なので、選ばれた行を押すのは
+        このあとの ``click_cell`` の仕事（docs/DECISIONS.md D-042）。
+        """
+        if self.judge is None:
+            if self.dry:
+                names = "、".join(step.argument)
+                return f"（判定器が無いので未判断: {names}）"
+            raise StepFailure(self._no_judge(step), reason="no_judge")
+
+        got: dict[str, Any] = {}
+        for name, spec in step.argument.items():
+            got[name] = self._judge_one(step, name, dict(spec))
+        self.reads.update(got)
+        self.ctx.reads.update(got)
+        return "、".join(f"{k}=「{_short(v)}」" for k, v in got.items())
+
+    def _no_judge(self, step: Step) -> str:
+        from r10.judge.server import explain
+
+        return (f"✗ {step.label}: この手順は判定器（SLM）に聞く印が付いていますが、"
+                "判定器がありません\n" + explain("この実行では用意されていません"))
+
+    def _judge_one(self, step: Step, name: str, spec: dict[str, Any]) -> Any:
+        spec = expand_deep(spec, self.ctx)
+        question = str(spec.get("question") or name)
+        margin = spec.get("margin")
+        allow_ask = spec.get("ask", True) is not False
+
+        if spec.get("rows"):
+            choices, payloads, images = self._judge_rows(step, name, spec)
+        else:
+            choices = [str(c) for c in spec["choices"]]
+            payloads = list(choices)
+            images = self._judge_picture(step, spec)
+
+        if len(choices) == 1:
+            # **決められる場所でモデルを呼ばない。** where で 1 行に絞れたなら
+            # それが答で、判定器に聞く余地はない。聞けば、聞いただけ遅くなり、
+            # 外す目まで増える（D-042）。
+            self.log(f"judge  {step.label} {name}: 候補が 1 つなので"
+                     f"そのまま使いました（{_short(choices[0])}）")
+            return payloads[0]
+
+        decision = self.judge.choose(
+            question, choices, context=self._situation(step, name),
+            images=images, allow_ask=allow_ask,
+            margin=float(margin) if margin is not None else None,
+            kind=f"{step.say or name}")
+        if decision.ask:
+            decision = self._ask_the_human(step, name, question, choices,
+                                           images, decision)
+        self.log(f"judge  {step.label} {name}: {decision.reason}")
+        return payloads[decision.index] if decision.index >= 0 else ""
+
+    def _judge_picture(self, step: Step, spec: dict[str, Any]) -> list[bytes]:
+        """判断のときに見せる画面。``look: false`` で外せる。
+
+        既定で見せるのは、判断の印が付くのは**画面を見ないと決まらない場所**
+        だから。文字だけで決まるなら、そもそも判定器は要らない。
+        """
+        if spec.get("look") is False:
+            return []
+        from r10.judge.marks import to_png
+
+        frame = self._frame(step)
+        return [to_png(frame.image)] if frame.image is not None else []
+
+    def _judge_rows(self, step: Step, name: str,
+                    spec: dict[str, Any]) -> tuple[list[str], list[Any], list[bytes]]:
+        """表の行に印を付けて選ばせる（Set-of-Mark）。
+
+        行の切り出しは r10 の表読みをそのまま使う。だから**判定器が選んだ行
+        を、r10 が同じ座標で押せる**。座標を言わせない理由がこれ（D-043）。
+        """
+        from r10.judge import ALPHABET, paint, rows_as_marks, to_png
+
+        rows = dict(spec["rows"])
+        screen = self._look()
+        region = self._scope(step, screen,
+                             rows.get("in_section") or spec.get("in_section"),
+                             rows.get("until") or spec.get("until"))
+        found = layout.table(screen, in_table=rows["in_table"], region=region)
+        if not found.ok:
+            detail = found.detail or MatchResult(found.status, str(rows["in_table"]))
+            raise StepFailure(
+                describe(step, f"judge.{name}（表 {rows['in_table']!r}）", detail, region),
+                reason=found.status.value)
+
+        entries = [row for row in found.rows if not row.blank]
+        condition = {k: str(v) for k, v in (rows.get("where") or {}).items()}
+        if condition:
+            entries = [e for e in entries
+                       if all(e.cells.get(k) == v for k, v in condition.items())]
+        if not entries:
+            raise StepFailure(
+                f"✗ {step.label}: judge.{name} に選ばせる行がありません\n"
+                + layout.explain_table(screen, rows["in_table"], region),
+                reason=MatchStatus.NOT_FOUND.value)
+        if len(entries) > MAX_MARKS:
+            raise StepFailure(
+                f"✗ {step.label}: judge.{name} の候補が {len(entries)} 行あります"
+                f"（{MAX_MARKS} 行まで）\n"
+                "  対処: rows.where で絞るか、in_section で表を狭めてください。"
+                "人が確かめられない数の選択肢は、判定器にも選ばせません",
+                reason=MatchStatus.AMBIGUOUS.value)
+
+        wanted = rows.get("columns")
+        # 名前を `describe` にしない。**この関数はモジュールの describe() を
+        # 上で呼んでいる**ので、同じ名前で束ねると表を掴めなかったときに
+        # UnboundLocalError になる（pyflakes が見つけた）。
+        note_of = (lambda e: _row_note(e, wanted)) if wanted else None
+        values = [_row_value(entry, wanted) for entry in entries]
+
+        frame = self.eyes.capturer(region)
+        if frame.image is None:  # 画素の無い実行（--replay）
+            marks = rows_as_marks(entries, ALPHABET, describe=note_of)
+            return [m.note for m in marks], values, []
+
+        # 枠は**表の中身に沿わせる**。見出し行まで含めて幅を取るのは、
+        # 右端の列が空のとき、データ行だけ見ると枠が足りなくなるため。
+        left = min([e.row.x0 for e in entries]
+                   + ([found.header.x0] if found.header else []))
+        right = max([e.row.x1 for e in entries]
+                    + ([found.header.x1] if found.header else []))
+        marks = rows_as_marks(entries, ALPHABET, left=left, right=right,
+                              describe=note_of)
+        marked = paint(frame.image, marks, origin=frame.origin)
+        return [m.note for m in marks], values, [to_png(marked)]
+
+    def _situation(self, step: Step, name: str):
+        """判定器に渡す周りの事情。パンくずと教わったことは外から来る。"""
+        import dataclasses
+
+        from r10.judge.prompt import Context as JudgeContext
+
+        base = self.situation() if self.situation else JudgeContext()
+        variables = {str(k): str(v) for k, v in self.ctx.inputs.items()}
+        for key, value in self.reads.items():
+            variables[str(key)] = _short(value)
+        where = base.where or (str(self.source.parent.name) if self.source else "")
+        return dataclasses.replace(
+            base, where=f"{where} / {step.say or name}".strip(" /"),
+            variables={**base.variables, **variables})
+
+    def _ask_the_human(self, step: Step, name: str, question: str,
+                       choices: list[str], images: list[bytes], decision):
+        """判定器が決められなかった。人に聞いて、その返事ごともう一度聞く。
+
+        返事をそのまま答にしないのは、人が「半休で」と言ったとき、その言葉が
+        どの選択肢に当たるかを決めるのは、やはり画面を見ている側だから。
+        **人の言葉は文脈として渡し、選ぶのは同じ道を通す。**
+        """
+        import dataclasses
+
+        if self.ask is None:
+            raise StepFailure(
+                f"✗ {step.label}: judge.{name} を決められず、聞く相手もいません\n"
+                f"  聞きたかったこと: {decision.question or question}\n"
+                "  候補と点数:\n"
+                + "\n".join(f"      {v:+.2f}  {k}" for k, v in decision.scores.items())
+                + "\n  対処: 選択肢を分けるか、この画面のことを教えてください（教える）",
+                reason="undecided")
+        answer = str(self.ask(decision.question or question) or "").strip()
+        self.log(f"ask    {decision.question or question} → 「{answer}」")
+        situation = self._situation(step, name)
+        situation = dataclasses.replace(
+            situation, note=f"利用者に「{decision.question or question}」と聞いたところ、"
+                            f"「{answer}」と答えた。これに従うこと。")
+        return self.judge.choose(question, choices, context=situation,
+                                 images=images, allow_ask=False,
+                                 kind=f"{step.say or name}（返事のあと）")
+
     def _do_verify(self, step: Step) -> str:
         argument = step.argument
         if isinstance(argument, (str, list)):
@@ -1554,6 +1821,8 @@ class Runner:
             return Status.OK, self._wait_for(step, step.argument, gone=gone)
         if verb == "read":
             return Status.OK, self._do_read(step)
+        if verb == "judge":
+            return Status.OK, self._do_judge(step)
         if verb == "verify":
             if self.dry:
                 # Nothing has been clicked, so the screen never advanced to the
