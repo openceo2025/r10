@@ -1,18 +1,25 @@
 """画面の隅の丸。r10 がそこに居ることと、いま何をしているかを示す。
 
-3 つの顔を持つ。
+顔は 6 つ。
 
-``run``     実行中。円の中に水が溜まるように下から満ちる。押すと止まる
-``idle``    常駐して待っている。マイクの形。**押している間だけ声を聞く**
-``listen``  いま聞いている。赤い輪
-``record``  やってみせてもらっている。赤い丸。押すと録り終わる
+``idle``     待機。青。**丸が 2 つ並ぶ**——🎤 は押している間だけ聞き、
+             📷 は押すと画面を 1 枚撮る
+``waiting``  回答待ち。琥珀。並びは待機と同じ
+``listen``   いま聞いている。赤い丸 1 つ
+``count``    「押すべきところは？」の 3・2・1。赤い丸に数字
+``run``      実行中。水が下から満ちる。押すと止まる
+``record``   やってみせてもらっている。赤い丸。押すと録り終わる
 
-録画ソフトの Rec マークと同じ役目で、いちばんの目的は**人がうっかり触らない
-ようにすること**。だから文字は出さない（シナリオの語がここに出ると、r10 自身の
-OCR がそれを拾ってしまう）。
+丸を 2 つにしたのは、46px の中にボタンを 2 つ入れられなかったから。待機と
+回答待ちのときだけ横に伸び、それ以外は丸 1 つに戻る。
 
-常駐しても出しっぱなしにするのは利用者の指示。**いつでも話しかけられる場所が
-1 つある**ことが、常駐の実体になる（docs/DECISIONS.md D-049）。
+**文字は出さない。** シナリオの語がここに出ると、r10 自身の OCR がそれを
+拾ってしまう。数字の 1 文字だけは例外にした——業務の語ではないので誤読の
+種にならない。
+
+いちばんの目的は、録画ソフトの Rec マークと同じく**人がうっかり触らない
+ようにすること**。そして常駐する以上、**いつでも話しかけられる場所が 1 つ
+ある**ことが常駐の実体になる（docs/DECISIONS.md D-049）。
 
 キーボードの割り込みは持たない: 実行中は管理画面が引っ込むので Tk のキー
 バインドは届かず、届かせるには system-wide のフックが要る。丸を押すだけで
@@ -27,18 +34,30 @@ from typing import Callable
 
 KEY_COLOUR = "#ff00fe"  # 透過色。これで丸く見せる
 SIZE = 46
+GAP = 6
+WIDE = SIZE * 2 + GAP
+
 RING_RUN = "#1aa24a"
 RING_PAUSED = "#8a8f98"
+RING_IDLE = "#1f6feb"  # 待っている
+RING_WAIT = "#bf8700"  # 人の返事を待っている
+RING_LISTEN = "#d1242f"  # 聞いている・数えている・録っている
 WATER_RUN = "#2ec46a"
 WATER_PAUSED = "#b9bec6"
+WATER_LISTEN = "#ffd8d8"
 FACE = "#ffffff"
-RING_IDLE = "#1f6feb"  # 待っている
-RING_LISTEN = "#d1242f"  # 聞いている
-MIC = "#3d444d"
+GLYPH = "#3d444d"
 
-RUN, IDLE, LISTEN, REC = "run", "idle", "listen", "record"
+RUN, IDLE, WAITING, LISTEN, COUNT, REC = (
+    "run", "idle", "waiting", "listen", "count", "record")
+# 丸が 2 つ並ぶ顔。ここだけ 🎤 と 📷 を押し分ける。
+TWO = (IDLE, WAITING)
 # 押すと止まる顔。押している間だけ聞く顔と分けてある。
 CLICK_TO_STOP = (RUN, REC)
+MIC, CAMERA = "mic", "camera"
+
+RING_OF = {IDLE: RING_IDLE, WAITING: RING_WAIT, LISTEN: RING_LISTEN,
+           COUNT: RING_LISTEN, REC: RING_LISTEN}
 
 
 def water_polygon(cx: float, cy: float, r: float, level: float,
@@ -69,20 +88,27 @@ def water_polygon(cx: float, cy: float, r: float, level: float,
 class Overlay:
     def __init__(self, root: tk.Misc, on_click: Callable[[], None] | None = None,
                  on_press: Callable[[], None] | None = None,
-                 on_release: Callable[[], None] | None = None):
+                 on_release: Callable[[], None] | None = None,
+                 on_camera: Callable[[], None] | None = None):
         self.root = root
-        self.on_click = on_click
-        # 押しボタン（プッシュトーク）。待っているときだけ効く。
-        self.on_press = on_press
-        self.on_release = on_release
+        self.on_click = on_click  # 実行中・録画中に押された（止める）
+        self.on_press = on_press  # 🎤 を押した
+        self.on_release = on_release  # 🎤 を離した
+        self.on_camera = on_camera  # 📷 を押した
         self.win: tk.Toplevel | None = None
         self.canvas: tk.Canvas | None = None
         self.level = 0.0
         self.paused = False
-        self.mode = RUN
+        self.mode = IDLE
+        self.count = 0
         self.slot = 0  # 0=右上 1=右下
+        self._on: str = ""  # いま押さえているボタン
 
     # -- 表示 ---------------------------------------------------------------
+
+    @property
+    def width(self) -> int:
+        return WIDE if self.mode in TWO else SIZE
 
     def show(self) -> None:
         if self.win is not None:
@@ -95,11 +121,11 @@ class Overlay:
         except tk.TclError:
             pass
         win.configure(bg=KEY_COLOUR)
-        canvas = tk.Canvas(win, width=SIZE, height=SIZE, bg=KEY_COLOUR,
+        canvas = tk.Canvas(win, width=WIDE, height=SIZE, bg=KEY_COLOUR,
                            highlightthickness=0, cursor="hand2")
         canvas.pack()
-        canvas.bind("<ButtonPress-1>", lambda _e: self._pressed())
-        canvas.bind("<ButtonRelease-1>", lambda _e: self._released())
+        canvas.bind("<ButtonPress-1>", self._pressed)
+        canvas.bind("<ButtonRelease-1>", self._released)
         self.win, self.canvas = win, canvas
         self.place()
         self.draw()
@@ -120,9 +146,9 @@ class Overlay:
         width = self.root.winfo_screenwidth()
         height = self.root.winfo_screenheight()
         margin = 20
-        x = width - SIZE - margin
+        x = width - self.width - margin
         y = margin if self.slot == 0 else height - SIZE - margin - 56
-        self.win.geometry(f"{SIZE}x{SIZE}+{x}+{y}")
+        self.win.geometry(f"{self.width}x{SIZE}+{x}+{y}")
 
     def rect(self) -> tuple[int, int, int, int] | None:
         """自分の占める矩形。OCR と画像照合から除外するために使う。"""
@@ -130,7 +156,7 @@ class Overlay:
             return None
         self.win.update_idletasks()
         x, y = self.win.winfo_x(), self.win.winfo_y()
-        return (x, y, x + SIZE, y + SIZE)
+        return (x, y, x + self.width, y + SIZE)
 
     def toggle_slot(self) -> None:
         """操作対象が真下に来たときに反対側へ逃がす。
@@ -150,48 +176,69 @@ class Overlay:
         canvas.delete("all")
         r = SIZE / 2 - 3
         c = SIZE / 2
-        canvas.create_oval(c - r, c - r, c + r, c + r, fill=FACE, outline="")
 
-        if self.mode == REC:
+        if self.mode in TWO:
+            ring = RING_OF[self.mode]
+            self._face(canvas, c, c, r, ring)
+            self._mic(canvas, c, c)
+            right = SIZE + GAP + c
+            self._face(canvas, right, c, r, ring)
+            self._camera(canvas, right, c)
+            return
+
+        if self.mode == RUN:
+            ring = RING_PAUSED if self.paused else RING_RUN
+            water = WATER_PAUSED if self.paused else WATER_RUN
+        else:
+            ring = RING_OF.get(self.mode, RING_RUN)
+            water = WATER_LISTEN
+        self._face(canvas, c, c, r, ring, level=self.level, water=water)
+
+        if self.mode == COUNT:
+            canvas.create_text(c, c, text=str(self.count), fill=RING_LISTEN,
+                               font=("Meiryo UI", 18, "bold"))
+        elif self.mode == LISTEN:
+            self._mic(canvas, c, c, colour=RING_LISTEN)
+        elif self.mode == REC:
             canvas.create_oval(c - 8, c - 8, c + 8, c + 8, fill=RING_LISTEN,
                                outline="")
-            ring = RING_LISTEN
-        elif self.mode == RUN:
-            water = WATER_PAUSED if self.paused else WATER_RUN
-            points = water_polygon(c, c, r, self.level)
-            if points:
-                canvas.create_polygon(points, fill=water, outline="")
-            ring = RING_PAUSED if self.paused else RING_RUN
-        else:
-            # 聞いている間は、声の大きさではなく**押している間ずっと**満ちる。
-            # 声の大きさを映すと、黙っていると止まって見える。
-            if self.mode == LISTEN and self.level > 0:
-                points = water_polygon(c, c, r, self.level)
-                if points:
-                    canvas.create_polygon(points, fill="#ffd8d8", outline="")
-            self._mic(canvas, c, r)
-            ring = RING_LISTEN if self.mode == LISTEN else RING_IDLE
-
-        canvas.create_oval(c - r, c - r, c + r, c + r, outline=ring, width=3)
-
-        if self.mode == RUN and self.paused:
+        elif self.mode == RUN and self.paused:
             canvas.create_rectangle(c - 5, c - 6, c - 2, c + 6,
                                     fill="#4b5058", outline="")
             canvas.create_rectangle(c + 2, c - 6, c + 5, c + 6,
                                     fill="#4b5058", outline="")
 
-    def _mic(self, canvas, c: float, r: float) -> None:
-        """マイクの形。文字は使わない——r10 自身の OCR が拾うため。"""
-        colour = RING_LISTEN if self.mode == LISTEN else MIC
-        canvas.create_oval(c - 4, c - 10, c + 4, c + 2, fill=colour, outline="")
-        canvas.create_rectangle(c - 4, c - 6, c + 4, c - 1, fill=colour, outline="")
-        canvas.create_arc(c - 8, c - 7, c + 8, c + 7, start=200, extent=140,
+    def _face(self, canvas, cx: float, cy: float, r: float, ring: str, *,
+              level: float = 0.0, water: str = WATER_RUN) -> None:
+        canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=FACE, outline="")
+        points = water_polygon(cx, cy, r, level)
+        if points:
+            canvas.create_polygon(points, fill=water, outline="")
+        canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring, width=3)
+
+    def _mic(self, canvas, cx: float, cy: float, colour: str = GLYPH) -> None:
+        canvas.create_oval(cx - 4, cy - 10, cx + 4, cy + 2, fill=colour, outline="")
+        canvas.create_rectangle(cx - 4, cy - 6, cx + 4, cy - 1, fill=colour,
+                                outline="")
+        canvas.create_arc(cx - 8, cy - 7, cx + 8, cy + 7, start=200, extent=140,
                           style="arc", outline=colour, width=2)
-        canvas.create_line(c, c + 6, c, c + 10, fill=colour, width=2)
+        canvas.create_line(cx, cy + 6, cx, cy + 10, fill=colour, width=2)
+
+    def _camera(self, canvas, cx: float, cy: float, colour: str = GLYPH) -> None:
+        canvas.create_rectangle(cx - 9, cy - 5, cx + 9, cy + 7, outline=colour,
+                                width=2)
+        canvas.create_rectangle(cx - 5, cy - 8, cx + 1, cy - 5, fill=colour,
+                                outline="")
+        canvas.create_oval(cx - 4, cy - 3, cx + 4, cy + 5, outline=colour, width=2)
+
+    # -- 状態 ---------------------------------------------------------------
 
     def set_mode(self, mode: str) -> None:
-        """``run`` / ``idle`` / ``listen``。"""
+        """``run`` / ``idle`` / ``waiting`` / ``listen`` / ``count`` / ``record``。"""
+        widened = (mode in TWO) != (self.mode in TWO)
         self.mode = mode
+        if widened:
+            self.place()  # 横幅が変わる
         self.draw()
 
     def set_level(self, level: float) -> None:
@@ -202,16 +249,35 @@ class Overlay:
         self.paused = paused
         self.draw()
 
-    def _pressed(self) -> None:
-        if self.mode in CLICK_TO_STOP:
-            return
-        if self.on_press is not None:
+    def set_count(self, value: int) -> None:
+        self.count = value
+        if self.mode != COUNT:
+            self.set_mode(COUNT)
+        else:
+            self.draw()
+
+    # -- 押された -----------------------------------------------------------
+
+    def which(self, x: float) -> str:
+        """横のどちらを押したか。丸 1 つの顔では常に ``mic`` 扱い。"""
+        if self.mode not in TWO:
+            return MIC
+        return MIC if x < SIZE else CAMERA
+
+    def _pressed(self, event) -> None:
+        self._on = self.which(event.x)
+        if self.mode in TWO and self._on == MIC and self.on_press is not None:
             self.on_press()
 
-    def _released(self) -> None:
-        if self.mode in CLICK_TO_STOP:
-            if self.on_click is not None:
-                self.on_click()
+    def _released(self, event) -> None:
+        where, self._on = self._on, ""
+        if self.mode == LISTEN:
+            if self.on_release is not None:
+                self.on_release()
             return
-        if self.on_release is not None:
-            self.on_release()
+        if self.mode in TWO:
+            if where == CAMERA and self.on_camera is not None:
+                self.on_camera()
+            return
+        if self.mode in CLICK_TO_STOP and self.on_click is not None:
+            self.on_click()

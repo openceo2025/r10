@@ -1,167 +1,438 @@
-"""常駐 — 木の根で待ち、呼ばれたら降り、終わったら根に戻る。
+"""常駐 — 1 件の依頼を抱えて、木を降りる。
 
 r10 は 1 本走らせて終わる道具ではなくなった。画面の隅に小さく居続け、
-押しボタン（プッシュトーク）で呼ばれ、時刻が来れば自分で動き、終われば
-**必ず根に戻る**。戻る先が毎回同じだから、次に何ができるかが人にも判定器にも
-同じに見える。
+押しボタンで呼ばれ、時刻が来れば自分で動き、終われば根に戻る。
+
+呼ばれると **1 件の依頼（:class:`Errand`）** が立つ。依頼は 1 件しか生きない
+——途中で別の依頼は始められない。生きている間、マイクは「新しい依頼」では
+なく**いまの問いへの回答**になる。閉じるのは判定器の完了報告か、人の強制終了
+だけ（docs/DECISIONS.md D-050）。
 
 木の歩き方は、実行の規則とまったく同じ。**呼べるのは自分の直下の子だけ。**
-根では上位のプログラムだけが見え、まとまり（中身の無いフォルダ）を選べば
-1 段降りて、その下の子だけが見える。r10 全体でこの規則を 1 本にしてあるので、
-「いまここから何ができるか」を数えるコードが 1 つで済む。
+根では上位のプログラムだけが見え、まとまりを選べば 1 段降りる。
 
-判定器を呼ぶ場所は 2 つだけ。
+降りるたびに 3 つのことをする。
 
-* 人が声で呼んだとき（何を指したのか、選択肢から選ばせる）
-* その場に印が付いているとき（:mod:`r10.engine` の ``judge:``）
+* **画面を撮る。** 変わっていなさそうでも撮り直す——判定器は「ことあるごとに
+  画面を見ながら」判断する、というのが利用者の指示
+* **人に見せる。** いまどの階層にいるかを帯に出す
+* **記録する。** 何を比べて何を選んだかがパンくずに残る
 
-時刻で走るぶんは判定器を通さない。**予定は r10 が自分で決められる**ので、
-決められる場所でモデルを呼ぶ理由がない（docs/DECISIONS.md D-042）。
+入ってみて違ったら**ひとつ上に戻る**。戻った枝はこの依頼の間ずっと除外し、
+**戻ったことをナレッジにも残す**——残さないと、次の依頼でまた同じ枝に潜って
+同じ距離を引き返すことになる。
+
+画面も音も持たない。管理画面が目と耳と口を渡し、ここは何をするかだけを
+決める。そうしておくと、常駐の振る舞いを画面なしで全部試せる。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from r10.agent.trail import Trail, now_line
 
-# 声で呼ばれたときの、プログラム以外の行き先。
-WAIT = "いまは何もしないで待つ"
-TEACH = "画面のことを教えてもらう"
-UP = "ひとつ上に戻る"
-BUILTIN = (WAIT, TEACH)
+BACK = "ここには無さそう。ひとつ上に戻る"
+MAKE = "この木には見当たらない。新しく作る"
+SURE = "はい、それです"
+ELSE = "ちがう。新しく作りたい"
+# 1 位が MAKE をこれだけ上回らなければ、根では進まずに人に確かめる。
+#
+# 実測（gemma-4-E4B、木に codex / 勤怠管理 / 経費精算 がある状態）:
+#
+#     「経費を精算したい」   1 位 +9.27、MAKE -9.47  → 差 18.7
+#     「焼きそばを作りたい」 1 位 +4.75、MAKE +2.17  → 差 2.6
+#
+# 木に無い依頼は、**上位が団子になって全体が低く出る**。1 位と 2 位の差だけ
+# 見ていると（焼きそばは 1.34）、団子の中の 1 位をそのまま選んでしまう。
+# 「どれでもない」を基準にすると、この 2 つははっきり分かれる。
+MAKE_GAP = 4.0
+# 降りすぎの歯止め。除外があるので普通はずっと手前で終わる。
+MAX_STEPS = 16
+# 依頼を 1 行に書き留めるときの長さ。帯に収まり、判定器にも毎回渡せる長さ。
+SAID_LIMIT = 40
+
+WRITE_DOWN = """利用者が話しかけました。何をしてほしいと言っていますか。
+1 文で書いてください。
+
+条件: {limit} 文字以内。依頼の内容だけ。前置きを書かない。"""
+
+DEAD_END = """利用者の依頼: 「{said}」
+
+「{name}」に入ってみましたが、違いました。次に同じような依頼が来たときに、
+同じ枝に入らずに済むよう、1 文で書き留めてください。
+
+条件: 60 文字以内。事実だけ。前置きを書かない。"""
 
 
 @dataclass(frozen=True)
 class Act:
     """次にやること 1 つ。"""
 
-    kind: str  # run / ask / teach / wait / up
+    kind: str  # enter / run / up / make / again / stop / give_up
     program: Any = None
-    question: str = ""
     why: str = ""
     decision: Any = None
 
     @property
-    def label(self) -> str:
-        if self.kind == "run" and self.program is not None:
-            return getattr(self.program, "title", "") or self.program.name
-        return {"ask": "人に聞く", "teach": "教わる", "wait": "待つ",
-                "up": "上に戻る"}.get(self.kind, self.kind)
+    def terminal(self) -> bool:
+        """これ以上は木を降りない手か。"""
+        return self.kind in ("run", "make", "stop", "give_up")
 
 
 @dataclass
-class Here:
-    """いま木のどこに立っているか。根は ``program is None``。"""
+class Errand:
+    """1 件の依頼。**終わるまで次は受け付けない。**"""
 
-    program: Any = None
-    path: tuple[str, ...] = ()
+    said: str = ""  # 聞こえた言葉を 1 行にしたもの。帯に出る
+    wav: bytes | None = None  # 生の声。判定のたびに渡す
+    png: bytes | None = None  # 呼ばれた瞬間の画面
+    at: Path | None = None  # いまいる節。None は根
+    excluded: set[str] = field(default_factory=set)  # この依頼の間だけ外す枝
+    notes: list[str] = field(default_factory=list)  # 人から聞き足したこと
+    started: datetime = field(default_factory=datetime.now)
+    finished: str = ""  # 空なら生きている
 
     @property
-    def at_root(self) -> bool:
-        return self.program is None
+    def alive(self) -> bool:
+        return not self.finished
 
-    @property
-    def shown(self) -> str:
-        return " / ".join(self.path) if self.path else "（根）"
+    def remember(self, said: str) -> None:
+        if said:
+            self.notes.append(said)
 
 
 class Resident:
-    """常駐している r10 の頭。**画面も音も持たない。**
-
-    管理画面（:mod:`r10.studio.app`）が耳と口を渡し、ここは何をするかだけを
-    決める。そうしておくと、常駐の振る舞いを画面なしで全部試せる。
-    """
+    """常駐している r10 の頭。**画面も音も持たない。**"""
 
     def __init__(self, workspace, *, judge=None, trail: Trail | None = None,
-                 run: Callable[[Any], Any] | None = None,
-                 speak: Callable[[str], None] | None = None,
+                 look: Callable[[], bytes | None] | None = None,
+                 ask: Callable[..., Any] | None = None,
+                 show: Callable[[Any], None] | None = None,
                  log: Callable[[str], None] | None = None,
                  clock: Callable[[], datetime] = datetime.now):
         self.workspace = workspace
         self.judge = judge
         self.trail = trail if trail is not None else Trail(workspace.root)
-        self._run = run
-        self.speak = speak or (lambda _text: None)
+        self._look = look
+        self._ask = ask
+        self._show = show or (lambda _e: None)
         self.log = log or (lambda _m: None)
         self.clock = clock
-        self.here = Here()
-        self.pending: Act | None = None  # 人の返事を待っている
+        self.errand: Errand | None = None
 
-    # -- いまここから何ができるか -------------------------------------------
+    # -- 依頼 ---------------------------------------------------------------
 
-    def reachable(self) -> list[Any]:
+    @property
+    def busy(self) -> bool:
+        return self.errand is not None and self.errand.alive
+
+    def begin(self, wav: bytes | None = None, png: bytes | None = None, *,
+              said: str = "") -> Errand:
+        """依頼を立てる。**聞こえた言葉を 1 行に書き留めて、人に見せる。**
+
+        書き留めるのは判定のためではなく（判定には音をそのまま渡す）、
+        **人が「r10 はこう受け取った」を見られるようにする**ため。取り違えて
+        いたら、その場で強制終了できる。
+        """
+        errand = Errand(said=said, wav=wav, png=png)
+        if not errand.said:
+            errand.said = self.write_down(wav, png) or "（聞き取れませんでした）"
+        self.errand = errand
+        self.trail.add("errand", f"依頼: {errand.said}")
+        self._show(errand)
+        return errand
+
+    def write_down(self, wav: bytes | None, png: bytes | None) -> str:
+        if self.judge is None or not wav:
+            return ""
+        try:
+            got = self.judge.write(WRITE_DOWN.format(limit=SAID_LIMIT),
+                                   images=[png] if png else (),
+                                   audio=[wav], limit=80)
+        except Exception as exc:  # 書き留められなくても依頼は立てる
+            self.log(f"judge  依頼を書き留められませんでした: {exc}")
+            return ""
+        lines = (got or "").strip().splitlines()
+        return lines[0].strip("「」\"' 　") if lines else ""
+
+    def finish(self, why: str, *, kind: str = "done") -> None:
+        if self.errand is None:
+            return
+        said = self.errand.said
+        self.errand.finished = why or "終わり"
+        self.trail.add(kind, f"依頼おわり: {said} — {why}")
+        self.errand = None
+        self._show(None)
+
+    def stop(self) -> None:
+        self.finish("人が止めました", kind="note")
+
+    # -- いまどこにいるか ---------------------------------------------------
+
+    def node_at(self, errand: Errand | None = None):
+        errand = errand or self.errand
+        if errand is None or errand.at is None:
+            return None
+        return self.workspace.program(errand.at)
+
+    def where(self, errand: Errand | None = None) -> str:
+        errand = errand or self.errand
+        if errand is None or errand.at is None:
+            return ""
+        try:
+            rel = Path(errand.at).relative_to(self.workspace.programs_root)
+        except ValueError:
+            return str(errand.at)
+        return " / ".join(rel.parts)
+
+    def folder_at(self, errand: Errand | None = None) -> Path:
+        errand = errand or self.errand
+        if errand is None or errand.at is None:
+            return self.workspace.programs_root
+        return Path(errand.at)
+
+    def children_of(self, here) -> list[Any]:
         """この場から呼べるプログラム。**直下の子だけ。**"""
-        if self.here.at_root:
+        if here is None:
             return [p for p in self.workspace.programs
                     if p.folder.parent == self.workspace.programs_root]
-        return list(self.here.program.children)
+        return list(here.children)
 
-    def choices(self) -> tuple[list[str], list[Act]]:
-        """判定器に見せる選択肢と、それぞれが指す行き先。"""
+    def choices(self, errand: Errand | None = None) -> tuple[list[str], list[Act]]:
+        errand = errand or self.errand
+        assert errand is not None
+        here = self.node_at(errand)
         labels: list[str] = []
         acts: list[Act] = []
-        for program in self.reachable():
-            labels.append(_describe(program))
-            acts.append(Act("run", program))
-        for name in BUILTIN:
-            labels.append(name)
-            acts.append(Act("teach" if name == TEACH else "wait"))
-        if not self.here.at_root:
-            labels.append(UP)
+        for child in self.children_of(here):
+            if child.address in errand.excluded:
+                continue
+            labels.append(_describe(child))
+            acts.append(Act("enter", child))
+        if here is not None and _runnable(here):
+            labels.append(f"ここ（{_title(here)}）を実行する")
+            acts.append(Act("run", here))
+        if errand.at is not None:
+            labels.append(BACK)
             acts.append(Act("up"))
+        else:
+            labels.append(MAKE)
+            acts.append(Act("make"))
         return labels, acts
 
-    # -- 声で呼ばれた -------------------------------------------------------
+    # -- 降りる -------------------------------------------------------------
 
-    def hear(self, wav: bytes, *, said: str = "", images=()) -> Act:
-        """押しボタンで録った音を聞いて、次にやることを決める。
+    def walk(self) -> Act:
+        """プログラムに着くか、行き止まるまで降りる。"""
+        if self.errand is None:
+            return Act("give_up", why="依頼がありません")
+        for _ in range(MAX_STEPS):
+            act = self.advance()
+            if act.terminal:
+                return act
+            if not self.busy:  # 途中で止められた
+                return Act("stop")
+        return Act("give_up", why="降りすぎました。木が深すぎます")
 
-        **書き起こさずに音のまま渡す。** 書き起こしを挟むと、そこで落ちた
-        ニュアンス（「今日はいいや」の語尾）を判定器が取り戻せない。
-        """
+    def advance(self) -> Act:
+        """1 階層ぶん。**降りるたびに画面を見て、人に見せる。**"""
+        errand = self.errand
+        if errand is None:
+            return Act("give_up", why="依頼がありません")
         if self.judge is None:
-            return Act("ask", question="判定器がありません。何をしますか")
-        labels, acts = self.choices()
-        if not labels:
-            return Act("wait", why="ここから呼べるものがありません")
+            return Act("give_up", why="判定器がありません")
 
-        question = ("利用者が話しかけました。次にやることを 1 つ選んでください。"
-                    + (f"（聞こえた言葉: {said}）" if said else ""))
-        decision = self.judge.choose(question, labels, context=self.context(),
-                                     audio=[wav] if wav else (), images=images,
-                                     kind="呼ばれた")
-        if decision.ask:
-            return Act("ask", question=decision.question, decision=decision)
-        act = acts[decision.index]
-        return Act(act.kind, act.program, why=decision.reason, decision=decision)
+        labels, acts = self.choices(errand)
+        if not [a for a in acts if a.kind in ("enter", "run")]:
+            return Act("give_up", why=(
+                "ここから呼べるものがありません"
+                if errand.at is not None else
+                "この木には、依頼を処理できるものがありません"))
 
-    def answered(self, act: Act, answer: str, *, wav: bytes | None = None) -> Act:
-        """人の返事をもらって、もう一度同じ道で選ぶ。
-
-        返事をそのまま行き先にしないのは、「日次処理で」と言われたときに
-        それがどのプログラムかを決めるのは、木を見ている側だから。
-        """
-        import dataclasses
-
-        if self.judge is None:
-            return Act("wait", why="判定器がありません")
-        labels, acts = self.choices()
-        situation = dataclasses.replace(
-            self.context(),
-            note=f"利用者に「{act.question}」と聞いたところ、「{answer}」と答えた。"
-                 "これに従うこと。")
-        self.trail.add("answer", f"{act.question} → 「{answer}」")
+        png = self.screen()
         decision = self.judge.choose(
-            "利用者の返事に従って、次にやることを 1 つ選んでください。",
-            labels, context=situation, audio=[wav] if wav else (),
-            allow_ask=False, kind="返事のあと")
-        chosen = acts[decision.index]
-        return Act(chosen.kind, chosen.program, why=decision.reason,
-                   decision=decision)
+            self._question(errand), labels, context=self.context(errand),
+            images=[png] if png else (),
+            audio=[errand.wav] if errand.wav else (),
+            kind=f"{self.where(errand) or '根'} で次を選ぶ")
+
+        if decision.ask:
+            reply = self.ask(decision.question)
+            if reply is None or getattr(reply, "stopped", False):
+                self.stop()
+                return Act("stop")
+            errand.remember(_said(reply))
+            decision = self.judge.choose(
+                self._question(errand), labels, context=self.context(errand),
+                images=[getattr(reply, "png", None) or png] if (
+                    png or getattr(reply, "png", None)) else (),
+                audio=[getattr(reply, "wav", None) or errand.wav] if (
+                    errand.wav or getattr(reply, "wav", None)) else (),
+                allow_ask=False,
+                kind=f"{self.where(errand) or '根'} で次を選ぶ（返事のあと）")
+
+        if decision.index < 0:  # 選ばずに返ってきた。黙って最後を選ばない
+            return Act("give_up", why=decision.reason or "決められませんでした")
+        if errand.at is None and not self._convincing(decision, labels):
+            return self._confirm_root(errand, labels, acts, decision)
+        return self.take(acts[decision.index], decision)
+
+    def _convincing(self, decision, labels: list[str]) -> bool:
+        """1 位が「どれでもない」を十分に上回っているか。
+
+        根での選択は**歩き全体を決めてしまう**ので、ここだけ厳しく見る。
+        深い階層では BACK（上に戻る）が同じ役目をするから、同じ検査は要らない。
+        """
+        scores = decision.scores or {}
+        best = labels[decision.index] if 0 <= decision.index < len(labels) else ""
+        if best not in scores or MAKE not in scores:
+            return True
+        return scores[best] - scores[MAKE] >= MAKE_GAP
+
+    def _confirm_root(self, errand: Errand, labels: list[str], acts: list[Act],
+                      decision) -> Act:
+        """「これなの？ もっと聞かせて」——確かめてから進む（利用者の指示）。
+
+        人が「それです」と言えばそのまま進み、「ちがう」と言えば作る話にし、
+        説明を足してくれたら**同じ階層でもう一度選び直す**。
+        """
+        best = labels[decision.index]
+        reply = self.ask(f"「{errand.said}」は、{best} のことですか？",
+                         [SURE, ELSE],
+                         note="ちがうなら、もっと詳しく話してもらえれば探し直します。")
+        if reply is None or getattr(reply, "stopped", False):
+            self.stop()
+            return Act("stop")
+        choice = getattr(reply, "choice", "")
+        if choice == SURE:
+            return self.take(acts[decision.index], decision)
+        if choice == ELSE:
+            return Act("make", why="人が「新しく作る」を選びました")
+        errand.remember(_said(reply))
+        if not _anything(reply):
+            return Act("make", why="どれでもないようです")
+        again = self.judge.choose(
+            self._question(errand), labels, context=self.context(errand),
+            images=[getattr(reply, "png", None)] if getattr(reply, "png", None) else (),
+            audio=[getattr(reply, "wav", None)] if getattr(reply, "wav", None) else (),
+            allow_ask=False, kind="根で次を選ぶ（聞き直したあと）")
+        if again.index < 0:
+            return Act("make", why="聞き直しても決まりませんでした")
+        return self.take(acts[again.index], again)
+
+    def take(self, act: Act, decision=None) -> Act:
+        why = getattr(decision, "reason", "")
+        if act.kind == "enter":
+            if _runnable(act.program):
+                return Act("run", act.program, why=why, decision=decision)
+            self.descend(act.program)
+            return Act("again")
+        if act.kind == "up":
+            self.ascend()
+            return Act("again")
+        return Act(act.kind, act.program, why=why, decision=decision)
+
+    def descend(self, program) -> None:
+        errand = self.errand
+        assert errand is not None
+        errand.at = Path(program.folder)
+        self.log(f"walk   {self.where(errand)} に降りました")
+        self.trail.add("walk", f"{self.where(errand)} に降りた")
+        self._show(errand)
+
+    def ascend(self) -> None:
+        """ひとつ上に戻る。**戻った枝は、この依頼の間ずっと外す。**"""
+        errand = self.errand
+        assert errand is not None
+        leaving = self.node_at(errand)
+        if leaving is None:
+            return
+        errand.excluded.add(leaving.address)
+        name = _title(leaving)
+        parent = Path(leaving.folder).parent
+        errand.at = None if parent == self.workspace.programs_root else parent
+        self.log(f"walk   {name} は違ったので戻りました")
+        self.trail.add("walk", f"{name} は違ったので戻った（この依頼の間は外す）")
+        self.remember_dead_end(leaving)
+        self._show(errand)
+
+    def remember_dead_end(self, leaving) -> None:
+        """戻ったことをナレッジに残す。**承認は要らない**（D-050）。
+
+        残さないと、次の依頼でまた同じ枝に潜って同じ距離を引き返す。ただし
+        **判定器が正しい枝を誤って捨てた**ときもそのまま残るので、「きょう」
+        から消せるようにしてある。
+        """
+        from r10.agent import knowledge
+
+        errand = self.errand
+        if errand is None or self.judge is None:
+            return
+        parent = Path(leaving.folder).parent
+        if knowledge.refusal(self.workspace.root, parent):
+            return
+        try:
+            got = self.judge.write(
+                DEAD_END.format(said=errand.said, name=_title(leaving)), limit=100)
+        except Exception as exc:
+            self.log(f"judge  書き留められませんでした: {exc}")
+            return
+        lines = (got or "").strip().splitlines()
+        text = lines[0].strip("「」\"' 　") if lines else ""
+        if not text:
+            return
+        knowledge.add(parent, f"（歩いて分かったこと）{errand.said}", text, by="slm")
+        self.trail.add("teach", f"{_shown(self.workspace.root, parent)}: {text}",
+                       by="slm")
+
+    # -- 外とのやりとり -----------------------------------------------------
+
+    def screen(self) -> bytes | None:
+        """いまの画面。**撮れなくても依頼は進める。**"""
+        if self._look is None:
+            return self.errand.png if self.errand else None
+        try:
+            return self._look()
+        except Exception as exc:
+            self.log(f"look   画面を撮れませんでした: {exc}")
+            return None
+
+    def ask(self, question: str, choices=(), note: str = ""):
+        if self._ask is None:
+            return None
+        return self._ask(question, list(choices), note)
+
+    # -- 判定器に渡す事情 ---------------------------------------------------
+
+    def _question(self, errand: Errand) -> str:
+        where = self.where(errand) or "いちばん上"
+        return (f"利用者の依頼:「{errand.said}」\n"
+                f"いま {where} にいます。この依頼を処理するには、次のどれに"
+                "進むべきですか。")
+
+    def context(self, errand: Errand | None = None):
+        from r10.agent import knowledge
+        from r10.judge.prompt import Context as JudgeContext
+
+        errand = errand or self.errand
+        variables: dict[str, str] = {}
+        note = ""
+        if errand is not None:
+            variables["依頼"] = errand.said
+            if errand.excluded:
+                variables["入ってみて違った場所"] = "、".join(sorted(errand.excluded))
+            note = "\n".join(errand.notes)
+        return JudgeContext(
+            now=now_line(self.clock()),
+            where=self.where(errand) or "（いちばん上）",
+            trail=self.trail.lines(),
+            knowledge=knowledge.gather(self.workspace.root, self.folder_at(errand)),
+            variables=variables,
+            note=note)
 
     # -- 時刻で動く ---------------------------------------------------------
 
@@ -173,82 +444,21 @@ class Resident:
         now = now or self.clock()
         return due_now(self.workspace.programs, load_records(self.workspace.root), now)
 
-    # -- 動く ---------------------------------------------------------------
 
-    def perform(self, act: Act) -> Any:
-        """1 つやる。**終わったら根に戻る。**"""
-        if act.kind == "up":
-            self.ascend()
-            return None
-        if act.kind == "run" and act.program is not None:
-            if _is_group(act.program):
-                self.descend(act.program)
-                return None
-            return self.start(act.program)
-        if act.kind == "ask" and act.question:
-            self.trail.add("ask", act.question)
-            self.speak(act.question)
-            self.pending = act
-        return None
+def _title(program) -> str:
+    return (getattr(program, "title", "") or program.name).strip()
 
-    def start(self, program) -> Any:
-        """プログラムを 1 本走らせて、根に戻る。"""
-        self.log(f"run    {program.address} を始めます")
-        if self._run is None:
-            self.to_root()
-            return None
-        try:
-            return self._run(program)
-        finally:
-            # 失敗しても根に戻る。**次に呼ばれたときの見え方を同じにする**
-            # ほうが、どこかの枝で止まったままより安全。
-            self.to_root()
 
-    # -- 木を歩く -----------------------------------------------------------
-
-    def descend(self, program) -> None:
-        self.here = Here(program, self.here.path + (program.name,))
-        self.log(f"walk   {self.here.shown} に降りました")
-
-    def ascend(self) -> None:
-        if self.here.at_root:
-            return
-        parent = self.workspace.parent_of(self.here.program)
-        self.here = Here(parent, self.here.path[:-1]) if parent is not None else Here()
-
-    def to_root(self) -> None:
-        if not self.here.at_root:
-            self.log("walk   根に戻りました")
-        self.here = Here()
-
-    # -- 判定器に渡す事情 ---------------------------------------------------
-
-    def context(self):
-        from r10.agent import knowledge
-        from r10.judge.prompt import Context as JudgeContext
-
-        folder = (self.here.program.folder if self.here.program is not None
-                  else self.workspace.root)
-        return JudgeContext(
-            now=now_line(self.clock()),
-            where=self.here.shown,
-            trail=self.trail.lines(),
-            knowledge=knowledge.gather(self.workspace.root, Path(folder)),
-            variables=self._waiting())
-
-    def _waiting(self) -> dict[str, str]:
-        from r10.agent.proposals import Book
-
-        out: dict[str, str] = {}
-        waiting = Book(self.workspace.root).pending()
-        if waiting:
-            out["承認待ち"] = f"{len(waiting)} 件"
-        return out
+def _runnable(program) -> bool:
+    """中身を持つか。持たない「まとまり」は、選ばれたら 1 段降りる。"""
+    return bool(getattr(program, "calls", None))
 
 
 def _describe(program) -> str:
-    """判定器に見せる 1 行。題と、いつ走るかと、何をするか。"""
-    bits = [getattr(program, "title", "") or program.name]
+    """判定器に見せる 1 行。題と、まとまりかどうかと、いつ走るか。"""
+    bits = [_title(program)]
+    if not _runnable(program) and getattr(program, "children", None):
+        bits.append(f"{len(program.children)} 個のまとまり")
     schedule = getattr(program, "schedule", None)
     if schedule is not None and getattr(schedule, "scheduled", False):
         bits.append(f"予定 {schedule.raw}")
@@ -258,7 +468,19 @@ def _describe(program) -> str:
     return " — ".join(bits)
 
 
-def _is_group(program) -> bool:
-    """中身を持たない「まとまり」か。持たないなら、選ばれたら 1 段降りる。"""
-    return not getattr(program, "calls", None) and bool(
-        getattr(program, "children", None))
+def _said(reply) -> str:
+    describe = getattr(reply, "describe", None)
+    return describe() if callable(describe) else str(reply)
+
+
+def _anything(reply) -> bool:
+    """何か手がかりを足してくれたか。空の「送る」は「どれでもない」。"""
+    return bool(getattr(reply, "text", "") or getattr(reply, "wav", None)
+                or getattr(reply, "png", None))
+
+
+def _shown(root: Path, folder: Path) -> str:
+    try:
+        return Path(folder).relative_to(root).as_posix()
+    except ValueError:
+        return str(folder)

@@ -188,3 +188,24 @@ def test_every_judgement_is_handed_to_the_recorder():
     assert detail["kind"] == "次の一手"
     assert detail["choices"] == ["あ", "い"]
     assert set(detail["labels"]) >= {"A", "B"}
+
+
+def test_forbidding_the_question_always_yields_a_real_choice():
+    """**聞けないなら、必ず選ぶ。**
+
+    迷ったまま ``ask`` を立てると ``index`` が -1 になり、呼んだ側が
+    ``choices[-1]`` を——いちばん最後の選択肢を黙って——選んでしまう。
+    常駐の「返事のあと」で実際にそれが起きた。
+    """
+    backend = Scripted(answers={"あ": 1.0, "い": 0.99, "う": 0.98})
+    got = judge_of(backend, margin=5.0).choose("q", ["あ", "い", "う"],
+                                               allow_ask=False)
+    assert not got.ask
+    assert got.index == 0 and got.choice == "あ"
+    assert "聞けないので" in got.reason
+
+
+def test_a_close_call_still_says_how_close_it_was():
+    backend = Scripted(answers={"あ": 1.0, "い": 0.9})
+    got = judge_of(backend, margin=5.0).choose("q", ["あ", "い"], allow_ask=False)
+    assert "差 0.10" in got.reason

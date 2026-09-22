@@ -21,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import sys
 import threading
+import time
 import tkinter as tk
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -50,7 +51,7 @@ from r10.studio.history import RunRecord, last_run_of, load_records
 from r10.studio.overlay import Overlay
 from r10.studio.scan import ScanPanel
 from r10.studio.timer import INTERVAL_MS, describe_late, due_now
-from r10.studio.today import TodayView, teach_here
+from r10.studio.today import TodayView
 
 BG = "#f4f5f7"
 CARD = "#ffffff"
@@ -68,6 +69,8 @@ WEEKEND = "#b03a3a"
 UI = ("Meiryo UI", 10)
 UI_SMALL = ("Meiryo UI", 9)
 UI_BOLD = ("Meiryo UI", 11, "bold")
+# 窓を引っ込めてから撮るまでの間。短すぎると r10 自身が写り込む。
+GRAB_SETTLE = 0.18
 
 
 def enable_dpi() -> None:
@@ -1417,10 +1420,14 @@ class Studio(tk.Tk):
         self._watcher: Any = None
         self._recorder: Any = None
         self._recording: tuple[str, str] = ("", "")
+        self._talk_back = ""  # 話し終わったら戻る顔
+        self._band_out = False  # 帯を出しているか
+        self._shown_png: bytes | None = None  # 📷 で見せてもらった画面
 
         self.overlay = Overlay(self, on_click=self.pause_run,
                                on_press=self.talk_start,
-                               on_release=self.talk_stop)
+                               on_release=self.talk_stop,
+                               on_camera=self.camera)
         self.session: Session | None = None
         self.control: Control | None = None
         self._worker: threading.Thread | None = None
@@ -1464,8 +1471,12 @@ class Studio(tk.Tk):
                  font=("Meiryo UI", 8), anchor="w", wraplength=160,
                  justify="left").pack(fill="x", padx=12, pady=(0, 10))
 
-        self.body = tk.Frame(outer, bg=BG)
-        self.body.pack(side="left", fill="both", expand=True)
+        # 柱の右は縦に 2 段。上が帯（依頼中だけ出る）、下が本体。
+        main = tk.Frame(outer, bg=BG)
+        main.pack(side="left", fill="both", expand=True)
+        self.band = self._make_band(main)
+        self.body = tk.Frame(main, bg=BG)
+        self.body.pack(fill="both", expand=True)
 
         self.views = {
             "work": Workbench(self.body, self),
@@ -1481,6 +1492,29 @@ class Studio(tk.Tk):
         # 常駐。丸は出しっぱなしにして、**いつでも話しかけられる場所**を
         # 1 つ作る（docs/DECISIONS.md D-049）。
         self.after(400, self.start_resident)
+
+    # -- 帯（依頼中だけ出る） -----------------------------------------------
+
+    def _make_band(self, parent) -> tk.Frame:
+        """いまの依頼と、いまいる階層と、強制終了。
+
+        **どのタブを見ていても見える場所**に置く。木を降りるたびに右側が
+        書き換わるので、r10 がどの枝にいるかを見ていられる。出すのは依頼が
+        生きている間だけ（docs/DECISIONS.md D-050）。
+        """
+        band = tk.Frame(parent, bg="#fff8e6", highlightbackground=WARN,
+                        highlightthickness=1)
+        self.band_said = tk.Label(band, text="", bg="#fff8e6", fg=INK,
+                                  font=UI_BOLD, anchor="w")
+        self.band_said.pack(side="left", padx=(14, 10), pady=8)
+        self.band_where = tk.Label(band, text="", bg="#fff8e6", fg=SUB,
+                                   font=UI_SMALL, anchor="w")
+        self.band_where.pack(side="left")
+        tk.Button(band, text="強制終了", font=UI_SMALL, bg="#fff8e6", fg=BAD,
+                  bd=0, padx=12, pady=4, cursor="hand2", highlightthickness=1,
+                  highlightbackground=BAD, command=self.force_stop).pack(
+            side="right", padx=12, pady=6)
+        return band
 
     # -- 足りないもの -------------------------------------------------------
 
@@ -1695,7 +1729,14 @@ class Studio(tk.Tk):
     # -- 実行中に人へ聞く ---------------------------------------------------
 
     def _on_main(self, work) -> Any:
-        """別スレッドから本体側に用事を頼み、答えが返るまで待つ。"""
+        """別スレッドから本体側に用事を頼み、答えが返るまで待つ。
+
+        **本体スレッドから呼ばれたら、その場でやる。** 待ちに入ると、自分が
+        処理するはずの用事を自分で待つことになって固まる（丸の 📷 が
+        `look()` を本体側から呼ぶ）。
+        """
+        if threading.current_thread() is threading.main_thread():
+            return work()
         box: dict[str, Any] = {}
         done = threading.Event()
 
@@ -1738,9 +1779,8 @@ class Studio(tk.Tk):
         from r10.studio.overlay import IDLE
 
         self.resident = Resident(
-            self.workspace, trail=self.trail, log=lambda m: None,
-            run=lambda program: self.after(0, lambda: self.start_run([program])),
-            speak=self.say)
+            self.workspace, trail=self.trail, log=lambda _m: None,
+            look=self.look, ask=self.ask_human, show=self.show_errand)
         self.overlay.set_mode(IDLE)
         self.overlay.show()
         self.trail.add("start", "管理画面を開きました")
@@ -1764,7 +1804,7 @@ class Studio(tk.Tk):
             self._refresh_today()
             messagebox.showwarning("判定器を使えません", str(exc), parent=self)
             return None
-        usable, detail = self._judge.available()
+        _usable, detail = self._judge.available()
         self.judge_state = f"判定器: {detail}"
         if self.resident is not None:
             self.resident.judge = self._judge
@@ -1791,28 +1831,130 @@ class Studio(tk.Tk):
         if view is not None:
             view.refresh()
 
+    # -- 帯（いまの依頼と、いまいる階層） -----------------------------------
+
+    def show_errand(self, errand) -> None:
+        """依頼の帯を出す・消す・書き換える。
+
+        **人が監視できる場所を 1 つ決める。** 木を降りるたびにここが変わる
+        ので、r10 がどの枝にいるかを見ていられる（利用者の指示）。
+        """
+        self._on_main(lambda: self._draw_band(errand))
+
+    def _draw_band(self, errand) -> None:
+        if errand is None:
+            if self._band_out:
+                self.band.pack_forget()
+                self._band_out = False
+            return
+        where = self.resident.where() if self.resident else ""
+        self.band_said.config(text=f"依頼: {errand.said}")
+        self.band_where.config(text="いま: " + (where or "いちばん上"))
+        if not self._band_out:
+            # `winfo_ismapped` は窓を引っ込めている間ずっと 0 を返す。撮る
+            # たびに引っ込めるので、出ているかは自分で覚えておく。
+            self.band.pack(fill="x", side="top", before=self.body)
+            self._band_out = True
+
+    # -- 画面を見る ---------------------------------------------------------
+
+    def look(self) -> bytes | None:
+        """メインモニタを 1 枚。**r10 の窓が前にいたら、撮る間だけ引っ込める。**
+
+        引っ込めないと、判定器は自分の質問文や管理画面を読む。出たり引っ込ん
+        だりするのは煩わしいが、**画面を見たことが人に分かる**ほうを取った
+        （利用者の指示）。丸だけは消さない——消すと状態を見失う。
+        """
+        return self._on_main(self._grab)
+
+    def _grab(self) -> bytes | None:
+        from r10.judge.marks import to_png
+        from r10.screen import capture
+
+        hidden = self.state() == "normal"
+        if hidden:
+            self.withdraw()
+            self.update_idletasks()
+            time.sleep(GRAB_SETTLE)
+        try:
+            return to_png(capture().image)
+        except Exception as exc:
+            self.trail.add("failed", f"画面を撮れませんでした: {exc}")
+            return None
+        finally:
+            if hidden:
+                self.deiconify()
+                self.lift()
+
+    # -- 人に聞く -----------------------------------------------------------
+
+    def ask_human(self, question: str, choices=(), note: str = ""):
+        """別スレッドから人に聞く。答えが返るまで待つ。
+
+        窓は 1 つだけ出す。**どの窓にも強制終了がある**ので、間違った依頼に
+        入ったまま抜けられない、ということが起きない。
+        """
+        from r10.studio.answer import Reply
+        from r10.studio.overlay import IDLE, WAITING
+
+        self._on_main(lambda: self.overlay.set_mode(WAITING))
+        reply = self._on_main(lambda: self._open_answer(question, choices, note))
+        if reply is None:
+            reply = Reply(stopped=True)
+        self._on_main(lambda: self.overlay.set_mode(IDLE))
+        self.trail.add("ask", question)
+        self.trail.add("answer", reply.describe())
+        self._on_main(self._refresh_today)
+        return reply
+
+    def _open_answer(self, question: str, choices, note: str):
+        """本体側で窓を出し、閉じるまで Tk のループを回して待つ。"""
+        from r10.studio.answer import AnswerDialog, Reply
+
+        box: dict[str, Any] = {}
+        self.deiconify()
+        self.lift()
+        dialog = AnswerDialog(self, question, choices, note=note,
+                              on_done=lambda reply: box.setdefault("reply", reply))
+        self.wait_window(dialog)
+        return box.get("reply") or Reply(stopped=True)
+
     # -- 押しボタン（プッシュトーク） ---------------------------------------
 
-    def talk_start(self) -> None:
-        """丸を押している間だけ録る。離したら判定器に渡す。"""
+    def start_listening(self) -> bool:
+        """録り始める。使えなければ理由を出して False。"""
         from r10.audio import Microphone, NoMicrophone
-        from r10.studio.overlay import LISTEN
 
-        if self.session is not None:
-            return  # 実行中は丸が止めるボタン
         if self.mic is None:
             try:
                 self.mic = Microphone()
             except NoMicrophone as exc:
                 messagebox.showwarning("マイクを使えません", str(exc), parent=self)
-                return
+                return False
         try:
             self.mic.start()
         except Exception as exc:
             messagebox.showwarning("マイクを使えません", str(exc), parent=self)
-            return
+            return False
         self._talk_started = datetime.now().timestamp()
         self.mic_state = "聞いています…"
+        return True
+
+    def stop_listening(self) -> bytes:
+        if self.mic is None or not self.mic.recording:
+            return b""
+        self.mic_state = ""
+        return self.mic.stop()
+
+    def talk_start(self) -> None:
+        """丸の 🎤 を押した。押している間だけ録る。"""
+        from r10.studio.overlay import LISTEN
+
+        if self.session is not None or self._watcher is not None:
+            return  # 実行中・録画中の丸は「止める」ボタン
+        if not self.start_listening():
+            return
+        self._talk_back = self.overlay.mode
         self.overlay.set_mode(LISTEN)
         self._talk_fill()
 
@@ -1833,69 +1975,103 @@ class Studio(tk.Tk):
     def talk_stop(self) -> None:
         from r10.studio.overlay import IDLE
 
-        if self.mic is None or not self.mic.recording:
-            return
-        wav = self.mic.stop()
+        wav = self.stop_listening()
         self.overlay.set_level(0.0)
-        self.overlay.set_mode(IDLE)
-        self.mic_state = ""
-        self._heard(wav)
+        self.overlay.set_mode(self._talk_back or IDLE)
+        self._talk_back = ""
+        if wav:
+            self._heard(wav)
+
+    def camera(self) -> None:
+        """丸の 📷 を押した。いまの画面を 1 枚、次の問い合わせに添える。"""
+        png = self.look()
+        if png is None:
+            return
+        self._shown_png = png
+        self.trail.add("note", "画面を 1 枚見せてもらいました")
+        self._refresh_today()
 
     def _heard(self, wav: bytes) -> None:
-        """録れた声を、常駐の頭に渡す。
+        """録れた声を依頼にする。**依頼中なら、それは回答のほう。**
 
-        **書き起こさずに音のまま渡す。** 短すぎる押し間違いだけ、判定器に
-        行く前に捨てる（1 秒未満は押し損ねだった、という実測）。
+        短すぎる押し間違いだけ、判定器に行く前に捨てる。
         """
         from r10.audio import seconds_of
 
         if seconds_of(wav) < 0.4:
             return
+        if self.resident is not None and self.resident.busy:
+            # 依頼の途中。窓が出ているはずなので、そちらで受け取る。
+            self.trail.add("note", "依頼の途中です。出ている窓で答えてください")
+            self._refresh_today()
+            messagebox.showinfo(
+                "いま依頼の途中です",
+                "答えは、出ている質問の窓から送ってください。\n"
+                "やめるときは、その窓の「強制終了」を押してください。",
+                parent=self)
+            return
         judge = self.judging()
         if judge is None or self.resident is None:
             return
-        self.trail.add("note", f"声で呼ばれました（{seconds_of(wav):.1f} 秒）")
-        self.mic_state = "考えています…"
-        self._refresh_today()
-        threading.Thread(target=self._decide, args=(wav,), daemon=True).start()
+        png, self._shown_png = self._shown_png, None
+        threading.Thread(target=self._errand_worker, args=(wav, png),
+                         daemon=True).start()
 
-    def _decide(self, wav: bytes) -> None:
-        """別スレッドで判定器に聞き、決まったら本体側で動く。"""
+    def _errand_worker(self, wav: bytes, png: bytes | None) -> None:
+        """依頼を立てて、木を降りる。**ここは別スレッド。**"""
         assert self.resident is not None
         try:
-            act = self.resident.hear(wav)
-        except Exception as exc:  # 判定器が落ちても管理画面は落とさない
-            # except を抜けると exc は消える。lambda に持ち込まず、いま文にする。
+            if png is None:
+                png = self.look()
+            self.resident.begin(wav, png)
+            self.after(0, self._refresh_today)
+            act = self.resident.walk()
+        except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
-            self.after(0, lambda: self._talk_failed(message))
+            self.after(0, lambda: self._errand_failed(message))
             return
-        self.after(0, lambda: self._act(act, wav))
+        self.after(0, lambda: self._errand_landed(act))
 
-    def _talk_failed(self, message: str) -> None:
+    def _errand_failed(self, message: str) -> None:
         self.mic_state = ""
-        self.trail.add("failed", f"声を判断できませんでした: {message}")
+        self.trail.add("failed", f"依頼を進められませんでした: {message}")
+        if self.resident is not None:
+            self.resident.finish("途中で落ちました", kind="failed")
         self._refresh_today()
-        messagebox.showwarning("判断できません", message, parent=self)
+        messagebox.showwarning("進められません", message, parent=self)
 
-    def _act(self, act, wav: bytes) -> None:
+    def _errand_landed(self, act) -> None:
+        """降り終わった。プログラムに着いたか、行き止まったか。"""
         assert self.resident is not None
-        self.mic_state = ""
         self._refresh_today()
-        if act.kind == "ask":
-            answer = simpledialog.askstring("r10", act.question, parent=self)
-            if not answer:
-                self.trail.add("note", "返事がありませんでした")
-                self._refresh_today()
-                return
-            act = self.resident.answered(act, answer, wav=wav)
-        if act.kind == "teach":
-            teach_here(self)
+        if act.kind == "run" and act.program is not None:
+            self.trail.add("note", f"{act.program.address} に決めました（{act.why}）")
+            self.start_run([act.program])
             return
-        if act.kind == "wait":
-            self.trail.add("note", "何もしないことにしました")
+        if act.kind == "stop":
             self._refresh_today()
             return
-        self.resident.perform(act)
+        if act.kind == "make":
+            self.resident.finish("新しく作ることにしました", kind="note")
+            self._refresh_today()
+            self.make_skill()
+            return
+        # give_up
+        self.resident.finish(act.why or "見つかりませんでした", kind="failed")
+        self._refresh_today()
+        if messagebox.askyesno(
+                "見つかりませんでした",
+                f"{act.why}\n\n新しく作りますか？", parent=self):
+            self.make_skill()
+
+    def force_stop(self) -> None:
+        """帯の強制終了。依頼を捨てて、待機に戻る。"""
+        from r10.studio.overlay import IDLE
+
+        if self.resident is not None:
+            self.resident.stop()
+        self.overlay.set_mode(IDLE)
+        self._draw_band(None)
         self._refresh_today()
 
     # -- やってみせてもらう -------------------------------------------------

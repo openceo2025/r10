@@ -1,8 +1,10 @@
-"""常駐 — 根で待ち、呼ばれたら降り、終わったら根に戻る。
+"""常駐 — 1 件の依頼を抱えて木を降りる。
 
-木の歩き方が**実行の規則と同じ 1 本**であること（呼べるのは直下の子だけ）、
-判定器を呼ぶ場所が増えていないこと、そして提案が人の承認なしに木へ入らない
-ことを見る。
+見ているのは 3 つ。
+
+    呼べるのは直下の子だけ（実行の規則と同じ 1 本であること）
+    入って違ったら戻り、**この依頼の間は二度と入らない**こと
+    降りるたびに画面を見て、人に見せること
 
 画面も音もモデルも要らない。台本の判定器と、本物のフォルダだけ。
 """
@@ -14,11 +16,12 @@ from pathlib import Path
 
 import pytest
 
-from r10.agent import authoring
+from r10.agent import authoring, knowledge
 from r10.agent.proposals import Book, Proposal, Refused
-from r10.agent.resident import TEACH, UP, WAIT, Act, Resident
+from r10.agent.resident import BACK, MAKE, Act, Errand, Resident
 from r10.agent.trail import Trail
 from r10.judge import Judge, Scripted
+from r10.studio.answer import Reply
 from r10.studio.model import PROGRAM_FILE, Workspace
 
 
@@ -28,142 +31,271 @@ def workspace(tmp_path: Path) -> Workspace:
     group = programs / "勤怠管理"
     daily = group / "日次処理"
     daily.mkdir(parents=True)
-    (group / PROGRAM_FILE).write_text('"""勤怠管理"""\n\n日次処理()\n', encoding="utf-8")
+    (group / PROGRAM_FILE).write_text('"""勤怠管理"""\n', encoding="utf-8")
     (daily / PROGRAM_FILE).write_text(
-        '"""日次処理\n\n@schedule 毎日 09:00\n"""\n', encoding="utf-8")
+        '"""日次処理\n\n@schedule 毎日 09:00\n"""\n\nログイン()\n', encoding="utf-8")
     other = programs / "経費精算"
     other.mkdir()
-    (other / PROGRAM_FILE).write_text('"""経費精算"""\n', encoding="utf-8")
+    (other / PROGRAM_FILE).write_text('"""経費精算"""\n\n精算する()\n',
+                                      encoding="utf-8")
     (tmp_path / "elements").mkdir()
     return Workspace.load(tmp_path)
 
 
-def resident_of(tmp_path: Path, answers: dict, words=(), **kw) -> Resident:
+class Eyes:
+    """画面を撮ったふりをして、何回撮ったかだけ数える。"""
+
+    def __init__(self) -> None:
+        self.shots = 0
+
+    def __call__(self) -> bytes:
+        self.shots += 1
+        return b"PNG" + str(self.shots).encode()
+
+
+def resident_of(tmp_path: Path, answers: dict | None = None, words=(),
+                replies=(), **kw) -> Resident:
     space = workspace(tmp_path)
-    ran: list = []
-    agent = Resident(space, judge=Judge(Scripted(answers=dict(answers),
+    asked: list[str] = []
+    queue = list(replies)
+    shown: list = []
+    eyes = Eyes()
+
+    def ask(question, choices, note):
+        asked.append(question)
+        return queue.pop(0) if queue else Reply(stopped=True)
+
+    agent = Resident(space, judge=Judge(Scripted(answers=dict(answers or {}),
                                                  words=list(words))),
-                     trail=Trail(tmp_path), run=ran.append, **kw)
-    agent.ran = ran  # type: ignore[attr-defined]
+                     trail=Trail(tmp_path), look=eyes, ask=ask,
+                     show=shown.append, **kw)
+    agent.asked = asked  # type: ignore[attr-defined]
+    agent.shown = shown  # type: ignore[attr-defined]
+    agent.eyes = eyes  # type: ignore[attr-defined]
     return agent
+
+
+def labels_of(agent: Resident) -> list[str]:
+    return agent.choices()[0]
+
+
+def begin(agent: Resident, said: str = "経費を精算したい") -> Errand:
+    return agent.begin(b"RIFFfake", b"PNG", said=said)
 
 
 # --- 呼べるのは直下の子だけ ---------------------------------------------------
 
 
 def test_at_the_root_only_the_top_programs_are_offered(tmp_path: Path):
-    agent = resident_of(tmp_path, {})
-    labels, _ = agent.choices()
+    agent = resident_of(tmp_path)
+    begin(agent)
+    labels = labels_of(agent)
     assert any(label.startswith("勤怠管理") for label in labels)
     assert any(label.startswith("経費精算") for label in labels)
     assert not any("日次処理" in label for label in labels)  # まだ 1 段下
 
 
-def test_the_builtin_ways_out_are_always_offered(tmp_path: Path):
-    labels, _ = resident_of(tmp_path, {}).choices()
-    assert WAIT in labels and TEACH in labels
-    assert UP not in labels  # 根より上は無い
+def test_the_root_offers_making_something_new_instead_of_going_up(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    begin(agent)
+    labels = labels_of(agent)
+    assert MAKE in labels and BACK not in labels
 
 
-def test_choosing_a_group_walks_one_step_down(tmp_path: Path):
-    """中身を持たないまとまりは、走らせずに降りる。"""
-    agent = resident_of(tmp_path, {})
-    group = next(p for p in agent.reachable() if p.name == "勤怠管理")
-    agent.descend(group)
-    labels, _ = agent.choices()
+def test_one_step_down_shows_that_level_and_the_way_back(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    begin(agent)
+    agent.descend(next(p for p in agent.children_of(None) if p.name == "勤怠管理"))
+    labels = labels_of(agent)
     assert any("日次処理" in label for label in labels)
-    assert UP in labels
-    assert agent.ran == []
+    assert BACK in labels and MAKE not in labels
 
 
-def test_coming_back_up_lands_at_the_root(tmp_path: Path):
-    agent = resident_of(tmp_path, {})
-    agent.descend(next(p for p in agent.reachable() if p.name == "勤怠管理"))
-    agent.ascend()
-    assert agent.here.at_root
+def test_a_group_is_described_as_a_group(tmp_path: Path):
+    """中身を持たないフォルダと、走るプログラムを見分けられること。"""
+    agent = resident_of(tmp_path)
+    begin(agent)
+    group = next(label for label in labels_of(agent) if label.startswith("勤怠管理"))
+    assert "まとまり" in group
 
 
-# --- 声で呼ばれる -------------------------------------------------------------
+# --- 降りる -------------------------------------------------------------------
 
 
-def test_being_called_picks_one_of_the_things_here(tmp_path: Path):
-    agent = resident_of(tmp_path, {})
-    labels, _ = agent.choices()
-    wanted = next(label for label in labels if label.startswith("経費精算"))
-    agent.judge.backend.answers = {wanted: 5.0}
-    act = agent.hear(b"RIFFfake")
+def test_walking_reaches_a_program(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    errand = begin(agent)
+    agent.judge.backend.answers = {"経費精算": 5.0}
+    act = agent.walk()
     assert act.kind == "run"
     assert act.program.name == "経費精算"
+    assert errand.at is None  # 上位のプログラムなので降りていない
 
 
-def test_the_sound_itself_reaches_the_judge(tmp_path: Path):
+def test_walking_descends_through_a_group(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    begin(agent, "日次処理をやりたい")
+    agent.judge.backend.answers = {"勤怠管理 — 1 個のまとまり": 5.0,
+                                   "日次処理 — 予定 毎日 09:00": 5.0}
+    act = agent.walk()
+    assert act.kind == "run" and act.program.name == "日次処理"
+    assert agent.where() == "勤怠管理"
+
+
+def test_the_screen_is_looked_at_on_every_level(tmp_path: Path):
+    """**ことあるごとに画面を見る**（利用者の指示）。"""
+    agent = resident_of(tmp_path)
+    begin(agent)
+    agent.judge.backend.answers = {"勤怠管理 — 1 個のまとまり": 5.0,
+                                   "日次処理 — 予定 毎日 09:00": 5.0}
+    agent.walk()
+    assert agent.eyes.shots == 2  # 根で 1 枚、勤怠管理で 1 枚
+
+
+def test_the_level_is_shown_to_the_person_every_time(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    begin(agent)
+    agent.judge.backend.answers = {"勤怠管理 — 1 個のまとまり": 5.0,
+                                   "日次処理 — 予定 毎日 09:00": 5.0}
+    agent.walk()
+    assert len(agent.shown) >= 2  # 依頼を立てたときと、降りたとき
+
+
+def test_the_voice_goes_to_the_judge_at_every_level(tmp_path: Path):
     """**書き起こさずに音のまま渡す。** 語尾で判断が変わるため。"""
-    agent = resident_of(tmp_path, {})
-    agent.hear(b"RIFFfake")
+    agent = resident_of(tmp_path)
+    begin(agent)
+    agent.judge.backend.answers = {"経費精算": 5.0}
+    agent.walk()
     assert any(ask.audio for ask in agent.judge.backend.asked)
 
 
-def test_an_unclear_request_becomes_a_question(tmp_path: Path):
-    agent = resident_of(tmp_path, {}, words=["どちらの仕事ですか？"])
-    labels, _ = agent.choices()
-    # どれも同じ点数 → 差が開かない → 聞く
-    agent.judge.backend.answers = {label: 1.0 for label in labels}
-    act = agent.hear(b"RIFFfake")
-    assert act.kind == "ask"
-    assert act.question == "どちらの仕事ですか？"
+# --- 入って、違って、戻る -----------------------------------------------------
 
 
-def test_the_answer_is_context_not_the_decision(tmp_path: Path):
-    """人の返事に従って、**もう一度同じ道で選ぶ**。"""
-    agent = resident_of(tmp_path, {}, words=["どちらの仕事ですか？"])
-    labels, _ = agent.choices()
-    agent.judge.backend.answers = {label: 1.0 for label in labels}
-    act = agent.hear(b"RIFFfake")
-
-    wanted = next(label for label in labels if label.startswith("勤怠管理"))
-    agent.judge.backend.answers = {wanted: 9.0}
-    decided = agent.answered(act, "勤怠のほう")
-    assert decided.kind == "run" and decided.program.name == "勤怠管理"
-    assert any("勤怠のほう" in ask.text for ask in agent.judge.backend.asked)
-    assert any(e.kind == "answer" for e in agent.trail.entries())
+def test_a_wrong_branch_is_left_and_never_offered_again(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    errand = begin(agent)
+    group = next(p for p in agent.children_of(None) if p.name == "勤怠管理")
+    agent.descend(group)
+    agent.ascend()
+    assert errand.at is None
+    assert group.address in errand.excluded
+    assert not any(label.startswith("勤怠管理") for label in labels_of(agent))
 
 
-def test_with_no_judge_it_asks_instead_of_guessing(tmp_path: Path):
+def test_coming_back_is_written_down_so_the_next_errand_skips_it(tmp_path: Path):
+    """残さないと、次の依頼でまた同じ枝に潜って同じ距離を引き返す。"""
+    agent = resident_of(tmp_path, words=["経費の話で勤怠管理に入っても見つからない"])
+    begin(agent)
+    agent.descend(next(p for p in agent.children_of(None) if p.name == "勤怠管理"))
+    agent.ascend()
+    assert knowledge.lines(tmp_path / "programs") == (
+        "経費の話で勤怠管理に入っても見つからない",)
+    assert any(e.kind == "teach" for e in agent.trail.entries())
+
+
+def test_the_exclusion_is_forgotten_with_the_errand(tmp_path: Path):
+    """除外はこの依頼の中だけ。次の依頼は、また全部から選び直す。"""
+    agent = resident_of(tmp_path)
+    errand = begin(agent)
+    errand.excluded.add("勤怠管理")
+    agent.finish("終わり")
+    begin(agent, "別の用事")
+    assert any(label.startswith("勤怠管理") for label in labels_of(agent))
+
+
+def test_when_everything_is_excluded_it_gives_up_rather_than_guessing(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    errand = begin(agent)
+    for program in agent.children_of(None):
+        errand.excluded.add(program.address)
+    act = agent.walk()
+    assert act.kind == "give_up"
+    assert "処理できるものがありません" in act.why
+
+
+def test_the_dead_end_note_never_lands_at_the_workspace_root(tmp_path: Path):
+    """根に書くと、どこからも探されない場所に溜まる。"""
+    agent = resident_of(tmp_path, words=["ここではない"])
+    begin(agent)
+    agent.descend(next(p for p in agent.children_of(None) if p.name == "勤怠管理"))
+    agent.ascend()
+    assert not (tmp_path / "knowledge.yaml").exists()
+
+
+# --- 依頼 ---------------------------------------------------------------------
+
+
+def test_only_one_errand_lives_at_a_time(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    assert not agent.busy
+    begin(agent)
+    assert agent.busy
+    agent.finish("できました")
+    assert not agent.busy
+    assert agent.errand is None
+
+
+def test_what_was_heard_is_written_down_for_the_person_to_see(tmp_path: Path):
+    """判定には音を渡すが、人には言葉で見せる——取り違えに気づけるように。"""
+    agent = resident_of(tmp_path, words=["経費の精算をしたい"])
+    errand = agent.begin(b"RIFFfake", b"PNG")
+    assert errand.said == "経費の精算をしたい"
+    assert any("依頼: 経費の精算をしたい" in e.text for e in agent.trail.entries())
+
+
+def test_an_unreadable_request_still_becomes_an_errand(tmp_path: Path):
+    agent = resident_of(tmp_path, words=[])
+    errand = agent.begin(b"RIFFfake", b"PNG")
+    assert errand.said == "（聞き取れませんでした）"
+    assert agent.busy
+
+
+def test_stopping_closes_the_errand_and_clears_the_band(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    begin(agent)
+    agent.stop()
+    assert not agent.busy
+    assert agent.shown[-1] is None  # 帯を消す合図
+
+
+def test_an_undecided_level_asks_the_person_and_then_chooses(tmp_path: Path):
+    agent = resident_of(tmp_path, words=["どちらの仕事ですか？"])
+    begin(agent)
+    agent.judge.backend.answers = {label: 1.0 for label in labels_of(agent)}
+
+    def answer(_question, _choices, _note):
+        agent.judge.backend.answers = {"経費精算": 9.0}
+        return Reply(text="経費のほう")
+
+    agent._ask = answer
+    act = agent.walk()
+    assert act.kind == "run" and act.program.name == "経費精算"
+    assert any("経費のほう" in ask.text for ask in agent.judge.backend.asked)
+
+
+def test_forcing_a_stop_from_a_question_ends_the_errand(tmp_path: Path):
+    agent = resident_of(tmp_path, words=["どちら？"], replies=[Reply(stopped=True)])
+    begin(agent)
+    agent.judge.backend.answers = {label: 1.0 for label in labels_of(agent)}
+    act = agent.walk()
+    assert act.kind == "stop"
+    assert not agent.busy
+
+
+def test_with_no_judge_it_gives_up_instead_of_guessing(tmp_path: Path):
     agent = Resident(workspace(tmp_path), judge=None, trail=Trail(tmp_path))
-    assert agent.hear(b"RIFFfake").kind == "ask"
-
-
-# --- 終わったら根に戻る -------------------------------------------------------
-
-
-def test_finishing_a_program_returns_to_the_root(tmp_path: Path):
-    agent = resident_of(tmp_path, {})
-    agent.descend(next(p for p in agent.reachable() if p.name == "勤怠管理"))
-    daily = agent.reachable()[0]
-    agent.perform(Act("run", daily))
-    assert agent.here.at_root
-    assert [p.name for p in agent.ran] == ["日次処理"]
-
-
-def test_it_returns_to_the_root_even_when_the_run_blows_up(tmp_path: Path):
-    space = workspace(tmp_path)
-
-    def explode(_program):
-        raise RuntimeError("画面が落ちた")
-
-    agent = Resident(space, trail=Trail(tmp_path), run=explode)
-    agent.descend(next(p for p in space.programs if p.name == "勤怠管理"))
-    with pytest.raises(RuntimeError):
-        agent.start(space.programs[0])
-    assert agent.here.at_root
+    agent.begin(b"RIFFfake", said="何か")
+    assert agent.walk().kind == "give_up"
 
 
 # --- 時刻で動くぶんは判定器を通さない -----------------------------------------
 
 
 def test_the_schedule_does_not_go_through_the_judge(tmp_path: Path):
-    agent = resident_of(tmp_path, {})
-    run, late = agent.due(datetime(2026, 9, 21, 9, 30))
+    agent = resident_of(tmp_path)
+    run, _late = agent.due(datetime(2026, 9, 21, 9, 30))
     assert [p.name for p in run] == ["日次処理"]
     assert agent.judge.backend.asked == []  # 決められる場所では呼ばない
 
@@ -185,7 +317,7 @@ def test_a_proposal_changes_nothing_until_a_person_approves(tmp_path: Path):
 
     changed = book.approve(book.pending()[0], workspace=space,
                            trail=Trail(tmp_path))
-    assert changed == ["elements\\socia\\ログイン\\element.yaml"] or changed
+    assert changed
     assert (tmp_path / "elements" / "socia" / "ログイン" / "element.yaml").exists()
     assert book.pending() == []
 
@@ -235,10 +367,17 @@ def test_knowledge_can_be_proposed_and_lands_on_the_node(tmp_path: Path):
                           body="土日は日次処理を動かさない",
                           extra={"said": "土日はやらないで"}))
     book.approve(book.pending()[0], workspace=space)
-    from r10.agent import knowledge
-
     assert knowledge.lines(tmp_path / "programs" / "勤怠管理") == (
         "土日は日次処理を動かさない",)
+
+
+def test_a_proposal_cannot_drop_knowledge_at_the_workspace_root(tmp_path: Path):
+    """提案の側からも同じ門を通す。承認 1 回で根が汚れない。"""
+    workspace(tmp_path)
+    book = Book(tmp_path)
+    book.propose(Proposal("knowledge", ".", "全体のこと", body="土日は動かさない"))
+    with pytest.raises(Refused, match="直下には覚えられません"):
+        book.approve(book.pending()[0])
 
 
 # --- 作り方を選ばせる ---------------------------------------------------------
@@ -278,10 +417,112 @@ def test_a_draft_comes_back_without_its_fence(tmp_path: Path):
     assert authoring.draft(judge, "何か") == "name: a.b\ntitle: c"
 
 
-def test_a_proposal_cannot_drop_knowledge_at_the_workspace_root(tmp_path: Path):
-    """提案の側からも同じ門を通す。承認 1 回で根が汚れない。"""
-    workspace(tmp_path)
-    book = Book(tmp_path)
-    book.propose(Proposal("knowledge", ".", "全体のこと", body="土日は動かさない"))
-    with pytest.raises(Refused, match="直下には覚えられません"):
-        book.approve(book.pending()[0])
+# --- 答えの形 -----------------------------------------------------------------
+
+
+def test_a_reply_says_what_it_carried():
+    assert Reply(text="はい").describe() == "「はい」と書いた"
+    assert "声で答えた" in Reply(wav=b"x").describe()
+    assert Reply(stopped=True).describe() == "（強制終了）"
+    assert Reply().describe() == "（何も答えなかった）"
+
+
+def test_an_act_knows_when_the_walk_is_over():
+    assert Act("run").terminal and Act("give_up").terminal
+    assert not Act("again").terminal and not Act("enter").terminal
+
+
+# --- 根では「これなの？」と確かめる -------------------------------------------
+
+
+def test_a_thin_win_at_the_root_is_checked_with_the_person(tmp_path: Path):
+    """木に無い依頼は**上位が団子になる**。1 位と 2 位の差だけでは見抜けない。"""
+    from r10.agent.resident import MAKE, SURE
+
+    agent = resident_of(tmp_path)
+    begin(agent, "焼きそばを作りたい")
+    # 1 位と 2 位の差は開いている（判定器は迷っていない）のに、
+    # 「どれでもない」との差が薄い、という形。
+    agent.judge.backend.answers = {"経費精算": 2.0, MAKE: 1.0,
+                                   "勤怠管理 — 1 個のまとまり": -5.0}
+    agent._ask = lambda q, c, n: Reply(choice=SURE)
+    act = agent.walk()
+    assert act.kind == "run" and act.program.name == "経費精算"
+
+
+def test_the_question_names_what_it_thinks_it_heard(tmp_path: Path):
+    from r10.agent.resident import MAKE, SURE
+
+    agent = resident_of(tmp_path)
+    begin(agent, "焼きそばを作りたい")
+    labels = labels_of(agent)
+    agent.judge.backend.answers = {labels[0]: 2.0, MAKE: 1.0}
+    asked: list[str] = []
+
+    def ask(question, choices, note):
+        asked.append(question)
+        return Reply(choice=SURE)
+
+    agent._ask = ask
+    agent.walk()
+    assert "焼きそばを作りたい" in asked[0]
+    assert "のことですか" in asked[0]
+
+
+def test_saying_it_is_wrong_turns_into_making_something_new(tmp_path: Path):
+    from r10.agent.resident import ELSE, MAKE
+
+    agent = resident_of(tmp_path)
+    begin(agent, "焼きそばを作りたい")
+    labels = labels_of(agent)
+    agent.judge.backend.answers = {labels[0]: 2.0, MAKE: 1.0}
+    agent._ask = lambda q, c, n: Reply(choice=ELSE)
+    act = agent.walk()
+    assert act.kind == "make"
+
+
+def test_explaining_more_sends_it_back_to_choose_again(tmp_path: Path):
+    """「もっと聞かせて」で得た話は、**同じ階層で選び直す**材料になる。"""
+    from r10.agent.resident import MAKE
+
+    agent = resident_of(tmp_path)
+    begin(agent, "あれをやりたい")
+    labels = labels_of(agent)
+    agent.judge.backend.answers = {labels[0]: 2.0, labels[1]: 1.8, MAKE: 1.0}
+
+    def explain(_q, _c, _n):
+        agent.judge.backend.answers = {"経費精算": 9.0}
+        return Reply(text="領収書を出したいんだ")
+
+    agent._ask = explain
+    act = agent.walk()
+    assert act.kind == "run" and act.program.name == "経費精算"
+    assert any("領収書を出したいんだ" in ask.text for ask in agent.judge.backend.asked)
+
+
+def test_a_clear_win_is_not_questioned(tmp_path: Path):
+    """はっきりしているときに毎回確かめない。**煩わしさも失敗のうち。**"""
+    from r10.agent.resident import MAKE
+
+    agent = resident_of(tmp_path)
+    begin(agent, "経費を精算したい")
+    agent.judge.backend.answers = {"経費精算": 9.0, MAKE: -9.0}
+    asked: list[str] = []
+    agent._ask = lambda q, c, n: asked.append(q) or Reply(stopped=True)
+    act = agent.walk()
+    assert act.kind == "run" and asked == []
+
+
+def test_a_thin_win_deeper_down_just_goes_back_up(tmp_path: Path):
+    """深い階層では BACK が同じ役目をするので、同じ検査は要らない。"""
+    from r10.agent.resident import BACK
+
+    agent = resident_of(tmp_path)
+    begin(agent, "何か")
+    agent.descend(next(p for p in agent.children_of(None) if p.name == "勤怠管理"))
+    agent.judge.backend.answers = {BACK: 2.0, "日次処理 — 予定 毎日 09:00": 1.0}
+    asked: list[str] = []
+    agent._ask = lambda q, c, n: asked.append(q) or Reply(stopped=True)
+    agent.advance()
+    assert agent.errand.at is None  # 戻った
+    assert asked == []

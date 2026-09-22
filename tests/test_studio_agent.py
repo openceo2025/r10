@@ -65,6 +65,96 @@ def test_the_circle_waits_in_the_corner_from_the_start(studio):
     assert studio.overlay.mode == IDLE
 
 
+def test_waiting_shows_two_buttons_and_working_shows_one(studio):
+    """46px の丸にボタンは 2 つ入らない。待っているときだけ横に伸びる。"""
+    from r10.studio.overlay import (COUNT, IDLE, LISTEN, RUN, SIZE, WAITING,
+                                    WIDE)
+
+    for mode in (IDLE, WAITING):
+        studio.overlay.set_mode(mode)
+        assert studio.overlay.width == WIDE, mode
+    for mode in (LISTEN, COUNT, RUN):
+        studio.overlay.set_mode(mode)
+        assert studio.overlay.width == SIZE, mode
+    studio.overlay.set_mode(IDLE)
+
+
+def test_the_two_buttons_are_told_apart_by_where_you_press(studio):
+    from r10.studio.overlay import CAMERA, IDLE, MIC, RUN, SIZE
+
+    studio.overlay.set_mode(IDLE)
+    assert studio.overlay.which(10) == MIC
+    assert studio.overlay.which(SIZE + 20) == CAMERA
+    studio.overlay.set_mode(RUN)
+    assert studio.overlay.which(SIZE + 20) == MIC  # 丸 1 つなら押し分けない
+    studio.overlay.set_mode(IDLE)
+
+
+def test_the_countdown_lives_in_the_circle(studio):
+    from r10.studio.overlay import COUNT, IDLE
+
+    studio.overlay.set_count(3)
+    assert studio.overlay.mode == COUNT and studio.overlay.count == 3
+    studio.overlay.set_mode(IDLE)
+
+
+def test_the_band_shows_the_errand_and_hides_when_it_ends(studio):
+    """**人が監視できる場所を 1 つ決める。** 依頼の間だけ出る。"""
+    from r10.agent.resident import Errand
+
+    studio.show_errand(Errand(said="経費を精算したい"))
+    studio.update()
+    assert studio._band_out
+    assert "経費を精算したい" in studio.band_said.cget("text")
+    assert "いま:" in studio.band_where.cget("text")
+    studio.show_errand(None)
+    studio.update()
+    assert not studio._band_out
+
+
+def test_the_band_has_a_way_out(studio):
+    studio.start_resident()
+    studio.resident.begin(said="何か")
+    studio.update()
+    assert studio._band_out
+    studio.force_stop()
+    studio.update()
+    assert not studio._band_out
+    assert not studio.resident.busy
+
+
+def test_an_answer_carries_whatever_the_person_gave(studio):
+    from r10.studio.answer import AnswerDialog
+
+    got: dict = {}
+    dialog = AnswerDialog(studio, "どちらですか？", ["あ", "い"],
+                          on_done=lambda reply: got.setdefault("r", reply))
+    studio.update()
+    dialog.entry.insert(0, "こっち")
+    dialog.pick(1)
+    studio.update()
+    assert got["r"].choice == "い" and got["r"].text == "こっち"
+
+
+def test_closing_the_question_window_counts_as_stopping(studio):
+    """**呼ばれないまま待ち続ける道を作らない。**"""
+    from r10.studio.answer import AnswerDialog
+
+    got: dict = {}
+    dialog = AnswerDialog(studio, "ん？",
+                          on_done=lambda reply: got.setdefault("r", reply))
+    studio.update()
+    dialog.stop()
+    studio.update()
+    assert got["r"].stopped
+
+
+def test_looking_at_the_screen_works_from_the_main_thread(studio):
+    """丸の 📷 は本体側から `look()` を呼ぶ。自分待ちで固まらないこと。"""
+    png = studio.look()
+    assert png is None or png[:4] == bytes([0x89, 0x50, 0x4E, 0x47])
+
+
 def test_opening_the_studio_is_written_in_the_day(studio):
     studio.start_resident()
     assert "start" in [e.kind for e in studio.trail.entries()]

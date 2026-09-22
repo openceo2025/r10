@@ -1,0 +1,197 @@
+"""人に聞く窓 — 依頼の途中で、r10 が分からなくなったときに出る 1 枚。
+
+判定器が決められなかったとき、失敗のあと次をどうするか決めるとき、木を
+書き換えてよいか確かめるとき。**聞き方は 1 つに揃えてある**——出る場所も
+ボタンの並びも同じなら、人は毎回読み直さずに済む。
+
+答え方は 4 つあり、**好きに混ぜられる**。
+
+``選択肢``    r10 が用意した道。押せばそれで決まる
+``打つ``      自由に書く
+``話す``      押している間だけ録る。**音のまま**判定器に渡る
+``見せる``    いま画面に出ているものを 1 枚撮って渡す
+
+音も画像も、**書き起こさずにそのまま**渡す（docs/DECISIONS.md D-048）。
+撮るときは r10 の窓を引っ込めるので、自分の質問文を読み返すことはない。
+
+そして**どの窓にも強制終了がある**。依頼は 1 件しか生きないので、間違った
+依頼に入ったまま抜けられないのがいちばん困る（利用者の指示）。
+"""
+
+from __future__ import annotations
+
+import tkinter as tk
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+BG = "#f4f5f7"
+CARD = "#ffffff"
+LINE = "#d8dce2"
+INK = "#1b1f24"
+SUB = "#6a737d"
+BAD = "#cf222e"
+GOOD = "#1a7f37"
+UI = ("Meiryo UI", 10)
+UI_SMALL = ("Meiryo UI", 9)
+
+
+@dataclass
+class Reply:
+    """人が返したもの。**空でも「答えなかった」という答え**として扱う。"""
+
+    text: str = ""
+    wav: bytes | None = None
+    png: bytes | None = None
+    choice: str = ""  # 選択肢を押したなら、その文
+    index: int = -1  # 選択肢の何番目か
+    stopped: bool = False  # 強制終了
+
+    @property
+    def empty(self) -> bool:
+        return not (self.text or self.wav or self.png or self.choice)
+
+    def describe(self) -> str:
+        """記録と、判定器に渡す文脈のための 1 行。"""
+        if self.stopped:
+            return "（強制終了）"
+        bits = []
+        if self.choice:
+            bits.append(f"「{self.choice}」を選んだ")
+        if self.text:
+            bits.append(f"「{self.text}」と書いた")
+        if self.wav:
+            bits.append("声で答えた")
+        if self.png:
+            bits.append("画面を見せた")
+        return "、".join(bits) or "（何も答えなかった）"
+
+
+class AnswerDialog(tk.Toplevel):
+    """1 つの問いと、その答え方ぜんぶ。
+
+    ``on_done`` は必ず 1 度だけ呼ばれる。窓を閉じられたときも
+    ``Reply(stopped=True)`` で呼ぶ——**呼ばれないまま待ち続ける道を作らない**。
+    """
+
+    def __init__(self, app: Any, question: str, choices: Sequence[str] = (),
+                 *, on_done: Callable[[Reply], None], note: str = ""):
+        super().__init__(app)
+        self.app = app
+        self.on_done = on_done
+        self.choices = [str(c) for c in choices]
+        self.wav: bytes | None = None
+        self.png: bytes | None = None
+        self._answered = False
+
+        self.title("r10 から質問")
+        self.configure(bg=BG)
+        self.geometry("560x400" if self.choices else "560x300")
+        self.transient(app)
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self.stop)
+
+        tk.Label(self, text=question, bg=BG, fg=INK, font=("Meiryo UI", 12),
+                 wraplength=510, justify="left", anchor="w").pack(
+            fill="x", padx=18, pady=(16, 6))
+        if note:
+            tk.Label(self, text=note, bg=BG, fg=SUB, font=UI_SMALL,
+                     wraplength=510, justify="left", anchor="w").pack(
+                fill="x", padx=18, pady=(0, 6))
+
+        from r10.studio.app import button
+
+        self._button = button
+        if self.choices:
+            box = tk.Frame(self, bg=BG)
+            box.pack(fill="x", padx=18, pady=(2, 8))
+            for index, text in enumerate(self.choices):
+                tk.Button(box, text=text, font=UI, bg=CARD, fg=INK, bd=0,
+                          anchor="w", padx=12, pady=8, cursor="hand2",
+                          highlightthickness=1, highlightbackground=LINE,
+                          wraplength=500, justify="left",
+                          command=lambda i=index: self.pick(i)).pack(
+                    fill="x", pady=2)
+
+        tk.Label(self, text="自由に書く / 話す / 画面を見せる（混ぜて使えます）",
+                 bg=BG, fg=SUB, font=UI_SMALL, anchor="w").pack(
+            fill="x", padx=18, pady=(6, 2))
+        self.entry = tk.Entry(self, font=UI, bg=CARD, fg=INK, bd=0,
+                              highlightthickness=1, highlightbackground=LINE)
+        self.entry.pack(fill="x", padx=18, ipady=6)
+        self.entry.bind("<Return>", lambda _e: self.send())
+        self.entry.focus_set()
+
+        self.extra = tk.Label(self, text="", bg=BG, fg=GOOD, font=UI_SMALL,
+                              anchor="w")
+        self.extra.pack(fill="x", padx=18, pady=(4, 0))
+
+        row = tk.Frame(self, bg=BG)
+        row.pack(fill="x", padx=16, pady=(10, 14))
+        self.talk = tk.Button(row, text="押しながら話す", font=UI, bg=CARD, fg=INK,
+                              bd=0, padx=14, pady=7, cursor="hand2",
+                              highlightthickness=1, highlightbackground=LINE)
+        self.talk.pack(side="left", padx=3)
+        self.talk.bind("<ButtonPress-1>", lambda _e: self.talk_start())
+        self.talk.bind("<ButtonRelease-1>", lambda _e: self.talk_stop())
+        button(row, "画面を見せる", self.shoot).pack(side="left", padx=3)
+        button(row, "送る", self.send, primary=True).pack(side="right", padx=3)
+        tk.Button(row, text="強制終了", font=UI, bg=CARD, fg=BAD, bd=0,
+                  padx=14, pady=7, cursor="hand2", highlightthickness=1,
+                  highlightbackground=BAD, command=self.stop).pack(
+            side="right", padx=3)
+
+    # -- 答える ------------------------------------------------------------
+
+    def pick(self, index: int) -> None:
+        self._finish(Reply(text=self.entry.get().strip(), wav=self.wav,
+                           png=self.png, choice=self.choices[index],
+                           index=index))
+
+    def send(self) -> None:
+        self._finish(Reply(text=self.entry.get().strip(), wav=self.wav,
+                           png=self.png))
+
+    def stop(self) -> None:
+        self._finish(Reply(stopped=True))
+
+    def _finish(self, reply: Reply) -> None:
+        if self._answered:
+            return
+        self._answered = True
+        done, self.on_done = self.on_done, lambda _r: None
+        try:
+            self.destroy()
+        finally:
+            done(reply)
+
+    # -- 話す・見せる ------------------------------------------------------
+
+    def talk_start(self) -> None:
+        if self.app.start_listening():
+            self.talk.config(text="聞いています…", fg=BAD)
+
+    def talk_stop(self) -> None:
+        self.talk.config(text="押しながら話す", fg=INK)
+        wav = self.app.stop_listening()
+        if wav:
+            from r10.audio import seconds_of
+
+            self.wav = wav
+            self._note(f"声 {seconds_of(wav):.1f} 秒")
+
+    def shoot(self) -> None:
+        """いまの画面を 1 枚。**この窓は撮る間だけ引っ込む。**"""
+        self.withdraw()
+        self.update_idletasks()
+        try:
+            self.png = self.app.look()
+        finally:
+            self.deiconify()
+            self.lift()
+        self._note("画面を 1 枚")
+
+    def _note(self, added: str) -> None:
+        had = [t for t in (self.extra.cget("text") or "").split("、") if t]
+        if added not in had:
+            had.append(added)
+        self.extra.config(text="、".join(had) + " を添えます")

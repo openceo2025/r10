@@ -164,9 +164,15 @@ class Judge:
         if allow_ask and best == ASK_TEXT:
             ask, reason = True, "判定器が「人に聞く」を選びました"
         elif gap < margin:
-            ask = True
+            # **聞けないと言われたなら、必ず選ぶ。** ここで ask を立てると
+            # ``index`` が -1 のまま返り、呼んだ側が ``choices[-1]`` を——
+            # つまり**いちばん最後の選択肢を黙って**——選ぶことになる。
+            # 実際に、常駐の「返事のあと」でそれが起きた。
+            ask = allow_ask
             reason = (f"1 位と 2 位の差が {gap:.2f}（しきい値 {margin:.2f}）しか"
                       f"ありません: 「{best}」と「{ranked[1][0]}」")
+            if not ask:
+                reason = f"迷いましたが、聞けないので「{best}」にしました（差 {gap:.2f}）"
         else:
             reason = f"「{best}」（差 {gap:.2f}）"
 
