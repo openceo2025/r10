@@ -214,6 +214,7 @@ r10 judge "いま見えているのは何ですか" "勤務表" "エディタ" "
 | [docs/CHATGPT_SKILL.md](docs/CHATGPT_SKILL.md) | ChatGPT に貼るスキル文書 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 層構造、将来のカメラ移行、corpport との関係 |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | 設計判断とその経緯 |
+| [docs/MOVE.md](docs/MOVE.md) | 別の PC に移す（zip と conda と判定器） |
 | [docs/AGENT.md](docs/AGENT.md) | 判定器と常駐（SLM を使う層）の作り |
 
 ## 練習用のモック業務システム
