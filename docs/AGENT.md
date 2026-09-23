@@ -107,8 +107,8 @@ python -m pytest tests/test_judge.py tests/test_judge_steps.py \
 
 ```bash
 python -m pytest tests/test_judge_live.py -q
-r10 judge "いま見えているのは何ですか" "勤務表" "エディタ" "ブラウザ" --look
-r10 senses          # 目と耳が本当に届いているか（3 回ずつ・20 秒）
+python -m r10.cli judge "いま見えているのは何ですか" "勤務表" "エディタ" "ブラウザ" --look
+python -m r10.cli senses     # 目と耳が本当に届いているか（3 回ずつ・20 秒）
 ```
 
 手で 1 問ずつ試すなら、管理画面の**実験室**タブ。相手（手元の SLM / Jev）、

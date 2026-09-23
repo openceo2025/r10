@@ -117,3 +117,45 @@ def test_doctor_reports_the_environment(capsys):
     out = capsys.readouterr().out
     assert "DPI awareness" in out
     assert "OCR エンジン" in out
+
+
+# --- 短いコマンドが打てるか ---------------------------------------------------
+
+
+def test_the_doctor_says_where_the_short_command_went(monkeypatch, tmp_path):
+    """`pip install --user` だと、Scripts が PATH に無いことがある（実際に無かった）。
+
+    「r10 は認識されていません」だけでは、入っていないのか PATH の問題なのか
+    分からない。**在り処と、打つ 1 行を出す。**
+    """
+    import os
+
+    from r10.cli import where_r10
+
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    (scripts / ("r10.exe" if os.name == "nt" else "r10")).write_text("", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr("r10.cli.script_dirs", lambda: [scripts])
+
+    said = where_r10()
+    assert "PATH にありません" in said
+    assert str(scripts) in said
+    assert "python -m r10.cli" in said
+    assert "setx PATH" in said
+
+
+def test_the_doctor_is_quiet_when_the_command_works(monkeypatch):
+    from r10.cli import where_r10
+
+    monkeypatch.setattr("shutil.which", lambda _name: r"C:\somewhere\r10.exe")
+    assert where_r10().startswith("OK")
+
+
+def test_it_says_how_to_install_when_there_is_no_script(monkeypatch, tmp_path):
+    from r10.cli import where_r10
+
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr("r10.cli.script_dirs", lambda: [tmp_path / "nope"])
+    said = where_r10()
+    assert "python -m r10.cli" in said and "pip install -e ." in said

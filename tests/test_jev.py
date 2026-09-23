@@ -40,7 +40,7 @@ def fake(probabilities: dict[str, float], confidence: float = 0.8):
                                        "confidence": confidence}},
                 "usage": {"input_tokens": 312, "output_tokens": 0}}
 
-    engine = Jev(key="test-key")
+    engine = Jev(key="sk-" + "t" * 40)
     engine._post = post  # type: ignore[method-assign]
     engine.sent = sent  # type: ignore[attr-defined]
     return engine
@@ -56,7 +56,7 @@ def test_without_a_key_it_says_which_one(monkeypatch):
 
 
 def test_with_a_key_it_names_the_model_and_says_it_is_outside():
-    usable, detail = Jev(key="k", model="jev-latest").available()
+    usable, detail = Jev(key="sk-" + "a" * 40, model="jev-latest").available()
     assert usable
     assert "jev-latest" in detail and "外部" in detail
 
@@ -162,3 +162,39 @@ def test_a_close_call_still_goes_to_the_human():
     engine = fake({"あ": 0.52, "い": 0.48})
     got = Judge(engine, margin=0.7).choose("q", ["あ", "い"])
     assert got.ask and got.margin < 0.7
+
+
+# --- 入れ間違いは、送る前に言う -----------------------------------------------
+
+
+def test_a_url_in_the_key_is_caught_before_sending():
+    """実際に、キーのつもりでコンソールの URL が入っていた。
+
+    送れば 401 は返るが、その文面からは「キーが違う」のか「キーではない
+    ものが入っている」のかが分からない。
+    """
+    usable, detail = Jev(key="https://console.typesafe.ai/keys/abcdefghij").available()
+    assert not usable
+    assert "URL が入っています" in detail
+
+
+def test_a_bearer_prefix_is_caught():
+    usable, detail = Jev(key="Bearer sk-abcdefghijklmnop").available()
+    assert not usable and "Bearer" in detail
+
+
+def test_something_too_short_is_caught():
+    usable, detail = Jev(key="sk-123").available()
+    assert not usable and "短すぎます" in detail
+
+
+def test_a_key_shaped_thing_passes():
+    assert Jev(key="sk-" + "a" * 40).available()[0]
+
+
+def test_the_key_never_appears_in_what_it_says():
+    """**鍵そのものは出さない。** 記録にもログにも残るため。"""
+    secret = "https://console.typesafe.ai/keys/" + "z" * 20
+    _usable, detail = Jev(key=secret).available()
+    assert secret not in detail
+    assert "z" * 20 not in detail

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -171,6 +172,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"  マイク         : －  {exc}".splitlines()[0])
 
+    print("  r10 コマンド   : " + where_r10())
+
     try:
         from r10 import window as win
 
@@ -181,6 +184,44 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"  ウィンドウ     : NG  {exc}")
     return 0 if usable_any else 1
+
+
+def script_dirs() -> list[Path]:
+    """``r10.exe`` が置かれうる場所。ユーザー領域を先に見る。"""
+    import sysconfig
+
+    out: list[Path] = []
+    for scheme in (f"{os.name}_user", sysconfig.get_default_scheme()):
+        try:
+            out.append(Path(sysconfig.get_path("scripts", scheme)))
+        except (KeyError, ValueError):
+            continue
+    return out
+
+
+def where_r10() -> str:
+    """``r10`` と打てるか。打てないなら、**どこに在って何をすればいいか**。
+
+    `pip install --user` で入れると、``r10.exe`` はユーザー領域の Scripts に
+    置かれる。**そこが PATH に入っていないことがある**（実際に入っていな
+    かった）。「r10 は認識されていません」だけでは、入っていないのか PATH の
+    問題なのか分からない。
+    """
+    from shutil import which
+
+    found = which("r10")
+    if found:
+        return f"OK  {found}"
+    for folder in script_dirs():
+        exe = folder / ("r10.exe" if os.name == "nt" else "r10")
+        if exe.exists():
+            return ("－  入っていますが PATH にありません\n"
+                    f"       {exe}\n"
+                    "       すぐ使うなら: python -m r10.cli <コマンド>\n"
+                    "       短く打ちたいなら、この 1 行のあと開き直してください:\n"
+                    f'       setx PATH "%PATH%;{folder}"')
+    return ('－  入っていません（python -m r10.cli で同じことができます）\n'
+            '       入れるなら: pip install -e .')
 
 
 # ---------------------------------------------------------------------------

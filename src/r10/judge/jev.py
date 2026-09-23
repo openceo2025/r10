@@ -56,6 +56,27 @@ QUESTION = "next"
 TINY = 1e-9
 
 
+def looks_wrong(key: str) -> str:
+    """APIキーに見えないものが入っていたら、その理由。
+
+    実際に、キーのつもりで**コンソールの URL** が入っていた。送ってみれば
+    401 が返るが、**打ち間違いは送る前に言えるなら言うほうがいい**——
+    401 の文面からは「キーが違う」のか「キーではないものが入っている」のか
+    が分からない。中身そのものは出さない。
+    """
+    text = key.strip()
+    if text.startswith(("http://", "https://")):
+        return ("URL が入っています。console.typesafe.ai で発行した"
+                "APIキーのほうを入れてください")
+    if text.lower().startswith("bearer "):
+        return "「Bearer 」は要りません。キーだけを入れてください"
+    if len(text) < 16:
+        return f"短すぎます（{len(text)} 文字）"
+    if any(ch.isspace() for ch in text):
+        return "空白や改行が混ざっています"
+    return ""
+
+
 class Jev:
     """Jev に選ばせる。**選ぶだけ。文章は書けない。**"""
 
@@ -76,6 +97,9 @@ class Jev:
     def available(self) -> tuple[bool, str]:
         if not self._key:
             return False, f"{ENV_KEY} が設定されていません"
+        wrong = looks_wrong(self._key)
+        if wrong:
+            return False, f"{ENV_KEY} の中身がおかしいようです（{wrong}）"
         return True, f"{self.model} @ {self.base}（文字だけ・外部）"
 
     def describe(self) -> str:

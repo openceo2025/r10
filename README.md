@@ -75,15 +75,20 @@ python -m r10.cli studio    # 入れてあるならこちらでも
 
 コマンド:
 
+**`python -m r10.cli` と打ってください。** `pip install -e .` は `r10` という
+短いコマンドも作りますが、置かれる先（ユーザー領域の `Scripts`）が PATH に
+入っていないことがあります。`python -m r10.cli doctor` がその場所と、PATH に
+足す 1 行を教えます。
+
 ```bash
-r10 doctor                                   # 環境の自己診断
-r10 scan --window socia                      # 画面の文字を一覧（ChatGPT に貼る）
-r10 run elements/socia/attendance/日次計算/element.yaml --dry
+python -m r10.cli doctor                     # 環境の自己診断
+python -m r10.cli scan --window socia        # 画面の文字を一覧（ChatGPT に貼る）
+python -m r10.cli run elements/socia/attendance/日次計算/element.yaml --dry
 ```
 
 **OCR は実行要素ごとに `options: {ocr: windows}` のように選びます。** 書かなければ、
 入っているものから NDLOCR-Lite → Windows OCR → RapidOCR の順で選ばれます。
-`r10 doctor` で今どれが使えるか分かります。
+`python -m r10.cli doctor` で今どれが使えるか分かります。
 
 - **Windows OCR** — 何も入れずに動きます。短い語や表の 1 文字のセルを別々に
   拾えるので、**表を扱う要素はこれ**にしてください（実測、D-039）
@@ -169,7 +174,7 @@ r10 が表の行に赤い記号を描き、モデルは記号を 1 文字返す�
 判断はすべて「きょう」タブに残る。何と何を比べて何点だったかまで見られる。
 
 ```bash
-r10 judge "いま見えているのは何ですか" "勤務表" "エディタ" "ブラウザ" --look
+python -m r10.cli judge "いま見えているのは何ですか" "勤務表" "エディタ" "ブラウザ" --look
 ```
 
 ### 入れる
@@ -235,7 +240,7 @@ python -m http.server 8010 -d fixtures/socia
 
 ```bash
 python tools/open_fixture.py --page menu.html --zoom 5   # 既知の状態に戻す
-r10 run elements/socia/attendance/日次計算/element.yaml --yes
+python -m r10.cli run elements/socia/attendance/日次計算/element.yaml --yes
 ```
 
 `?today=15` を付けると「今日」を固定できる（曜日に左右されずに試せる）。

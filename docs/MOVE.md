@@ -59,14 +59,14 @@ pip install -e ".[ocr-windows]"
 ### 確かめる
 
 ```bash
-r10 doctor
+python -m r10.cli doctor
 ```
 
 これが**足りないものを全部名指しする**。OCR、画面取得、マイク、判定器、
 ウィンドウ。緑になっていないところだけ直せばいい。
 
 ```bash
-python -m pytest -q     # 542 passed（OCR も画面も無くて通る）
+python -m pytest -q     # 576 passed（OCR も画面も無くて通る）
 python studio.py        # 管理画面
 ```
 
@@ -75,6 +75,7 @@ python studio.py        # 管理画面
 | 症状 | 直し方 |
 |---|---|
 | `No module named 'r10'` | `pip install -e .` をしていない（`src/` に入っているため） |
+| `'r10' は認識されていません` | 短いコマンドは**ユーザー領域の Scripts** に置かれ、そこが PATH に無いことがある。`python -m r10.cli …` と打つか、`doctor` が出す `setx PATH …` の 1 行を実行して開き直す |
 | `No module named 'mss'` | 同上。管理画面は押す前に画面で教えてくれる（D-035） |
 | Windows OCR が NG | `pip install -e ".[ocr-windows]"`。`winsdk` は PyPI にベータしか無いので `>=1.0.0b10` で指定してある |
 | `win32gui` が無い | conda 環境で稀に起きる。`pip install --force-reinstall pywin32` |
@@ -122,14 +123,14 @@ mmproj が並んで置かれ、r10 はそこを探す。
 ```
 
 **すでに入れてある gemma では足りないことがある。** mmproj が隣に無ければ、
-r10 は「目と耳を持つモデルが見つかりません」と言う。`r10 doctor` で分かる。
+r10 は「目と耳を持つモデルが見つかりません」と言う。`doctor` で分かる。
 
 別の場所に置くなら、gguf の場所を `R10_JUDGE_MODEL` に入れる。
 
 ### 確かめる
 
 ```bash
-r10 doctor
+python -m r10.cli doctor
 ```
 
 ```
@@ -140,10 +141,29 @@ r10 doctor
 立ち上げは r10 が自分でやる（`autostart`）。1 回だけ聞いてみるなら:
 
 ```bash
-r10 judge "いま見えているのは何ですか" "勤務表" "エディタ" "ブラウザ" --look
+python -m r10.cli judge "いま見えているのは何ですか" "勤務表" "エディタ" "ブラウザ" --look
 ```
 
 設定は `%LOCALAPPDATA%\r10\judge.json`。
+
+目と耳が**本当に届いているか**は、当てさせて確かめられる（D-050）。
+
+```bash
+python -m r10.cli senses
+```
+
+### 外の判定器（Jev）を使うなら
+
+実験室で見比べるときだけ。**画像も音も渡せず、state は社外に出る**（D-051）。
+
+```bash
+setx TYPESAFE_API_KEY "＜console.typesafe.ai で発行したキー＞"
+```
+
+`setx` はレジストリに書くので**再起動しても残る**。ただし**すでに開いている
+窓には効かない**——打ったあと、コマンドプロンプトと管理画面を開き直すこと。
+
+入れ間違い（URL を貼る、`Bearer ` を付ける、短すぎる）は、送る前に言う。
 
 ---
 
