@@ -77,6 +77,26 @@ def looks_wrong(key: str) -> str:
     return ""
 
 
+def stored_key() -> str:
+    """``setx`` で入れたキーを、**このプロセスの環境変数に無くても**読む。
+
+    ``setx`` はレジストリ（HKCU\\Environment）に書くだけで、すでに開いている
+    ターミナルにも、そこから起動した管理画面にも届かない。実際に「入れたのに
+    設定されていないと言われる」が起きた。開き直せば直るが、**r10 の側で
+    読みに行けば開き直さなくていい**。Windows 以外では何もしない。
+    """
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            value, _kind = winreg.QueryValueEx(key, ENV_KEY)
+    except OSError:
+        return ""
+    return str(value or "").strip()
+
+
 class Jev:
     """Jev に選ばせる。**選ぶだけ。文章は書けない。**"""
 
@@ -85,7 +105,7 @@ class Jev:
 
     def __init__(self, key: str = "", *, base: str = "", model: str = "",
                  timeout: float = 30.0) -> None:
-        self._key = key or os.environ.get(ENV_KEY, "")
+        self._key = key or os.environ.get(ENV_KEY, "") or stored_key()
         self.base = (base or os.environ.get(ENV_BASE) or DEFAULT_BASE).rstrip("/")
         self.model = model or DEFAULT_MODEL
         self.timeout = timeout
@@ -96,7 +116,8 @@ class Jev:
 
     def available(self) -> tuple[bool, str]:
         if not self._key:
-            return False, f"{ENV_KEY} が設定されていません"
+            return False, (f"{ENV_KEY} が設定されていません"
+                           f"（setx {ENV_KEY} <キー> で入れられます）")
         wrong = looks_wrong(self._key)
         if wrong:
             return False, f"{ENV_KEY} の中身がおかしいようです（{wrong}）"

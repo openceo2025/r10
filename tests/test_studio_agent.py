@@ -123,6 +123,24 @@ def test_the_band_has_a_way_out(studio):
     assert not studio.resident.busy
 
 
+def test_a_run_that_an_errand_started_closes_the_errand(studio, monkeypatch):
+    """実行が終わったら依頼も閉じる。**落ちずに**（to_root が残っていて落ちた）。"""
+    from datetime import datetime
+
+    import r10.studio.app as app_module
+    from r10.session import RunResult
+
+    monkeypatch.setattr(app_module, "Result", lambda *_a, **_k: None)
+    studio.start_resident()
+    studio.resident.begin(said="毎日のレポート")
+    studio._finished(RunResult("codex/mind-atlas", datetime.now(), 1.0, "ok", "ok"))
+    studio.update()
+    assert not studio.resident.busy
+    assert not studio._band_out
+    # 依頼なしで走らせた実行でも落ちない
+    studio._finished(RunResult("何か", datetime.now(), 1.0, "failed", "x"))
+
+
 def test_an_answer_carries_whatever_the_person_gave(studio):
     from r10.studio.answer import AnswerDialog
 

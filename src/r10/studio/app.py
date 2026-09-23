@@ -1715,7 +1715,7 @@ class Studio(tk.Tk):
         self.overlay.set_level(0.0)
         self.overlay.set_mode(IDLE)
         if self.resident is not None:
-            self.resident.to_root()
+            self._close_errand(result)
         show_editors(getattr(self, "_hidden_editors", []))
         self._hidden_editors = []
         self.session = None
@@ -1727,6 +1727,21 @@ class Studio(tk.Tk):
         self.refresh_all()
         self._refresh_today()
         Result(self, result)
+
+    def _close_errand(self, result: RunResult) -> None:
+        """実行が終わったら、その実行を呼んだ依頼を閉じる。
+
+        成功/失敗/わからないを判定器に聞く道（docs/AGENT_PLAN.md の 4）が
+        できるまでは、**実行の結果をそのまま依頼の終わりとして書く**。
+        閉じないと「依頼中」のまま残り、次にマイクを押しても新しい依頼に
+        ならない（返事として扱われる）。依頼なしで走らせた実行では何もしない。
+        """
+        assert self.resident is not None
+        if not self.resident.busy:
+            return
+        kind = {"ok": "done", "failed": "failed"}.get(result.status, "note")
+        self.resident.finish(f"{result.program} を実行しました（{result.status}）",
+                             kind=kind)
 
     # -- 実行中に人へ聞く ---------------------------------------------------
 

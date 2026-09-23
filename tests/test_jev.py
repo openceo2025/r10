@@ -50,9 +50,22 @@ def fake(probabilities: dict[str, float], confidence: float = 0.8):
 
 
 def test_without_a_key_it_says_which_one(monkeypatch):
+    import r10.judge.jev as jev_module
+
     monkeypatch.delenv(ENV_KEY, raising=False)
+    monkeypatch.setattr(jev_module, "stored_key", lambda: "")
     usable, detail = Jev().available()
-    assert not usable and ENV_KEY in detail
+    assert not usable and ENV_KEY in detail and "setx" in detail
+
+
+def test_a_key_set_with_setx_is_found_without_reopening(monkeypatch):
+    """setx は開いている窓に届かない。**レジストリを読みに行く。**"""
+    import r10.judge.jev as jev_module
+
+    monkeypatch.delenv(ENV_KEY, raising=False)
+    monkeypatch.setattr(jev_module, "stored_key", lambda: "api" + "k" * 40)
+    usable, _detail = Jev().available()
+    assert usable
 
 
 def test_with_a_key_it_names_the_model_and_says_it_is_outside():
