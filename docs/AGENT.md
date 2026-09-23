@@ -48,6 +48,8 @@ r10 の下 2 層（実行要素と上位層）は、いまも LLM 抜きで走�
 | `r10/judge/choice.py` | 並べ替え・校正・margin・人に聞く判断 |
 | `r10/judge/marks.py` | 画面に印を描く（Set-of-Mark） |
 | `r10/judge/server.py` | `llama-server` を見つけて立ち上げる |
+| `r10/judge/jev.py` | 外の判定器（TypeSafe の Jev）。文字だけ・外に出る |
+| `r10/judge/selftest.py` | 目と耳が本当に届いているかを、当てさせて確かめる |
 | `r10/agent/resident.py` | 木の上に立ち、次を決める。画面も音も持たない |
 | `r10/agent/trail.py` | その日のパンくず。判定器にも人にも同じものを渡す |
 | `r10/agent/knowledge.py` | 教わったこと。節ごとに `knowledge.yaml` |
@@ -57,6 +59,8 @@ r10 の下 2 層（実行要素と上位層）は、いまも LLM 抜きで走�
 | `r10/audio.py` | 耳。押している間だけ録る |
 | `r10/studio/today.py` | 「きょう」タブ。パンくずと承認と「教える」 |
 | `r10/studio/make.py` | 「新しいスキルを作る」の入口 |
+| `r10/studio/lab.py` | 「実験室」。判定器に 1 問だけ手で投げる |
+| `r10/studio/answer.py` | 人に聞く窓（選択肢・入力・音声・カメラ・強制終了） |
 
 ## 1 回の判断で起きること
 
@@ -104,7 +108,12 @@ python -m pytest tests/test_judge.py tests/test_judge_steps.py \
 ```bash
 python -m pytest tests/test_judge_live.py -q
 r10 judge "いま見えているのは何ですか" "勤務表" "エディタ" "ブラウザ" --look
+r10 senses          # 目と耳が本当に届いているか（3 回ずつ・20 秒）
 ```
+
+手で 1 問ずつ試すなら、管理画面の**実験室**タブ。相手（手元の SLM / Jev）、
+モデル、並べ替えの回数、しきい値、校正の有無を替えて、選択肢ごとの点数を
+そのまま見られる。
 
 ## まだやっていない
 

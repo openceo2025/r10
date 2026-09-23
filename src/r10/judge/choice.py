@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 from r10.judge import prompt as prompt_module
-from r10.judge.backend import Ask, Backend, JudgeUnavailable
+from r10.judge.backend import FLOOR, Ask, Backend, JudgeUnavailable
 
 # I と O は 1 と 0 に見える。Z は「人に聞く」ために空けてある。
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXY"
@@ -100,6 +100,14 @@ class Judge:
                 "まとめてください——人が確かめられない判断は自動化しない")
 
         clock = time.monotonic()
+        if getattr(self.backend, "native", False):
+            # 選択肢をそのまま渡せる相手（Jev）。**並べ替えも校正もしない**
+            # ——あれは素の LLM の記号の癖を消す仕掛けで、最初から校正済みの
+            # 確率を返す相手には二度手間にしかならない。
+            return self._ask_native(question, options, context, images, audio,
+                                    allow_ask,
+                                    self.margin if margin is None else margin,
+                                    kind, clock)
         ask_label = ASK_LABEL if allow_ask else ""
         totals = {choice: 0.0 for choice in options}
         if allow_ask:
@@ -132,6 +140,28 @@ class Judge:
                             margin=self.margin if margin is None else margin,
                             kind=kind)
 
+    def _ask_native(self, question: str, options: list[str], context,
+                    images, audio, allow_ask: bool, margin: float, kind: str,
+                    clock: float) -> Decision:
+        candidates = list(options) + ([ASK_TEXT] if allow_ask else [])
+        state = "\n".join(context.lines()) if context else ""
+        got = self.backend.decide(question, candidates, state)
+        scores = {name: float(got.get(name, FLOOR)) for name in candidates}
+
+        # 渡せなかったものは**黙って落とさない**。落としたことが毎回
+        # `reason` に出るので、あとから記録を見ても分かる。
+        lost = [what for what, given in (("画面", images), ("音", audio)) if given]
+        note = (f"（{'と'.join(lost)}は渡していません: "
+                f"{self.describe()} は文字だけ）" if lost else "")
+        if note:
+            self.log(f"judge  {note}")
+        return self._settle(question, options, scores,
+                            {name: name for name in candidates}, 1,
+                            int((time.monotonic() - clock) * 1000),
+                            context=context, images=(), audio=(),
+                            allow_ask=allow_ask, margin=margin, kind=kind,
+                            note=note)
+
     def _calibrated(self, got: dict[str, float], order: list[str],
                     labels: list[str], ask_label: str) -> dict[str, float]:
         if not self.calibrate:
@@ -153,7 +183,7 @@ class Judge:
     def _settle(self, question: str, options: list[str], scores: dict[str, float],
                 labelling: dict[str, str], passes: int, latency: int, *,
                 context, images, audio, allow_ask: bool, margin: float,
-                kind: str) -> Decision:
+                kind: str, note: str = "") -> Decision:
         ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
         best, best_score = ranked[0]
         runner_up = ranked[1][1] if len(ranked) > 1 else best_score - 99.0
@@ -175,6 +205,8 @@ class Judge:
                 reason = f"迷いましたが、聞けないので「{best}」にしました（差 {gap:.2f}）"
         else:
             reason = f"「{best}」（差 {gap:.2f}）"
+        if note:
+            reason = f"{reason}{note}"
 
         question_text = ""
         if ask:

@@ -6,7 +6,7 @@ r10 は 1 本走らせて終わる道具ではなくなった。画面の隅に�
 呼ばれると **1 件の依頼（:class:`Errand`）** が立つ。依頼は 1 件しか生きない
 ——途中で別の依頼は始められない。生きている間、マイクは「新しい依頼」では
 なく**いまの問いへの回答**になる。閉じるのは判定器の完了報告か、人の強制終了
-だけ（docs/DECISIONS.md D-050）。
+だけ（docs/DECISIONS.md D-049）。
 
 木の歩き方は、実行の規則とまったく同じ。**呼べるのは自分の直下の子だけ。**
 根では上位のプログラムだけが見え、まとまりを選べば 1 段降りる。
@@ -66,6 +66,54 @@ DEAD_END = """利用者の依頼: 「{said}」
 同じ枝に入らずに済むよう、1 文で書き留めてください。
 
 条件: 60 文字以内。事実だけ。前置きを書かない。"""
+
+
+@dataclass(frozen=True)
+class Node:
+    """木の 1 つの節。**プログラムでも、ただのフォルダでもよい。**
+
+    r10 の木は ``program.r10`` のあるフォルダだけがプログラムで、上の階層は
+    ただのフォルダであることが多い。人は管理画面でそのフォルダを見ているの
+    だから、常駐も同じものを見て歩く必要がある。ここはその差を吸収する。
+    """
+
+    folder: Path
+    program: Any = None  # program.r10 があれば、その Program
+
+    @property
+    def name(self) -> str:
+        return self.folder.name
+
+    @property
+    def title(self) -> str:
+        return (getattr(self.program, "title", "") or self.name).strip()
+
+    @property
+    def runnable(self) -> bool:
+        """走る中身を持つか。持たない節は、選ばれたら 1 段降りる。"""
+        return bool(getattr(self.program, "calls", None))
+
+    def address(self, root: Path) -> str:
+        try:
+            return Path(self.folder).relative_to(root).as_posix()
+        except ValueError:
+            return str(self.folder)
+
+    def describe(self) -> str:
+        """判定器に見せる 1 行。題と、中に何があるかと、いつ走るか。"""
+        bits = [self.title]
+        if not self.runnable:
+            inside = [p.name for p in sorted(self.folder.iterdir())
+                      if p.is_dir() and not p.name.startswith((".", "_"))]                 if self.folder.is_dir() else []
+            if inside:
+                bits.append("中にあるもの: " + "、".join(inside[:6]))
+        schedule = getattr(self.program, "schedule", None)
+        if schedule is not None and getattr(schedule, "scheduled", False):
+            bits.append(f"予定 {schedule.raw}")
+        note = (getattr(self.program, "description", "") or "").strip().splitlines()
+        if note:
+            bits.append(note[0])
+        return " — ".join(bits)
 
 
 @dataclass(frozen=True)
@@ -173,11 +221,14 @@ class Resident:
 
     # -- いまどこにいるか ---------------------------------------------------
 
-    def node_at(self, errand: Errand | None = None):
+    def node_at(self, errand: Errand | None = None) -> "Node | None":
         errand = errand or self.errand
         if errand is None or errand.at is None:
             return None
-        return self.workspace.program(errand.at)
+        return self.node(Path(errand.at))
+
+    def node(self, folder: Path) -> "Node":
+        return Node(Path(folder), self.workspace.program(folder))
 
     def where(self, errand: Errand | None = None) -> str:
         errand = errand or self.errand
@@ -195,12 +246,34 @@ class Resident:
             return self.workspace.programs_root
         return Path(errand.at)
 
-    def children_of(self, here) -> list[Any]:
-        """この場から呼べるプログラム。**直下の子だけ。**"""
-        if here is None:
-            return [p for p in self.workspace.programs
-                    if p.folder.parent == self.workspace.programs_root]
-        return list(here.children)
+    def children_of(self, here: "Node | None") -> list["Node"]:
+        """この場から呼べるもの。**直下の子だけ。**
+
+        プログラム（``program.r10`` のあるフォルダ）だけでなく、**ただの
+        フォルダも出す**。実際の木では上の階層がただのフォルダだけで出来て
+        いることがあり、プログラムしか見ないと**根から何も選べなくなる**。
+
+            programs/codex/mind-atlas/毎日のレポート/program.r10
+                     └ codex も mind-atlas も program.r10 を持たない
+
+        これで「該当するものが無いので新しく作りますか」しか出てこなかった
+        （利用者の報告）。人が管理画面で見ている木と、常駐が歩く木が別物に
+        なっていた。中に何も無いフォルダは出さない——降りても行き止まる。
+        """
+        folder = Path(here.folder) if here is not None else self.workspace.programs_root
+        out: list[Node] = []
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return out
+        for sub in entries:
+            if not sub.is_dir() or sub.name.startswith((".", "_")):
+                continue
+            program = self.workspace.program(sub)
+            if program is None and not _holds_programs(sub):
+                continue
+            out.append(Node(sub, program))
+        return out
 
     def choices(self, errand: Errand | None = None) -> tuple[list[str], list[Act]]:
         errand = errand or self.errand
@@ -209,13 +282,13 @@ class Resident:
         labels: list[str] = []
         acts: list[Act] = []
         for child in self.children_of(here):
-            if child.address in errand.excluded:
+            if child.address(self.workspace.programs_root) in errand.excluded:
                 continue
-            labels.append(_describe(child))
+            labels.append(child.describe())
             acts.append(Act("enter", child))
-        if here is not None and _runnable(here):
-            labels.append(f"ここ（{_title(here)}）を実行する")
-            acts.append(Act("run", here))
+        if here is not None and here.runnable:
+            labels.append(f"ここ（{here.title}）を実行する")
+            acts.append(Act("run", here.program))
         if errand.at is not None:
             labels.append(BACK)
             acts.append(Act("up"))
@@ -327,19 +400,20 @@ class Resident:
     def take(self, act: Act, decision=None) -> Act:
         why = getattr(decision, "reason", "")
         if act.kind == "enter":
-            if _runnable(act.program):
-                return Act("run", act.program, why=why, decision=decision)
-            self.descend(act.program)
+            node = act.program  # enter が運ぶのは Node
+            if node.runnable:
+                return Act("run", node.program, why=why, decision=decision)
+            self.descend(node)
             return Act("again")
         if act.kind == "up":
             self.ascend()
             return Act("again")
         return Act(act.kind, act.program, why=why, decision=decision)
 
-    def descend(self, program) -> None:
+    def descend(self, node) -> None:
         errand = self.errand
         assert errand is not None
-        errand.at = Path(program.folder)
+        errand.at = Path(getattr(node, "folder", node))
         self.log(f"walk   {self.where(errand)} に降りました")
         self.trail.add("walk", f"{self.where(errand)} に降りた")
         self._show(errand)
@@ -351,8 +425,8 @@ class Resident:
         leaving = self.node_at(errand)
         if leaving is None:
             return
-        errand.excluded.add(leaving.address)
-        name = _title(leaving)
+        errand.excluded.add(leaving.address(self.workspace.programs_root))
+        name = leaving.title
         parent = Path(leaving.folder).parent
         errand.at = None if parent == self.workspace.programs_root else parent
         self.log(f"walk   {name} は違ったので戻りました")
@@ -361,7 +435,7 @@ class Resident:
         self._show(errand)
 
     def remember_dead_end(self, leaving) -> None:
-        """戻ったことをナレッジに残す。**承認は要らない**（D-050）。
+        """戻ったことをナレッジに残す。**承認は要らない**（D-052）。
 
         残さないと、次の依頼でまた同じ枝に潜って同じ距離を引き返す。ただし
         **判定器が正しい枝を誤って捨てた**ときもそのまま残るので、「きょう」
@@ -377,7 +451,7 @@ class Resident:
             return
         try:
             got = self.judge.write(
-                DEAD_END.format(said=errand.said, name=_title(leaving)), limit=100)
+                DEAD_END.format(said=errand.said, name=leaving.title), limit=100)
         except Exception as exc:
             self.log(f"judge  書き留められませんでした: {exc}")
             return
@@ -445,27 +519,14 @@ class Resident:
         return due_now(self.workspace.programs, load_records(self.workspace.root), now)
 
 
-def _title(program) -> str:
-    return (getattr(program, "title", "") or program.name).strip()
+def _holds_programs(folder: Path) -> bool:
+    """この下のどこかにプログラムがあるか。無いフォルダには降りない。"""
+    from r10.studio.model import PROGRAM_FILE
 
-
-def _runnable(program) -> bool:
-    """中身を持つか。持たない「まとまり」は、選ばれたら 1 段降りる。"""
-    return bool(getattr(program, "calls", None))
-
-
-def _describe(program) -> str:
-    """判定器に見せる 1 行。題と、まとまりかどうかと、いつ走るか。"""
-    bits = [_title(program)]
-    if not _runnable(program) and getattr(program, "children", None):
-        bits.append(f"{len(program.children)} 個のまとまり")
-    schedule = getattr(program, "schedule", None)
-    if schedule is not None and getattr(schedule, "scheduled", False):
-        bits.append(f"予定 {schedule.raw}")
-    note = (getattr(program, "description", "") or "").strip().splitlines()
-    if note:
-        bits.append(note[0])
-    return " — ".join(bits)
+    try:
+        return any(folder.rglob(PROGRAM_FILE))
+    except OSError:
+        return False
 
 
 def _said(reply) -> str:

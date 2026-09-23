@@ -51,6 +51,7 @@ from r10.studio.history import RunRecord, last_run_of, load_records
 from r10.studio.overlay import Overlay
 from r10.studio.scan import ScanPanel
 from r10.studio.timer import INTERVAL_MS, describe_late, due_now
+from r10.studio.lab import LabView
 from r10.studio.today import TodayView
 
 BG = "#f4f5f7"
@@ -1274,7 +1275,7 @@ class ReportWindow(tk.Toplevel):
 
 
 TABS = [("プログラム", "work"), ("予定", "agenda"), ("きょう", "today"),
-        ("要対応", "issues"), ("履歴", "history")]
+        ("要対応", "issues"), ("履歴", "history"), ("実験室", "lab")]
 
 
 def _front_title() -> str:
@@ -1484,6 +1485,7 @@ class Studio(tk.Tk):
             "today": TodayView(self.body, self),
             "issues": IssuesView(self.body, self),
             "history": HistoryView(self.body, self),
+            "lab": LabView(self.body, self),
         }
         self.current: str | None = None
         self.select_tab("work")
@@ -1810,6 +1812,14 @@ class Studio(tk.Tk):
             self.resident.judge = self._judge
         self._refresh_today()
         return self._judge
+
+    def forget_judge(self):
+        """いまの判定器を手放す。モデルを替えたあと、次に呼ぶとき作り直す。"""
+        self._judge = None
+        self._judge_tried = False
+        self.judge_state = "判定器: 切り替えました"
+        if self.resident is not None:
+            self.resident.judge = None
 
     def situation(self):
         """判定器に渡す周りの事情。常駐側と同じものを使う。"""

@@ -1,0 +1,456 @@
+"""実験室 — 判定器に手で 1 問だけ投げて、返事をそのまま見る。
+
+常駐の中で起きた判断は、木の形や依頼の書き取りやナレッジと絡み合っていて、
+**うまくいかなかったときに何が悪いのか切り分けられない**。ここは切り分ける
+ための場所で、他のどこにも繋がっていない。
+
+できること。
+
+* 状況・質問・選択肢（10 個まで）を手で書いて投げる
+* 音を録って添える、画面を撮って添える、画像ファイルを添える
+* 選ばれたものと、**選択肢ごとの点数**をそのまま見る
+* 相手を選ぶ（手元の SLM / Jev）。モデルも設定も替えられる
+* **目と耳が本当に届いているか**を、その場で確かめる
+
+いちばん下のが要るのは、``/props`` が ``vision: true`` と言っていても
+**渡した絵がモデルに届いているとは限らない**から。判定器は必ず何かを選ぶ
+ので、届いていないことが当たり外れの形でしか出てこない
+（:mod:`r10.judge.selftest`）。
+
+Jev は**文字しか受け取れない**（公式に images / audio / video は未対応）。
+そして state は外のサーバに出る。どちらもこの画面に書いてある。
+"""
+
+from __future__ import annotations
+
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from typing import Any
+
+BG = "#f4f5f7"
+CARD = "#ffffff"
+LINE = "#d8dce2"
+INK = "#1b1f24"
+SUB = "#6a737d"
+GOOD = "#1a7f37"
+BAD = "#cf222e"
+WARN = "#9a6700"
+UI = ("Meiryo UI", 10)
+UI_SMALL = ("Meiryo UI", 9)
+UI_BOLD = ("Meiryo UI", 11, "bold")
+MONO = ("Consolas", 10)
+
+LOCAL, JEV = "手元の SLM（llama.cpp）", "Jev（TypeSafe・外部・文字だけ）"
+MAX_CHOICES = 10
+
+
+class LabView(tk.Frame):
+    def __init__(self, parent, app: Any):
+        super().__init__(parent, bg=BG)
+        self.app = app
+        self.wav: bytes | None = None
+        self.png: bytes | None = None
+        self.busy = False
+
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=20, pady=(16, 2))
+        tk.Label(head, text="実験室", bg=BG, fg=INK,
+                 font=("Meiryo UI", 17, "bold")).pack(side="left")
+        tk.Label(head, text="　判定器に 1 問だけ投げて、返事をそのまま見る",
+                 bg=BG, fg=SUB, font=UI_SMALL).pack(side="left")
+
+        split = tk.Frame(self, bg=BG)
+        split.pack(fill="both", expand=True, padx=20, pady=(8, 16))
+
+        left = tk.Frame(split, bg=BG, width=460)
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        right = tk.Frame(split, bg=CARD, highlightbackground=LINE,
+                         highlightthickness=1)
+        right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+
+        self._build_inputs(left)
+        self._build_output(right)
+        self.refresh()
+
+    # -- 左: 何を投げるか ---------------------------------------------------
+
+    def _build_inputs(self, parent) -> None:
+        from r10.studio.app import Scroller, button
+
+        self.button = button
+        scroller = Scroller(parent)
+        scroller.pack(fill="both", expand=True)
+        body = scroller.body
+
+        # 相手
+        self._label(body, "相手")
+        self.who = tk.StringVar(value=LOCAL)
+        for name in (LOCAL, JEV):
+            tk.Radiobutton(body, text=name, variable=self.who, value=name,
+                           bg=BG, fg=INK, font=UI_SMALL, anchor="w",
+                           activebackground=BG, selectcolor=CARD,
+                           command=self.refresh).pack(fill="x", padx=4)
+        self.who_note = tk.Label(body, text="", bg=BG, fg=WARN, font=UI_SMALL,
+                                 anchor="w", justify="left", wraplength=430)
+        self.who_note.pack(fill="x", padx=4, pady=(2, 8))
+
+        # モデル
+        self._label(body, "モデル")
+        self.model = ttk.Combobox(body, font=UI_SMALL, state="readonly")
+        self.model.pack(fill="x", padx=4)
+        row = tk.Frame(body, bg=BG)
+        row.pack(fill="x", padx=4, pady=(4, 8))
+        button(row, "このモデルに切り替える", self.switch).pack(side="left")
+        self.model_note = tk.Label(row, text="", bg=BG, fg=SUB, font=UI_SMALL)
+        self.model_note.pack(side="left", padx=8)
+
+        # 設定
+        self._label(body, "設定")
+        settings = tk.Frame(body, bg=BG)
+        settings.pack(fill="x", padx=4, pady=(0, 8))
+        tk.Label(settings, text="並べ替え", bg=BG, fg=SUB,
+                 font=UI_SMALL).pack(side="left")
+        self.passes = tk.Spinbox(settings, from_=1, to=6, width=3, font=UI_SMALL)
+        self.passes.pack(side="left", padx=(4, 12))
+        tk.Label(settings, text="しきい値", bg=BG, fg=SUB,
+                 font=UI_SMALL).pack(side="left")
+        self.margin = tk.Entry(settings, width=6, font=UI_SMALL)
+        self.margin.pack(side="left", padx=4)
+        self.calibrate = tk.BooleanVar(value=True)
+        tk.Checkbutton(settings, text="校正する", variable=self.calibrate,
+                       bg=BG, fg=INK, font=UI_SMALL, activebackground=BG,
+                       selectcolor=CARD).pack(side="left", padx=10)
+
+        # 中身
+        self._label(body, "状況（省いてよい）")
+        self.state = self._text(body, height=4)
+        self._label(body, "質問")
+        self.question = tk.Entry(body, font=UI, bg=CARD, fg=INK, bd=0,
+                                 highlightthickness=1, highlightbackground=LINE)
+        self.question.pack(fill="x", padx=4, ipady=5)
+        self._label(body, f"選択肢（1 行に 1 つ・{MAX_CHOICES} 個まで）")
+        self.choices = self._text(body, height=7)
+
+        # 添えるもの
+        self._label(body, "添えるもの")
+        attach = tk.Frame(body, bg=BG)
+        attach.pack(fill="x", padx=4)
+        self.talk = tk.Button(attach, text="押しながら話す", font=UI_SMALL,
+                              bg=CARD, fg=INK, bd=0, padx=10, pady=5,
+                              cursor="hand2", highlightthickness=1,
+                              highlightbackground=LINE)
+        self.talk.pack(side="left")
+        self.talk.bind("<ButtonPress-1>", lambda _e: self.talk_start())
+        self.talk.bind("<ButtonRelease-1>", lambda _e: self.talk_stop())
+        button(attach, "画面を撮る", self.shoot).pack(side="left", padx=4)
+        button(attach, "画像を選ぶ", self.open_image).pack(side="left")
+        button(attach, "外す", self.clear_media).pack(side="left", padx=4)
+        self.attached = tk.Label(body, text="（何も添えていません）", bg=BG,
+                                 fg=SUB, font=UI_SMALL, anchor="w")
+        self.attached.pack(fill="x", padx=4, pady=(4, 10))
+
+        # 押す
+        press = tk.Frame(body, bg=BG)
+        press.pack(fill="x", padx=4, pady=(0, 14))
+        button(press, "聞く", self.ask, primary=True).pack(side="left")
+        button(press, "目と耳が届いているか確かめる",
+               self.check_senses).pack(side="left", padx=6)
+
+    def _label(self, parent, text: str) -> None:
+        tk.Label(parent, text=text, bg=BG, fg=INK, font=UI_SMALL,
+                 anchor="w").pack(fill="x", padx=4, pady=(8, 2))
+
+    def _text(self, parent, height: int) -> tk.Text:
+        widget = tk.Text(parent, height=height, font=UI, bg=CARD, fg=INK, bd=0,
+                         highlightthickness=1, highlightbackground=LINE,
+                         wrap="word", padx=6, pady=4)
+        widget.pack(fill="x", padx=4)
+        return widget
+
+    # -- 右: 返事 -----------------------------------------------------------
+
+    def _build_output(self, parent) -> None:
+        head = tk.Frame(parent, bg=CARD)
+        head.pack(fill="x", padx=14, pady=(12, 4))
+        tk.Label(head, text="返事", bg=CARD, fg=INK, font=UI_BOLD).pack(side="left")
+        self.state_line = tk.Label(head, text="", bg=CARD, fg=SUB, font=UI_SMALL)
+        self.state_line.pack(side="right")
+        self.out = tk.Text(parent, font=MONO, bg=CARD, fg=INK, bd=0,
+                           wrap="word", padx=12, pady=8)
+        self.out.pack(fill="both", expand=True, padx=8, pady=(0, 10))
+        self.out.insert("1.0", "ここに結果が出ます。")
+        self.out.config(state="disabled")
+
+    def write(self, text: str) -> None:
+        self.out.config(state="normal")
+        self.out.delete("1.0", "end")
+        self.out.insert("1.0", text)
+        self.out.config(state="disabled")
+
+    # -- 状態 ---------------------------------------------------------------
+
+    def refresh(self) -> None:
+        from r10.judge.jev import ENV_KEY
+        from r10.judge.server import Settings, find_models
+
+        settings = Settings.load()
+        if not self.margin.get():
+            self.margin.insert(0, str(settings.margin))
+        self.passes.delete(0, "end")
+        self.passes.insert(0, str(settings.passes))
+
+        if self.who.get() == JEV:
+            import os
+
+            self.model["values"] = ["jev-latest", "jev-preview", "jev-1.13.0"]
+            self.model.set("jev-latest")
+            self.model.config(state="normal")
+            have = bool(os.environ.get(ENV_KEY))
+            self.who_note.config(
+                text=("Jev は文字だけです（画像・音声・動画は公式に未対応）。"
+                      "状況と選択肢は TypeSafe のサーバに出ます。"
+                      + ("" if have else f"　{ENV_KEY} が未設定です")),
+                fg=SUB if have else BAD)
+            self.model_note.config(text="切り替えは要りません")
+        else:
+            models = find_models()
+            self.model["values"] = [m.name + ("" if m.sees else "（目も耳も無い）")
+                                    for m in models]
+            self._models = models
+            self.model.config(state="readonly")
+            current = self.app.judge_state.replace("判定器: ", "").split("（")[0]
+            for index, model in enumerate(models):
+                if model.name in current:
+                    self.model.current(index)
+                    break
+            else:
+                if models:
+                    self.model.current(0)
+            self.who_note.config(
+                text="手元で動きます。画面も音も 1 バイトも外に出ません。",
+                fg=SUB)
+            self.model_note.config(text="")
+        self.state_line.config(text=self.app.judge_state)
+
+    def switch(self) -> None:
+        """選んだモデルで立て直す。**外で立てたものは落とせない。**"""
+        from r10.judge import use_settings
+        from r10.judge.server import Settings
+
+        if self.who.get() == JEV:
+            return
+        index = self.model.current()
+        models = getattr(self, "_models", [])
+        if index < 0 or index >= len(models):
+            return
+        chosen = models[index]
+        settings = Settings.load()
+        settings.model = str(chosen.path)
+        settings.mmproj = str(chosen.mmproj) if chosen.mmproj else ""
+        settings.save()
+        self.app.forget_judge()
+        server = use_settings(settings)
+        self.write(f"{chosen.name} に切り替えます。立ち上げに 10 秒ほどかかります…")
+        threading.Thread(target=self._switch_worker, args=(server, chosen),
+                         daemon=True).start()
+
+    def _switch_worker(self, server, chosen) -> None:
+        from r10.judge.backend import JudgeUnavailable
+
+        try:
+            server.ensure()
+        except JudgeUnavailable as exc:
+            message = str(exc)  # except を抜けると exc は消える
+            self.after(0, lambda: self.write(message))
+            return
+        using = server.using()
+        note = f"いま動いているのは {using} です。"
+        if chosen.name not in using:
+            note += ("\n\n⚠ 頼んだモデルと違います。**r10 が立てたのではない"
+                     f"llama-server が同じ場所（{server.settings.url}）を"
+                     "使っています。** そちらを止めてからもう一度。")
+        self.after(0, lambda: (self.write(note), self.refresh()))
+
+    # -- 添える -------------------------------------------------------------
+
+    def talk_start(self) -> None:
+        if self.app.start_listening():
+            self.talk.config(text="聞いています…", fg=BAD)
+
+    def talk_stop(self) -> None:
+        self.talk.config(text="押しながら話す", fg=INK)
+        wav = self.app.stop_listening()
+        if wav:
+            self.wav = wav
+        self._show_media()
+
+    def shoot(self) -> None:
+        self.png = self.app.look()
+        self._show_media()
+
+    def open_image(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self, title="画像を選ぶ",
+            filetypes=[("画像", "*.png *.jpg *.jpeg *.bmp"), ("すべて", "*.*")])
+        if not path:
+            return
+        from PIL import Image
+
+        from r10.judge.marks import to_png
+
+        with Image.open(path) as opened:
+            self.png = to_png(opened.convert("RGB"))
+        self._show_media()
+
+    def clear_media(self) -> None:
+        self.wav = self.png = None
+        self._show_media()
+
+    def _show_media(self) -> None:
+        from r10.audio import seconds_of
+
+        bits = []
+        if self.wav:
+            bits.append(f"声 {seconds_of(self.wav):.1f} 秒")
+        if self.png:
+            bits.append(f"画像 {len(self.png) // 1024} KB")
+        self.attached.config(text="、".join(bits) or "（何も添えていません）",
+                             fg=GOOD if bits else SUB)
+
+    # -- 聞く ---------------------------------------------------------------
+
+    def _judge(self):
+        """いまの相手で判定器を 1 つ作る。"""
+        from r10.judge import Judge
+        from r10.judge.jev import Jev
+
+        if self.who.get() == JEV:
+            backend = Jev(model=self.model.get() or "jev-latest")
+            usable, detail = backend.available()
+            if not usable:
+                raise RuntimeError(
+                    f"{detail}\n\n  コマンドプロンプトでこれを打ってから、"
+                    "r10 を開き直してください:\n"
+                    '    setx TYPESAFE_API_KEY "＜あなたのキー＞"')
+            return Judge(backend, passes=1, margin=self._margin(),
+                         calibrate=False)
+        judge = self.app.judging()
+        if judge is None:
+            raise RuntimeError("手元の判定器を起こせませんでした")
+        return Judge(judge.backend, passes=self._passes(), margin=self._margin(),
+                     calibrate=self.calibrate.get())
+
+    def _passes(self) -> int:
+        try:
+            return max(1, int(self.passes.get()))
+        except ValueError:
+            return 2
+
+    def _margin(self) -> float:
+        try:
+            return float(self.margin.get())
+        except ValueError:
+            return 0.7
+
+    def ask(self) -> None:
+        question = self.question.get().strip()
+        options = [line.strip() for line in
+                   self.choices.get("1.0", "end").splitlines() if line.strip()]
+        if not question:
+            messagebox.showinfo("質問がありません", "決めたいことを書いてください",
+                                parent=self)
+            return
+        if len(options) < 2:
+            messagebox.showinfo("選択肢が足りません",
+                                "1 行に 1 つ、2 個以上書いてください", parent=self)
+            return
+        if len(options) > MAX_CHOICES:
+            messagebox.showinfo("選択肢が多すぎます",
+                                f"{MAX_CHOICES} 個までにしてください", parent=self)
+            return
+        if self.busy:
+            return
+        self.busy = True
+        self.write("聞いています…")
+        threading.Thread(target=self._ask_worker,
+                         args=(question, options,
+                               self.state.get("1.0", "end").strip()),
+                         daemon=True).start()
+
+    def _ask_worker(self, question: str, options: list[str], state: str) -> None:
+        from r10.judge.prompt import Context
+
+        try:
+            judge = self._judge()
+            context = Context(note=state) if state else None
+            decision = judge.choose(
+                question, options, context=context,
+                images=[self.png] if self.png else (),
+                audio=[self.wav] if self.wav else (), kind="実験室")
+        except Exception as exc:
+            text = f"{type(exc).__name__}: {exc}"
+            self.after(0, lambda: self._done(text))
+            return
+        self.after(0, lambda: self._done(_render(decision, judge)))
+
+    def _done(self, text: str) -> None:
+        self.busy = False
+        self.write(text)
+        self.refresh()
+
+    # -- 届いているか -------------------------------------------------------
+
+    def check_senses(self) -> None:
+        if self.busy:
+            return
+        if self.who.get() == JEV:
+            self.write("Jev は画像も音声も受け取れません"
+                       "（公式に images / audio / video は未対応）。\n"
+                       "確かめるのは手元の SLM のほうです。")
+            return
+        self.busy = True
+        self.write("数字を見せて、品物を読み上げて、当てさせています…\n"
+                   "（3 回ずつ・20 秒ほど）")
+        threading.Thread(target=self._senses_worker, daemon=True).start()
+
+    def _senses_worker(self) -> None:
+        from r10.judge.selftest import check_all, report
+
+        try:
+            judge = self._judge()
+            results = check_all(judge, rounds=3)
+        except Exception as exc:
+            text = f"{type(exc).__name__}: {exc}"
+            self.after(0, lambda: self._done(text))
+            return
+        head = ("目と耳が本当に届いているか\n"
+                "——/props が true と言っていても、渡した絵が着いているとは"
+                "限らない。当てさせて確かめる。\n\n")
+        self.after(0, lambda: self._done(head + report(results)))
+
+
+def _render(decision, judge) -> str:
+    lines = []
+    if decision.ask:
+        lines.append(f"決められませんでした: {decision.reason}")
+        if decision.question:
+            lines.append(f"人に聞くなら: {decision.question}")
+    else:
+        lines.append(f"選んだのは:  {decision.choice}")
+        lines.append(f"理由:        {decision.reason}")
+    lines += ["",
+              f"差 {decision.margin:.2f}　{decision.latency_ms} ms　"
+              f"並べ替え {decision.passes} 回　{decision.model}",
+              "", "選択肢と点数（大きいほうが選ばれる）:"]
+    for name, value in decision.scores.items():
+        lines.append(f"   {value:+8.3f}  {name}")
+    backend = getattr(judge, "backend", None)
+    confidence = getattr(backend, "last_confidence", None)
+    if confidence is not None:
+        lines += ["", f"Jev の自信度: {confidence}"]
+    usage = getattr(backend, "last_usage", None)
+    if usage:
+        lines.append(f"使ったトークン: {usage}")
+    return "\n".join(lines)

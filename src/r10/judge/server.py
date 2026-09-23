@@ -247,6 +247,11 @@ class Server:
             pass
         self.process = None
 
+    def using(self) -> str:
+        """いま動いている判定器が使っているモデルの名前。"""
+        usable, detail = self.client().available()
+        return detail.split("（")[0].strip() if usable else ""
+
     def tail(self, lines: int = 12) -> str:
         if self.log_path is None or not self.log_path.exists():
             return ""

@@ -41,42 +41,116 @@ class MakeDialog(tk.Toplevel):
     def __init__(self, app: Any):
         super().__init__(app)
         self.app = app
+        self.wav: bytes | None = None
         self.title("新しいスキルを作る")
-        self.geometry("620x460")
+        self.geometry("640x700")
+        self.minsize(560, 480)
         self.configure(bg=BG)
         self.transient(app)
         self.recommended: authoring.Route | None = None
 
-        tk.Label(self, text="何を自動化しますか", bg=BG, fg=INK,
+        from r10.studio.app import Scroller, button
+
+        self.button = button
+        # 道は**下にも続く**。窓に収まりきらないと、いちばん下の道（SLM）が
+        # 隠れて「2 つしかない」ように見える。実際にそう見えた（利用者の指摘）。
+        scroller = Scroller(self)
+        scroller.pack(fill="both", expand=True)
+        body = scroller.body
+
+        tk.Label(body, text="何を自動化しますか", bg=BG, fg=INK,
                  font=("Meiryo UI", 14, "bold")).pack(anchor="w", padx=18,
                                                       pady=(16, 2))
-        tk.Label(self, text="いつもの言葉で書いてください。"
-                            "例: Socia にログインして日次処理を押す",
+        tk.Label(body, text="いつもの言葉で書いてください。"
+                           "例: Socia にログインして日次処理を押す",
                  bg=BG, fg=SUB, font=UI_SMALL).pack(anchor="w", padx=18)
-        self.want = tk.Entry(self, font=UI, bg=CARD, fg=INK,
+        self.want = tk.Entry(body, font=UI, bg=CARD, fg=INK,
                              highlightthickness=1, highlightbackground=LINE, bd=0)
         self.want.pack(fill="x", padx=18, pady=(8, 4), ipady=6)
         self.want.focus_set()
 
-        row = tk.Frame(self, bg=BG)
+        voice = tk.Frame(body, bg=BG)
+        voice.pack(fill="x", padx=18, pady=(0, 6))
+        self.talk = tk.Button(voice, text="押しながら話す", font=UI, bg=CARD,
+                              fg=INK, bd=0, padx=14, pady=6, cursor="hand2",
+                              highlightthickness=1, highlightbackground=LINE)
+        self.talk.pack(side="left")
+        self.talk.bind("<ButtonPress-1>", lambda _e: self.talk_start())
+        self.talk.bind("<ButtonRelease-1>", lambda _e: self.talk_stop())
+        self.heard = tk.Label(voice, text="", bg=BG, fg=GOOD, font=UI_SMALL)
+        self.heard.pack(side="left", padx=8)
+
+        row = tk.Frame(body, bg=BG)
         row.pack(fill="x", padx=18, pady=(4, 8))
-        tk.Label(row, text="名前", bg=BG, fg=SUB, font=UI_SMALL).pack(side="left")
+        tk.Label(row, text="スキルの名前（フォルダ名になります）", bg=BG, fg=SUB,
+                 font=UI_SMALL).pack(side="left")
         self.name = tk.Entry(row, font=UI, bg=CARD, fg=INK, width=24,
                              highlightthickness=1, highlightbackground=LINE, bd=0)
         self.name.pack(side="left", padx=8, ipady=4)
+        tk.Label(body, text="※ いまは実行要素（スキル）だけを作れます。"
+                           "プロジェクト（スキルの集まり）を作る道は、まだ"
+                           "ありません。",
+                 bg=BG, fg=SUB, font=UI_SMALL, wraplength=560, justify="left",
+                 anchor="w").pack(fill="x", padx=18, pady=(0, 6))
 
-        from r10.studio.app import button
-
-        button(self, "判定器におすすめを聞く", self.recommend,
+        button(body, "判定器におすすめを聞く", self.recommend,
                primary=True).pack(anchor="w", padx=18)
 
-        self.note = tk.Label(self, text="", bg=BG, fg=SUB, font=UI_SMALL,
+        self.note = tk.Label(body, text="", bg=BG, fg=SUB, font=UI_SMALL,
                              justify="left", anchor="w", wraplength=560)
         self.note.pack(fill="x", padx=18, pady=(8, 4))
 
-        self.routes = tk.Frame(self, bg=BG)
+        self.routes = tk.Frame(body, bg=BG)
         self.routes.pack(fill="both", expand=True, padx=18, pady=(4, 16))
         self._draw_routes()
+
+    # -- 話す --------------------------------------------------------------
+
+    def talk_start(self) -> None:
+        if self.app.start_listening():
+            self.talk.config(text="聞いています…", fg="#d1242f")
+
+    def talk_stop(self) -> None:
+        """離したら、聞こえた言葉を欄に入れる。**音はそのまま取っておく。**
+
+        欄に入れるのは人が直せるようにするため。判定器に渡すのは音のほうで、
+        そこは書き起こしを挟まない（docs/DECISIONS.md D-048）。
+        """
+        self.talk.config(text="押しながら話す", fg=INK)
+        wav = self.app.stop_listening()
+        if not wav:
+            return
+        self.wav = wav
+        self.heard.config(text="聞き取っています…")
+        threading.Thread(target=self._write_down, args=(wav,),
+                         daemon=True).start()
+
+    def _write_down(self, wav: bytes) -> None:
+        judge = self.app.judging()
+        said = ""
+        if judge is not None:
+            try:
+                said = (judge.write(
+                    "利用者が話しました。何を自動化したいと言っていますか。"
+                    "1 文で書いてください。条件: 40 文字以内。前置きを書かない。",
+                    audio=[wav], limit=80) or "").strip().splitlines()
+                said = said[0].strip("「」\"' 　") if said else ""
+            except Exception as exc:
+                # except を抜けると exc は消える。lambda に持ち込まない。
+                message = f"聞き取れませんでした: {type(exc).__name__}: {exc}"
+                self.after(0, lambda: self.heard.config(text=message, fg=SUB))
+                return
+        self.after(0, lambda: self._heard(said))
+
+    def _heard(self, said: str) -> None:
+        from r10.audio import seconds_of
+
+        if said:
+            self.want.delete(0, "end")
+            self.want.insert(0, said)
+        self.heard.config(
+            text=f"声 {seconds_of(self.wav or b''):.1f} 秒も一緒に渡します",
+            fg=GOOD)
 
     # -- おすすめ ----------------------------------------------------------
 
@@ -95,7 +169,8 @@ class MakeDialog(tk.Toplevel):
 
     def _ask(self, judge, want: str) -> None:
         try:
-            decision = authoring.pick(judge, want, context=self.app.situation())
+            decision = authoring.pick(judge, want, context=self.app.situation(),
+                                      audio=[self.wav] if self.wav else ())
         except Exception as exc:  # 判定器が落ちても、3 つの道は押せるまま
             message = f"聞けませんでした: {type(exc).__name__}: {exc}"
             self.after(0, lambda: self.note.config(text=message))

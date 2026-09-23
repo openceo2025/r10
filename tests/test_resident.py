@@ -86,13 +86,17 @@ def begin(agent: Resident, said: str = "経費を精算したい") -> Errand:
 # --- 呼べるのは直下の子だけ ---------------------------------------------------
 
 
-def test_at_the_root_only_the_top_programs_are_offered(tmp_path: Path):
+def test_at_the_root_only_the_top_nodes_can_be_entered(tmp_path: Path):
     agent = resident_of(tmp_path)
     begin(agent)
-    labels = labels_of(agent)
+    labels, acts = agent.choices()
     assert any(label.startswith("勤怠管理") for label in labels)
     assert any(label.startswith("経費精算") for label in labels)
-    assert not any("日次処理" in label for label in labels)  # まだ 1 段下
+    # 中に何があるかは**札に書く**（判定器の材料になる）。でも選べるのは
+    # 直下の子だけ——日次処理そのものには、ここからは行けない。
+    assert any("日次処理" in label for label in labels)
+    assert sorted(a.program.name for a in acts if a.kind == "enter") == [
+        "勤怠管理", "経費精算"]
 
 
 def test_the_root_offers_making_something_new_instead_of_going_up(tmp_path: Path):
@@ -111,12 +115,12 @@ def test_one_step_down_shows_that_level_and_the_way_back(tmp_path: Path):
     assert BACK in labels and MAKE not in labels
 
 
-def test_a_group_is_described_as_a_group(tmp_path: Path):
-    """中身を持たないフォルダと、走るプログラムを見分けられること。"""
+def test_a_group_shows_what_is_inside_it(tmp_path: Path):
+    """中身を持たないフォルダは、**中に何があるか**で選べるようにする。"""
     agent = resident_of(tmp_path)
     begin(agent)
     group = next(label for label in labels_of(agent) if label.startswith("勤怠管理"))
-    assert "まとまり" in group
+    assert "中にあるもの: 日次処理" in group
 
 
 # --- 降りる -------------------------------------------------------------------
@@ -132,11 +136,30 @@ def test_walking_reaches_a_program(tmp_path: Path):
     assert errand.at is None  # 上位のプログラムなので降りていない
 
 
+def prefer(agent: Resident, *heads: str) -> None:
+    """木のどの階層でも、頭が合う札を選ばせる。
+
+    札の文には中身の一覧や予定が混ざる。テストが札の全文を写すと、
+    見せ方を変えるたびにテストが落ちる——見たいのはそこではない。
+    """
+    from r10.agent.resident import Node
+
+    root = agent.workspace.programs_root
+    places = [None] + [Node(f, agent.workspace.program(f))
+                       for f in root.rglob("*") if f.is_dir()]
+    answers: dict[str, float] = {}
+    for here in places:
+        for child in agent.children_of(here):
+            label = child.describe()
+            if any(label.startswith(head) for head in heads):
+                answers[label] = 5.0
+    agent.judge.backend.answers.update(answers)
+
+
 def test_walking_descends_through_a_group(tmp_path: Path):
     agent = resident_of(tmp_path)
     begin(agent, "日次処理をやりたい")
-    agent.judge.backend.answers = {"勤怠管理 — 1 個のまとまり": 5.0,
-                                   "日次処理 — 予定 毎日 09:00": 5.0}
+    prefer(agent, "勤怠管理", "日次処理")
     act = agent.walk()
     assert act.kind == "run" and act.program.name == "日次処理"
     assert agent.where() == "勤怠管理"
@@ -146,8 +169,7 @@ def test_the_screen_is_looked_at_on_every_level(tmp_path: Path):
     """**ことあるごとに画面を見る**（利用者の指示）。"""
     agent = resident_of(tmp_path)
     begin(agent)
-    agent.judge.backend.answers = {"勤怠管理 — 1 個のまとまり": 5.0,
-                                   "日次処理 — 予定 毎日 09:00": 5.0}
+    prefer(agent, "勤怠管理", "日次処理")
     agent.walk()
     assert agent.eyes.shots == 2  # 根で 1 枚、勤怠管理で 1 枚
 
@@ -155,8 +177,7 @@ def test_the_screen_is_looked_at_on_every_level(tmp_path: Path):
 def test_the_level_is_shown_to_the_person_every_time(tmp_path: Path):
     agent = resident_of(tmp_path)
     begin(agent)
-    agent.judge.backend.answers = {"勤怠管理 — 1 個のまとまり": 5.0,
-                                   "日次処理 — 予定 毎日 09:00": 5.0}
+    prefer(agent, "勤怠管理", "日次処理")
     agent.walk()
     assert len(agent.shown) >= 2  # 依頼を立てたときと、降りたとき
 
@@ -180,7 +201,7 @@ def test_a_wrong_branch_is_left_and_never_offered_again(tmp_path: Path):
     agent.descend(group)
     agent.ascend()
     assert errand.at is None
-    assert group.address in errand.excluded
+    assert group.address(agent.workspace.programs_root) in errand.excluded
     assert not any(label.startswith("勤怠管理") for label in labels_of(agent))
 
 
@@ -208,8 +229,8 @@ def test_the_exclusion_is_forgotten_with_the_errand(tmp_path: Path):
 def test_when_everything_is_excluded_it_gives_up_rather_than_guessing(tmp_path: Path):
     agent = resident_of(tmp_path)
     errand = begin(agent)
-    for program in agent.children_of(None):
-        errand.excluded.add(program.address)
+    for node in agent.children_of(None):
+        errand.excluded.add(node.address(agent.workspace.programs_root))
     act = agent.walk()
     assert act.kind == "give_up"
     assert "処理できるものがありません" in act.why
@@ -526,3 +547,59 @@ def test_a_thin_win_deeper_down_just_goes_back_up(tmp_path: Path):
     agent.advance()
     assert agent.errand.at is None  # 戻った
     assert asked == []
+
+
+# --- ただのフォルダも歩く -----------------------------------------------------
+
+
+def deep(tmp_path: Path) -> Workspace:
+    """**上の階層がただのフォルダだけ**の木。会社の PC で実際にこうなっていた。
+
+        programs/codex/mind-atlas/毎日のレポート/program.r10
+                 └ codex も mind-atlas も program.r10 を持たない
+    """
+    leaf = tmp_path / "programs" / "codex" / "mind-atlas" / "毎日のレポート"
+    leaf.mkdir(parents=True)
+    (leaf / PROGRAM_FILE).write_text('"""毎日のレポート"""\n\n書く()\n',
+                                     encoding="utf-8")
+    (tmp_path / "elements").mkdir()
+    return Workspace.load(tmp_path)
+
+
+def test_a_tree_of_plain_folders_is_still_walkable(tmp_path: Path):
+    """プログラムだけ見ていると、**根から何も選べなくなる**（実際に起きた）。"""
+    agent = Resident(deep(tmp_path), judge=Judge(Scripted()),
+                     trail=Trail(tmp_path))
+    agent.begin(said="codex で mind-atlas の毎日のレポートをやって")
+    labels, acts = agent.choices()
+    assert [a.program.name for a in acts if a.kind == "enter"] == ["codex"]
+    assert any(label.startswith("codex") for label in labels)
+
+
+def test_a_plain_folder_says_what_is_inside_it(tmp_path: Path):
+    """判定器が降りる先を決められるように、中身を札に書く。"""
+    agent = Resident(deep(tmp_path), judge=Judge(Scripted()),
+                     trail=Trail(tmp_path))
+    agent.begin(said="何か")
+    assert "中にあるもの: mind-atlas" in agent.choices()[0][0]
+
+
+def test_walking_reaches_a_program_three_folders_down(tmp_path: Path):
+    space = deep(tmp_path)
+    backend = Scripted()
+    agent = Resident(space, judge=Judge(backend), trail=Trail(tmp_path))
+    agent.begin(said="毎日のレポートをやって")
+    prefer(agent, "codex", "mind-atlas", "毎日のレポート")
+    act = agent.walk()
+    assert act.kind == "run" and act.program.name == "毎日のレポート"
+    assert agent.where() == "codex / mind-atlas"
+
+
+def test_an_empty_folder_is_not_offered(tmp_path: Path):
+    """降りても行き止まる場所は出さない。"""
+    space = deep(tmp_path)
+    (tmp_path / "programs" / "からっぽ").mkdir()
+    space.reload()
+    agent = Resident(space, judge=Judge(Scripted()), trail=Trail(tmp_path))
+    agent.begin(said="何か")
+    assert not any("からっぽ" in label for label in agent.choices()[0])

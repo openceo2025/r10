@@ -27,6 +27,7 @@ from __future__ import annotations
 from typing import Callable
 
 from r10.judge.backend import Ask, Backend, JudgeUnavailable, Llama, Scripted
+from r10.judge.jev import Jev
 from r10.judge.choice import (ALPHABET, ASK_LABEL, ASK_TEXT, DEFAULT_MARGIN,
                               DEFAULT_PASSES, Decision, Judge)
 from r10.judge.marks import Mark, paint, rows_as_marks, to_png
@@ -36,8 +37,8 @@ from r10.judge.server import Server, Settings, explain
 __all__ = [
     "ALPHABET", "ASK_LABEL", "ASK_TEXT", "Ask", "Backend", "Context",
     "DEFAULT_MARGIN", "DEFAULT_PASSES", "Decision", "Judge", "JudgeUnavailable",
-    "Llama", "Mark", "Scripted", "Server", "Settings", "explain", "open_judge",
-    "paint", "rows_as_marks", "to_png",
+    "Jev", "Llama", "Mark", "Scripted", "Server", "Settings", "explain",
+    "open_judge", "paint", "rows_as_marks", "to_png", "use_settings",
 ]
 
 _shared: Server | None = None
@@ -52,6 +53,21 @@ def shared_server() -> Server:
     global _shared
     if _shared is None:
         _shared = Server()
+    return _shared
+
+
+def use_settings(settings: Settings) -> Server:
+    """判定器を設定ごと入れ替える。**動いているものは落としてから。**
+
+    モデルを替えるには llama-server を立て直すしかない（読み込み済みの重みを
+    差し替える道が無い）。r10 が立ち上げたものでなければ落とせないので、
+    その場合は立て直したつもりで古いモデルに繋がる——:meth:`Server.using`
+    で名前を確かめられるようにしてある。
+    """
+    global _shared
+    if _shared is not None:
+        _shared.stop()
+    _shared = Server(settings)
     return _shared
 
 

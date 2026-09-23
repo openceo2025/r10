@@ -221,6 +221,27 @@ def cmd_judge(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_senses(args: argparse.Namespace) -> int:
+    """目と耳が本当に届いているかを、当てさせて確かめる。
+
+    ``/props`` が vision: true と言っていても、渡した絵が着いているとは
+    限らない。判定器は必ず何かを選ぶので、**届いていないことが当たり外れ
+    の形でしか出てこない**（docs/DECISIONS.md D-052）。
+    """
+    from r10.judge import JudgeUnavailable, open_judge
+    from r10.judge.selftest import check_all, report
+
+    try:
+        judge = open_judge(log=lambda m: print(f"  {m}"))
+    except JudgeUnavailable as exc:
+        print(exc)
+        return 1
+    results = check_all(judge, rounds=args.rounds)
+    print()
+    print(report(results))
+    return 0 if all(r.ok or r.skipped for r in results) else 1
+
+
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
@@ -362,6 +383,10 @@ def build_parser() -> argparse.ArgumentParser:
     judge.add_argument("choices", nargs="+", help="選択肢（2 つ以上）")
     judge.add_argument("--look", action="store_true", help="いまの画面も見せる")
     judge.set_defaults(func=cmd_judge)
+
+    senses = sub.add_parser("senses", help="目と耳が届いているか確かめる")
+    senses.add_argument("--rounds", type=int, default=3, help="何回試すか")
+    senses.set_defaults(func=cmd_senses)
 
     studio = sub.add_parser("studio", help="管理画面を開く")
     studio.add_argument("workspace", nargs="?", default=".",
