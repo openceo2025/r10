@@ -66,6 +66,24 @@ class Reply:
         return "、".join(bits) or "（何も答えなかった）"
 
 
+def come_forward(window: Any) -> None:
+    """**いま使っている窓より前に出す。** 音も 1 回鳴らす。
+
+    実行中の r10 は、操作している業務の窓の裏にいる。問いの窓をただ出すと
+    その裏に出て、人は気づかずに待ち、r10 も答を待ち続けた（利用者の報告）。
+    Windows は別のアプリが前にいると ``lift`` だけでは前に出してくれないので、
+    **最前面の印を付けてから**持ち上げる。
+    """
+    try:
+        window.deiconify()
+        window.attributes("-topmost", True)
+        window.lift()
+        window.focus_force()
+        window.bell()
+    except tk.TclError:
+        pass
+
+
 class AnswerDialog(tk.Toplevel):
     """1 つの問いと、その答え方ぜんぶ。
 
@@ -85,7 +103,9 @@ class AnswerDialog(tk.Toplevel):
 
         self.title("r10 から質問")
         self.configure(bg=BG)
-        self.geometry("560x400" if self.choices else "560x300")
+        # 大きさは中身に合わせる。選択肢の数は場面で変わり、決め打ちの高さだと
+        # 下の「送る」「強制終了」が押し出されて見えなくなる。
+        self.minsize(560, 0)
         self.transient(app)
         self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", self.stop)
@@ -139,6 +159,7 @@ class AnswerDialog(tk.Toplevel):
                   padx=14, pady=7, cursor="hand2", highlightthickness=1,
                   highlightbackground=BAD, command=self.stop).pack(
             side="right", padx=3)
+        come_forward(self)
 
     # -- 答える ------------------------------------------------------------
 

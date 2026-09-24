@@ -699,12 +699,16 @@ def agenda(workspace: Workspace, start: date, days: int) -> list[tuple[date, lis
             for offset in range(days)]
 
 
+# 新しく作ったプログラムの説明欄に入れておく雛形。**説明ではない。**
+PLACEHOLDER = "（何をするプログラムか、1 行で）"
+
+
 def _seed(name: str, address: str, kind: str) -> str:
     """新しく作ったものの中身。**そのまま実行できる必要はない** — 出発点。"""
     if kind == "program":
         return (
             f'"""{name}' + NL + NL
-            + "（何をするプログラムか、1 行で）" + NL + NL
+            + PLACEHOLDER + NL + NL
             + "@schedule 手動" + NL
             + '"""' + NL + NL
         )

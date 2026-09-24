@@ -93,5 +93,7 @@ def question_for_human(question: str, choices: list[str], *,
               "［選べたはずの道］"]
     lines += [f"  - {choice}" for choice in choices]
     lines += ["",
-              "条件: 30 文字以内。敬体。前置きを書かない。質問文だけを書く。"]
+              "条件: 30 文字以内。敬体。前置きを書かない。質問文だけを書く。",
+              "聞くのは、上の選択肢のどれにするかを決めるために足りないことだけ。",
+              "R10 の仕組みや言葉（プログラム、スキルなど）の意味は聞かない。"]
     return "\n".join(lines)

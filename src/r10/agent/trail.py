@@ -27,6 +27,12 @@ FOLDER = "sessions"
 # 判定器に渡す行数。全部渡すと文脈が溢れ、古い話が新しい話を押し出す。
 FOR_JUDGE = 24
 WEEKDAYS = "月火水木金土日"
+# 判定器には渡さない種類。**前の依頼でのやりとりが、次の依頼に混ざる。**
+# 人が「スキルとは…」と答えた行が残っていて、次に Socia を頼んだときも判定器が
+# 同じ話を持ち出した（利用者の報告）。いまの依頼の問答は依頼の側
+# （``Errand.notes``）が持っているので、ここから渡す必要はない。
+# 人が「きょう」で読むぶんには全部残す。
+NOT_FOR_JUDGE = frozenset({"ask", "answer", "judge", "walk"})
 
 KIND_MARK = {
     "start": "起動",
@@ -134,7 +140,8 @@ class Trail:
 
     def lines(self, limit: int = FOR_JUDGE) -> tuple[str, ...]:
         """判定器に渡す形。新しいほうを優先して、後ろから ``limit`` 行。"""
-        return tuple(entry.line() for entry in self.entries()[-limit:])
+        kept = [entry for entry in self.entries() if entry.kind not in NOT_FOR_JUDGE]
+        return tuple(entry.line() for entry in kept[-limit:])
 
     def heading(self) -> str:
         return f"{self.day:%Y-%m-%d}（{WEEKDAYS[self.day.weekday()]}）"

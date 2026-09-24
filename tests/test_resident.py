@@ -296,6 +296,69 @@ def test_an_undecided_level_asks_the_person_and_then_chooses(tmp_path: Path):
     assert any("経費のほう" in ask.text for ask in agent.judge.backend.asked)
 
 
+def test_the_question_is_about_the_request_not_words_the_model_made_up(tmp_path: Path):
+    """問いは r10 が組む。判定器が書いた問いは使わない。
+
+    判定器に書かせたら「『プログラム』と『スキル』の違いは？」が出て、
+    利用者は依頼が届いていないと思った。**依頼と、迷った候補だけを見せる。**
+    """
+    agent = resident_of(tmp_path, words=["「プログラム」と「スキル」の違いは？"])
+    begin(agent, "Socia にログインして")
+    agent.judge.backend.answers = {label: 1.0 for label in labels_of(agent)}
+    seen: dict = {}
+
+    def answer(question, choices, note):
+        seen.update(question=question, choices=list(choices), note=note)
+        return Reply(stopped=True)
+
+    agent._ask = answer
+    agent.walk()
+    assert "Socia にログインして" in seen["question"]
+    assert "スキル" not in seen["question"]
+    assert "Socia にログインして" in seen["note"]  # 聞き取った依頼を見せる
+    assert any(c.startswith("経費精算") for c in seen["choices"])
+
+
+def test_pressing_one_of_the_offered_choices_decides_it(tmp_path: Path):
+    agent = resident_of(tmp_path)
+    begin(agent)
+    agent.judge.backend.answers = {label: 1.0 for label in labels_of(agent)}
+
+    def answer(_question, choices, _note):
+        picked = next(c for c in choices if c.startswith("経費精算"))
+        return Reply(choice=picked, index=list(choices).index(picked))
+
+    agent._ask = answer
+    act = agent.walk()
+    assert act.kind == "run" and act.program.name == "経費精算"
+
+
+def test_an_unfilled_description_is_not_shown_to_the_judge(tmp_path: Path):
+    """雛形の「（何をするプログラムか、1 行で）」を、説明として渡さない。"""
+    from r10.studio.model import PLACEHOLDER
+
+    agent = resident_of(tmp_path)
+    folder = tmp_path / "programs" / "Socia起動"
+    folder.mkdir()
+    (folder / PROGRAM_FILE).write_text(
+        f'"""Socia起動\n\n{PLACEHOLDER}\n"""\n\nログイン()\n', encoding="utf-8")
+    begin(agent)
+    assert not any(PLACEHOLDER in label for label in labels_of(agent))
+    assert any(label.startswith("Socia起動") for label in labels_of(agent))
+
+
+def test_yesterdays_questions_do_not_follow_the_next_errand(tmp_path: Path):
+    """前の依頼での問答は、次の依頼の判定器に渡さない。人が読むぶんには残す。"""
+    trail = Trail(tmp_path)
+    trail.add("ask", "「プログラム」と「スキル」の違いは？")
+    trail.add("answer", "「スキルはクリックなどの最小単位」と書いた")
+    trail.add("done", "勤怠管理.日次処理 を実行しました")
+    lines = trail.lines()
+    assert not any("スキル" in line for line in lines)
+    assert any("日次処理" in line for line in lines)
+    assert len(trail.entries()) == 3
+
+
 def test_forcing_a_stop_from_a_question_ends_the_errand(tmp_path: Path):
     agent = resident_of(tmp_path, words=["どちら？"], replies=[Reply(stopped=True)])
     begin(agent)

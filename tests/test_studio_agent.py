@@ -130,7 +130,9 @@ def test_a_run_that_an_errand_started_closes_the_errand(studio, monkeypatch):
     import r10.studio.app as app_module
     from r10.session import RunResult
 
-    monkeypatch.setattr(app_module, "Result", lambda *_a, **_k: None)
+    shown: list[Any] = []
+    monkeypatch.setattr(app_module, "Result",
+                        lambda parent, _r: shown.append(tk.Toplevel(parent)) or shown[-1])
     studio.start_resident()
     studio.resident.begin(said="毎日のレポート")
     studio._finished(RunResult("codex/mind-atlas", datetime.now(), 1.0, "ok", "ok"))
@@ -139,6 +141,8 @@ def test_a_run_that_an_errand_started_closes_the_errand(studio, monkeypatch):
     assert not studio._band_out
     # 依頼なしで走らせた実行でも落ちない
     studio._finished(RunResult("何か", datetime.now(), 1.0, "failed", "x"))
+    for window in shown:
+        window.destroy()
 
 
 def test_an_answer_carries_whatever_the_person_gave(studio):

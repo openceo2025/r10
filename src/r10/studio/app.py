@@ -1726,7 +1726,14 @@ class Studio(tk.Tk):
         self.views["history"].refresh()
         self.refresh_all()
         self._refresh_today()
-        Result(self, result)
+        # 終わったことも**前に出して**知らせる。業務の窓の裏に出ると、人は
+        # まだ走っていると思って待ち続ける。前に出すのは一瞬だけで、ずっと
+        # 最前面に居座らせはしない。
+        from r10.studio.answer import come_forward
+
+        shown = Result(self, result)
+        come_forward(shown)
+        shown.after(1500, lambda: _let_go(shown))
 
     def _close_errand(self, result: RunResult) -> None:
         """実行が終わったら、その実行を呼んだ依頼を閉じる。
@@ -1758,31 +1765,52 @@ class Studio(tk.Tk):
         done = threading.Event()
 
         def call() -> None:
-            was_hidden = self.state() == "iconic"
-            if was_hidden:
-                self.deiconify()
-                self.lift()
             try:
                 box["value"] = work()
             finally:
-                if was_hidden:
-                    self.iconify()
                 done.set()
 
         self.after(0, call)
         done.wait()
         return box.get("value")
 
+    def _in_front(self, work) -> Any:
+        """人に聞く窓を、**いま前にいる業務の窓より前に**出して、答を待つ。
+
+        実行中の r10 は裏に引っ込んでいる。そのまま問いを出すと問いも裏に
+        出て、人は気づかずに待ち、r10 も答を待ち続けた（利用者の報告）。
+        本体に最前面の印を付けておくと、その子である問いの窓も前に出る。
+        丸も「答え待ち」の色にする。終わったら全部もとに戻す。
+        """
+        from r10.studio.answer import come_forward
+        from r10.studio.overlay import WAITING
+
+        was_hidden = self.state() in ("iconic", "withdrawn")
+        was_mode = getattr(self.overlay, "mode", None)
+        self.overlay.set_mode(WAITING)
+        come_forward(self)
+        try:
+            return work()
+        finally:
+            try:
+                self.attributes("-topmost", False)
+            except tk.TclError:
+                pass
+            if was_mode is not None:
+                self.overlay.set_mode(was_mode)
+            if was_hidden and self.control is not None:
+                self.iconify()
+
     def _ask(self, name: str, _default: Any) -> Any:
-        value = self._on_main(lambda: simpledialog.askstring(
-            "入力", f"「{name}」を入れてください", parent=self))
+        value = self._on_main(lambda: self._in_front(lambda: simpledialog.askstring(
+            "入力", f"「{name}」を入れてください", parent=self)))
         if value is None and self.control is not None:
             self.control.abort()
         return value
 
     def _confirm(self, message: str) -> bool:
-        return bool(self._on_main(lambda: messagebox.askokcancel(
-            "確認", message, parent=self)))
+        return bool(self._on_main(lambda: self._in_front(lambda: messagebox.askokcancel(
+            "確認", message, parent=self))))
 
     # -- 常駐 ---------------------------------------------------------------
 
@@ -1847,9 +1875,7 @@ class Studio(tk.Tk):
 
     def say(self, text: str) -> None:
         """人に言う。いまは画面に出すだけ（声は後で）。"""
-        self.deiconify()
-        self.lift()
-        messagebox.showinfo("r10", text, parent=self)
+        self._in_front(lambda: messagebox.showinfo("r10", text, parent=self))
 
     def _refresh_today(self) -> None:
         view = self.views.get("today") if hasattr(self, "views") else None
@@ -1920,13 +1946,11 @@ class Studio(tk.Tk):
         入ったまま抜けられない、ということが起きない。
         """
         from r10.studio.answer import Reply
-        from r10.studio.overlay import IDLE, WAITING
 
-        self._on_main(lambda: self.overlay.set_mode(WAITING))
-        reply = self._on_main(lambda: self._open_answer(question, choices, note))
+        reply = self._on_main(lambda: self._in_front(
+            lambda: self._open_answer(question, choices, note)))
         if reply is None:
             reply = Reply(stopped=True)
-        self._on_main(lambda: self.overlay.set_mode(IDLE))
         self.trail.add("ask", question)
         self.trail.add("answer", reply.describe())
         self._on_main(self._refresh_today)
@@ -1937,8 +1961,6 @@ class Studio(tk.Tk):
         from r10.studio.answer import AnswerDialog, Reply
 
         box: dict[str, Any] = {}
-        self.deiconify()
-        self.lift()
         dialog = AnswerDialog(self, question, choices, note=note,
                               on_done=lambda reply: box.setdefault("reply", reply))
         self.wait_window(dialog)
@@ -2245,6 +2267,14 @@ class Studio(tk.Tk):
         if self.control is not None:
             self.control.abort()
         self.overlay.set_paused(False)
+
+
+def _let_go(window: Any) -> None:
+    """最前面の印を外す。もう閉じられていても構わない。"""
+    try:
+        window.attributes("-topmost", False)
+    except tk.TclError:
+        pass
 
 
 class Result(tk.Toplevel):

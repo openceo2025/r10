@@ -110,8 +110,12 @@ class Node:
         schedule = getattr(self.program, "schedule", None)
         if schedule is not None and getattr(schedule, "scheduled", False):
             bits.append(f"予定 {schedule.raw}")
+        from r10.studio.model import PLACEHOLDER
+
         note = (getattr(self.program, "description", "") or "").strip().splitlines()
-        if note:
+        # 雛形のままの説明は渡さない。判定器が「何をするプログラムか」を
+        # 問いと取り違えて、プログラムとは何かを人に聞き返した。
+        if note and note[0].strip() != PLACEHOLDER:
             bits.append(note[0])
         return " — ".join(bits)
 
@@ -334,10 +338,22 @@ class Resident:
             kind=f"{self.where(errand) or '根'} で次を選ぶ")
 
         if decision.ask:
-            reply = self.ask(decision.question)
+            # **問いは r10 が組む。判定器に書かせない。** 書かせると、選択肢の
+            # 説明やその日の記録にある言葉を拾って「『プログラム』と『スキル』
+            # の違いは？」のような、依頼と関係のない問いが出た（利用者の報告）。
+            # 迷った候補をそのまま押せる形で並べ、押されたらそれで決める。
+            reply = self.ask(
+                f"「{errand.said}」は、どれのことですか？", labels,
+                note=f"聞き取った依頼: 「{errand.said}」（違っていたら強制終了して、"
+                     "もう一度話してください）\n"
+                     "どれでもなければ、下の欄に言葉で足してください。")
             if reply is None or getattr(reply, "stopped", False):
                 self.stop()
                 return Act("stop")
+            picked = getattr(reply, "choice", "")
+            if picked in labels:
+                errand.remember(f"「{picked}」を人が選んだ")
+                return self.take(acts[labels.index(picked)], decision)
             errand.remember(_said(reply))
             decision = self.judge.choose(
                 self._question(errand), labels, context=self.context(errand),
