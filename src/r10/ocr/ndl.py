@@ -37,6 +37,17 @@ from r10.ocr.base import OcrUnavailable
 from r10.types import Box
 
 ENV_DIR = "R10_NDLOCR_DIR"
+# NDLOCR-Lite の中が import するもの（pyproject の ocr-ndl と揃える）。
+NDL_MODULES = ("onnxruntime", "networkx", "lxml", "tqdm")
+
+
+def _importable(name: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 DEFAULT_DIRS = (
     r"C:\tools\ndlocr-lite",
     r"C:\tools\ndlocr_lite",
@@ -106,10 +117,14 @@ class NdlOcr:
         ]
         if missing:
             return False, f"モデルがありません: {', '.join(missing)}"
-        try:
-            import onnxruntime  # noqa: F401
-        except Exception as exc:
-            return False, f"onnxruntime が import できません: {exc}"
+        # NDLOCR-Lite が自分で import するものも、**ここで**確かめる。フォルダと
+        # モデルだけ見て「使える」と言うと、自動選択で NDL が選ばれ、読む瞬間に
+        # ``No module named 'networkx'`` で落ちた（会社の PC、D-054）。
+        # 使えないと言えば、select() は次のエンジン（windows）に回る。
+        lacking = [name for name in NDL_MODULES if not _importable(name)]
+        if lacking:
+            return False, (f"NDLOCR-Lite に要るものが入っていません: {', '.join(lacking)}"
+                           '（pip install -e ".[ocr-ndl]"）')
         return True, f"NDLOCR-Lite ({root})"
 
     # -- loading ------------------------------------------------------------

@@ -190,6 +190,15 @@ class Server:
         say = log or (lambda _m: None)
         client = self.client()
         usable, detail = client.available()
+        if usable and self._wrong_model(detail):
+            # **前に開いたときの llama-server が、別のモデルのまま残っている。**
+            # 管理画面を閉じても llama-server は落ちない。そのまま使うと、
+            # 実験室でモデルを切り替えても必ず gemma になった（D-054）。
+            say(f"judge  動いているのは {detail.split('（')[0]}。"
+                "頼まれたモデルに立て直します")
+            if self.stop_whatever_listens():
+                client = self.client()
+                usable, detail = False, "立て直し中"
         if usable:
             return client
         if os.environ.get(ENV_OFF):
@@ -247,6 +256,47 @@ class Server:
             pass
         self.process = None
 
+    def _wrong_model(self, detail: str) -> bool:
+        """動いているものが、設定で頼んだモデルと違うか。
+
+        設定でモデルを決めていない（自動で選ぶ）なら、何が動いていても
+        それでよい。
+        """
+        if not self.settings.model:
+            return False
+        wanted = Path(self.settings.model).name
+        running = detail.split("（")[0].strip()
+        return bool(running) and running != wanted
+
+    def port(self) -> int:
+        try:
+            return int(self.settings.url.rsplit(":", 1)[-1].strip("/"))
+        except ValueError:
+            return 0
+
+    def stop_whatever_listens(self) -> bool:
+        """このポートで待っている **llama-server** を落とす。落とせたら True。
+
+        自分で立てたものでなくても落とす。ただし中身が llama-server の
+        ときだけ——同じポートで LM Studio などが動いていたら、それは人の
+        ものなので触らない（:func:`listener`）。
+        """
+        self.stop()
+        pid, image = listener(self.port())
+        if not pid or image.lower() != "llama-server.exe":
+            return False
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                           capture_output=True, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            return False
+        for _ in range(20):  # ポートが空くまで待つ
+            if not listener(self.port())[0]:
+                return True
+            time.sleep(0.25)
+        return False
+
     def using(self) -> str:
         """いま動いている判定器が使っているモデルの名前。"""
         usable, detail = self.client().available()
@@ -260,6 +310,39 @@ class Server:
         except OSError:
             return ""
         return "\n".join(text.splitlines()[-lines:])
+
+
+def listener(port: int) -> tuple[int, str]:
+    """このポートで待っているプロセスの (PID, 実行ファイル名)。いなければ (0, "")。
+
+    Windows に最初からある ``netstat`` と ``tasklist`` だけで調べる。
+    """
+    if not port or sys.platform != "win32":
+        return 0, ""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        table = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
+                               text=True, errors="replace", timeout=15,
+                               creationflags=flags).stdout
+    except Exception:
+        return 0, ""
+    pid = 0
+    for line in table.splitlines():
+        parts = line.split()
+        if (len(parts) >= 5 and parts[1].endswith(f":{port}")
+                and parts[3].upper() == "LISTENING" and parts[4].isdigit()):
+            pid = int(parts[4])
+            break
+    if not pid:
+        return 0, ""
+    try:
+        row = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, errors="replace",
+                             timeout=15, creationflags=flags).stdout.strip()
+    except Exception:
+        return pid, ""
+    image = row.split(",")[0].strip('"') if row.startswith('"') else ""
+    return pid, image
 
 
 # ---------------------------------------------------------------------------

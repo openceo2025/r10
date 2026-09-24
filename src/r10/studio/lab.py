@@ -24,6 +24,7 @@ Jev は**文字しか受け取れない**（公式に images / audio / video は
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -229,9 +230,13 @@ class LabView(tk.Frame):
                                     for m in models]
             self._models = models
             self.model.config(state="readonly")
-            current = self.app.judge_state.replace("判定器: ", "").split("（")[0]
+            # 選んでおくのは**設定に書いたモデル**。動いているものの名前を
+            # 状態の行から拾っていたころは、切り替えた直後の行（「切り替え
+            # ました」）に名前が無く、いつも先頭の gemma に戻って見えた。
+            current = Path(settings.model).name if settings.model else \
+                self.app.judge_state.replace("判定器: ", "").split("（")[0]
             for index, model in enumerate(models):
-                if model.name in current:
+                if current and model.name == current or model.name in current:
                     self.model.current(index)
                     break
             else:
@@ -277,9 +282,12 @@ class LabView(tk.Frame):
         using = server.using()
         note = f"いま動いているのは {using} です。"
         if chosen.name not in using:
-            note += ("\n\n⚠ 頼んだモデルと違います。**r10 が立てたのではない"
-                     f"llama-server が同じ場所（{server.settings.url}）を"
-                     "使っています。** そちらを止めてからもう一度。")
+            note += ("\n\n⚠ 頼んだモデルと違います。同じ場所"
+                     f"（{server.settings.url}）で、llama-server ではない"
+                     "もの（LM Studio など）が動いているようです。"
+                     "r10 からは止めません。そちらを止めてからもう一度。")
+        else:
+            self.after(0, self.app.judging)  # 常駐も新しいモデルで使う
         self.after(0, lambda: (self.write(note), self.refresh()))
 
     # -- 添える -------------------------------------------------------------

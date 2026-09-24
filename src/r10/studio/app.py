@@ -1555,7 +1555,10 @@ class Studio(tk.Tk):
 
         traceback.print_exception(kind, value, trace)
         if isinstance(value, ModuleNotFoundError):
-            gaps = needs.missing() or [needs.Need(str(value.name), str(value.name), "")]
+            # **落ちた名前をそのまま言う。** r10 本体に要るもの（CORE）が揃って
+            # いても、NDLOCR-Lite のような外の道具が要るものは足りないことが
+            # ある。そこで「pip install -e .」と言うと、何度打っても直らない。
+            gaps = [needs.of_missing(str(value.name))]
             messagebox.showerror("足りないものがあります", needs.report(gaps),
                                  parent=self)
             return
@@ -2165,7 +2168,14 @@ class Studio(tk.Tk):
         from r10.screen import Eyes
 
         try:
-            eyes = Eyes(ocr_module.select(None))
+            # 記録が書く element.yaml は ``ocr: windows``。**読むのも同じもので。**
+            # 自動選択だと NDL が選ばれることがあり、NDL は行を 1 つの箱に
+            # まとめるので、押した 1 文字を指せない（D-039）。
+            try:
+                engine = ocr_module.select("windows")
+            except ocr_module.OcrUnavailable:
+                engine = ocr_module.select(None)
+            eyes = Eyes(engine)
         except ocr_module.OcrUnavailable as exc:
             messagebox.showwarning("OCR がありません", str(exc), parent=self)
             return
