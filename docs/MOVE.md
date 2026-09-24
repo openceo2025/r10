@@ -48,7 +48,7 @@ C:\Users\R1101\sato\      ← ここで展開すると C:\...\sato\r10\ に上�
 conda create -n r10 python=3.12
 conda activate r10
 cd C:\Users\R1101\sato\r10
-pip install -e ".[ocr-windows]"
+pip install -e ".[ocr-windows]"   # sounddevice（16bit 録音）もここで入る
 ```
 
 `python=3.12` は無難な選択。3.11〜3.13 のどれでも動く（開発機は 3.13）。

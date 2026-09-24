@@ -43,6 +43,9 @@ MONO = ("Consolas", 10)
 
 LOCAL, JEV = "手元の SLM（llama.cpp）", "Jev（TypeSafe・外部・文字だけ）"
 MAX_CHOICES = 10
+# 質問欄が空で声だけ添えたときの問い。
+VOICE_QUESTION = ("質問は音声で話されています。音声をよく聞いて、"
+                  "その質問への正しい答えを選んでください。")
 
 
 class LabView(tk.Frame):
@@ -126,7 +129,7 @@ class LabView(tk.Frame):
         # 中身
         self._label(body, "状況（省いてよい）")
         self.state = self._text(body, height=4)
-        self._label(body, "質問")
+        self._label(body, "質問（声だけで聞くなら空のままでよい）")
         self.question = tk.Entry(body, font=UI, bg=CARD, fg=INK, bd=0,
                                  highlightthickness=1, highlightbackground=LINE)
         self.question.pack(fill="x", padx=4, ipady=5)
@@ -147,9 +150,15 @@ class LabView(tk.Frame):
         button(attach, "画面を撮る", self.shoot).pack(side="left", padx=4)
         button(attach, "画像を選ぶ", self.open_image).pack(side="left")
         button(attach, "外す", self.clear_media).pack(side="left", padx=4)
+        button(attach, "声を聞き直す", self.play).pack(side="left")
         self.attached = tk.Label(body, text="（何も添えていません）", bg=BG,
-                                 fg=SUB, font=UI_SMALL, anchor="w")
-        self.attached.pack(fill="x", padx=4, pady=(4, 10))
+                                 fg=SUB, font=UI_SMALL, anchor="w",
+                                 justify="left", wraplength=430)
+        self.attached.pack(fill="x", padx=4, pady=(4, 0))
+        # モデルが**何を聞いたか**。選ばせる前に、声が届いているかをここで見る。
+        self.heard = tk.Label(body, text="", bg=BG, fg=INK, font=UI_SMALL,
+                              anchor="w", justify="left", wraplength=430)
+        self.heard.pack(fill="x", padx=4, pady=(2, 10))
 
         # 押す
         press = tk.Frame(body, bg=BG)
@@ -284,7 +293,42 @@ class LabView(tk.Frame):
         wav = self.app.stop_listening()
         if wav:
             self.wav = wav
+            self.heard.config(text="モデルが聞き取った言葉: 起こしています…", fg=SUB)
+            threading.Thread(target=self._transcribe, args=(wav,),
+                             daemon=True).start()
         self._show_media()
+
+    def _transcribe(self, wav: bytes) -> None:
+        """いま添えた声を、手元の SLM に文字に起こさせて見せる。
+
+        「答えは返ってくるが、声が届いているのか分からない」（利用者）への
+        答え。選ばせた結果が外れたとき、**聞き違えたのか、聞こえたうえで
+        選び違えたのか**をここで分ける。
+        """
+        from r10.judge.hearing import transcribe
+
+        try:
+            judge = self.app.judging()
+            said = transcribe(judge, wav) if judge is not None else ""
+            text = (f"モデルが聞き取った言葉: 「{said}」" if said else
+                    "モデルが聞き取った言葉: （起こせませんでした。"
+                    "声が小さいか、届いていません）")
+        except Exception as exc:
+            text = f"モデルが聞き取った言葉: 聞けませんでした（{type(exc).__name__}: {exc}）"
+        if wav is self.wav:
+            self.after(0, lambda: self.heard.config(text=text, fg=INK))
+
+    def play(self) -> None:
+        """モデルに渡す声を、そのまま鳴らす。"""
+        if not self.wav:
+            return
+        try:
+            import winsound
+
+            winsound.PlaySound(self.wav, winsound.SND_MEMORY | winsound.SND_ASYNC)
+        except Exception as exc:
+            messagebox.showinfo("鳴らせません", f"{type(exc).__name__}: {exc}",
+                                parent=self)
 
     def shoot(self) -> None:
         self.png = self.app.look()
@@ -306,18 +350,28 @@ class LabView(tk.Frame):
 
     def clear_media(self) -> None:
         self.wav = self.png = None
+        self.heard.config(text="")
         self._show_media()
 
     def _show_media(self) -> None:
-        from r10.audio import seconds_of
+        from r10.judge.hearing import level_of
 
         bits = []
+        warn = False
         if self.wav:
-            bits.append(f"声 {seconds_of(self.wav):.1f} 秒")
+            mic = getattr(self.app, "mic", None)
+            level = level_of(self.wav, source_bits=getattr(
+                getattr(mic, "backend", None), "bits", 0))
+            bits.append(f"声 {level.describe()}")
+            if level.bits and level.bits < 16:
+                bits.append("⚠ 8bit で録れています。小さい声だとモデルに届きません"
+                            "（pip install sounddevice で 16bit になります）")
+                warn = True
+            warn = warn or level.quiet
         if self.png:
             bits.append(f"画像 {len(self.png) // 1024} KB")
-        self.attached.config(text="、".join(bits) or "（何も添えていません）",
-                             fg=GOOD if bits else SUB)
+        self.attached.config(text="\n".join(bits) or "（何も添えていません）",
+                             fg=(BAD if warn else GOOD) if bits else SUB)
 
     # -- 聞く ---------------------------------------------------------------
 
@@ -358,8 +412,11 @@ class LabView(tk.Frame):
         question = self.question.get().strip()
         options = [line.strip() for line in
                    self.choices.get("1.0", "end").splitlines() if line.strip()]
+        if not question and self.wav:
+            question = VOICE_QUESTION
         if not question:
-            messagebox.showinfo("質問がありません", "決めたいことを書いてください",
+            messagebox.showinfo("質問がありません",
+                                "決めたいことを書くか、声を添えてください",
                                 parent=self)
             return
         if len(options) < 2:

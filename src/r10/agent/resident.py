@@ -55,11 +55,6 @@ MAX_STEPS = 16
 # 依頼を 1 行に書き留めるときの長さ。帯に収まり、判定器にも毎回渡せる長さ。
 SAID_LIMIT = 40
 
-WRITE_DOWN = """利用者が話しかけました。何をしてほしいと言っていますか。
-1 文で書いてください。
-
-条件: {limit} 文字以内。依頼の内容だけ。前置きを書かない。"""
-
 DEAD_END = """利用者の依頼: 「{said}」
 
 「{name}」に入ってみましたが、違いました。次に同じような依頼が来たときに、
@@ -198,18 +193,21 @@ class Resident:
         self._show(errand)
         return errand
 
-    def write_down(self, wav: bytes | None, png: bytes | None) -> str:
-        if self.judge is None or not wav:
-            return ""
+    def write_down(self, wav: bytes | None, png: bytes | None = None) -> str:
+        """聞こえた言葉を 1 行に。**画面は渡さない**（:mod:`r10.judge.hearing`）。
+
+        「何をしてほしいと言っていますか」と画面つきで聞いていたころは、
+        「Socia のログインをして」が「『プログラム』と『スキル』の説明を
+        してほしい」になった。画面の言葉を拾い、聞いたことより思いついた
+        ことを書く。起こすだけにさせる。
+        """
+        from r10.judge.hearing import transcribe
+
         try:
-            got = self.judge.write(WRITE_DOWN.format(limit=SAID_LIMIT),
-                                   images=[png] if png else (),
-                                   audio=[wav], limit=80)
+            return transcribe(self.judge, wav)[:SAID_LIMIT * 2]
         except Exception as exc:  # 書き留められなくても依頼は立てる
             self.log(f"judge  依頼を書き留められませんでした: {exc}")
             return ""
-        lines = (got or "").strip().splitlines()
-        return lines[0].strip("「」\"' 　") if lines else ""
 
     def finish(self, why: str, *, kind: str = "done") -> None:
         if self.errand is None:
@@ -500,6 +498,13 @@ class Resident:
 
     def _question(self, errand: Errand) -> str:
         where = self.where(errand) or "いちばん上"
+        if errand.wav:
+            # **声が本体で、文字は聞き取りの参考。** 文字を「依頼」と書くと、
+            # 起こし間違えたときに判定器は声より文字を信じる。
+            return ("利用者は声で依頼しました。音声をよく聞いてください"
+                    f"（文字に起こすと「{errand.said}」。聞き違いがありえます）。\n"
+                    f"いま {where} にいます。この依頼を処理するには、次のどれに"
+                    "進むべきですか。")
         return (f"利用者の依頼:「{errand.said}」\n"
                 f"いま {where} にいます。この依頼を処理するには、次のどれに"
                 "進むべきですか。")

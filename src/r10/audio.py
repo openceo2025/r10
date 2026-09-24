@@ -58,6 +58,7 @@ class SoundDevice:
 
     def __init__(self, rate: int = RATE):
         self.rate = rate
+        self.bits = BITS
         self._stream = None
         self._chunks: list = []
 
@@ -107,6 +108,7 @@ class Mci:
 
     def __init__(self, rate: int = RATE):
         self.rate = rate
+        self.bits = 0  # 実際に録れた深さ。ドライバが 16 を断ると 8 になる
         self.alias = ""
         self.path: Path | None = None
 
@@ -162,6 +164,7 @@ class Mci:
             os.remove(path)
         except OSError:
             pass
+        self.bits = bits_of(data)
         return normalise(data)
 
     def _send_quiet(self, command: str) -> None:
@@ -263,6 +266,17 @@ def normalise(wav: bytes) -> bytes:
             sum(samples[i + c] for c in range(channels)) // channels
             for i in range(0, len(samples) - channels + 1, channels)])
     return to_wav(samples.tobytes(), rate, 1)
+
+
+def bits_of(wav: bytes) -> int:
+    import io
+    import wave
+
+    try:
+        with wave.open(io.BytesIO(wav), "rb") as handle:
+            return handle.getsampwidth() * 8
+    except Exception:
+        return 0
 
 
 def seconds_of(wav: bytes) -> float:

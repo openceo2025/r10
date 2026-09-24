@@ -56,6 +56,8 @@ class TodayView(tk.Frame):
         self.title.pack(side="left")
         self._button(head, "再読み込み", self.refresh).pack(side="right")
         self._button(head, "画面を囲んで教える", self.teach).pack(side="right", padx=4)
+        self._button(head, "ここのナレッジを初期化",
+                     lambda: reset_here(self.app)).pack(side="right")
         self.picker = tk.Frame(head, bg=BG)
         self.picker.pack(side="right", padx=10)
 
@@ -294,6 +296,42 @@ def _explain(app: Any, where: Path, frame, box) -> None:
     messagebox.showinfo("覚えました", f"{_shown(app, where)} に覚えました。\n\n{note.text}",
                         parent=app)
     app.refresh_all()
+
+
+def reset_here(app: Any, folder: Path | None = None) -> int:
+    """その場所のナレッジだけを空にする。**人が押したときだけ。**
+
+    場所は、渡されたもの → いま歩いている依頼の階層 → 「プログラム」タブで
+    選んでいるもの → 木の根（programs/）の順に決める。上の階層や下の階層の
+    ナレッジには触らない。中身は ``archive.yaml`` に退かすだけで消さない。
+    """
+    where = Path(folder) if folder else None
+    resident = getattr(app, "resident", None)
+    if where is None and resident is not None and resident.busy:
+        where = resident.folder_at()
+    if where is None:
+        where = _current_node(app) or app.workspace.programs_root
+    notes = knowledge.load(where)
+    shown = _shown(app, where)
+    if not notes:
+        messagebox.showinfo("ナレッジはありません",
+                            f"{shown} には、覚えていることがありません。", parent=app)
+        return 0
+    listing = "\n".join(f"・{note.text[:60]}" for note in notes[-8:])
+    more = f"\n…ほか {len(notes) - 8} 件" if len(notes) > 8 else ""
+    if not messagebox.askokcancel(
+            "ナレッジを初期化",
+            f"{shown} で覚えていること {len(notes)} 件を初期化します。\n\n"
+            f"{listing}{more}\n\n"
+            f"消しはしません（{knowledge.ARCHIVE} に退かします）。"
+            "上や下の階層のナレッジには触りません。",
+            parent=app):
+        return 0
+    moved = knowledge.reset(where)
+    app.trail.add("note", f"{shown} のナレッジ {moved} 件を初期化しました"
+                          f"（{knowledge.ARCHIVE} に退避）")
+    app.refresh_all()
+    return moved
 
 
 def _current_node(app: Any) -> Path | None:

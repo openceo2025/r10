@@ -14,6 +14,9 @@ dependencies = [
     "Pillow>=10.0",
     "opencv-python-headless>=4.9",  # 画像照合（image:）
     "numpy>=1.26",
+    # 16bit で録るため。Windows 標準の MCI はドライバによって 8bit でしか
+    # 録れず、声がモデルに届きにくくなる（D-053）。wheel に PortAudio 入り。
+    "sounddevice>=0.4",
 ]
 
 [project.optional-dependencies]

@@ -202,3 +202,38 @@ def teach(judge, folder: Path | str, said: str, *, png: bytes | None = None,
     """囲んだ絵と言葉を、この節の知識にする。"""
     return add(folder, said, distil(judge, said, png=png, context=context),
                png=png, region=region)
+
+
+# 退かしたものの置き場。圧縮（1 フォルダ 1200 文字）で退かす元の言葉も、
+# 人が初期化で退かしたものもここに積む。**消さない**——あとで要るかもしれない。
+ARCHIVE = "archive.yaml"
+
+
+def reset(folder: Path | str) -> int:
+    """この節のナレッジを空にする。**上の節にも下の節にも触らない。**
+
+    中身は ``archive.yaml`` の後ろに移すだけで、消さない。判定器に渡るのは
+    ``knowledge.yaml`` だけなので、これで次の判断からは効かなくなる。
+    退かした数を返す（0 なら何もしていない）。
+    """
+    import yaml
+
+    folder = Path(folder)
+    notes = load(folder)
+    if not notes:
+        return 0
+    archive = folder / ARCHIVE
+    kept: list[Any] = []
+    try:
+        loaded = yaml.safe_load(archive.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            kept = loaded
+    except (OSError, Exception):  # noqa: B014 - 壊れた退避先は上書きしない
+        if archive.exists():
+            archive = folder / f"archive-{datetime.now():%Y%m%d%H%M%S}.yaml"
+    moved = datetime.now().isoformat(timespec="seconds")
+    kept += [dict(note.as_yaml(), reset=moved) for note in notes]
+    archive.write_text(yaml.safe_dump(kept, allow_unicode=True, sort_keys=False),
+                       encoding="utf-8")
+    path_of(folder).unlink()
+    return len(notes)

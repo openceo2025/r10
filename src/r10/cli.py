@@ -169,6 +169,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
         mic = audio.Microphone()
         print(f"  マイク         : OK  {mic.available()[1]}")
+        if mic.backend.name == "mci":
+            print("       ⚠ 8bit でしか録れないことがあり、声がモデルに届きにくくなります"
+                  "（D-053）\n"
+                  "         pip install sounddevice で 16bit になります")
     except Exception as exc:
         print(f"  マイク         : －  {exc}".splitlines()[0])
 

@@ -126,15 +126,15 @@ class MakeDialog(tk.Toplevel):
                          daemon=True).start()
 
     def _write_down(self, wav: bytes) -> None:
+        from r10.judge.hearing import transcribe
+
         judge = self.app.judging()
         said = ""
         if judge is not None:
+            # 「何を自動化したいと言っていますか」と聞くと、聞いたことより
+            # 思いついたことを書く。起こすだけにさせる（r10.judge.hearing）。
             try:
-                said = (judge.write(
-                    "利用者が話しました。何を自動化したいと言っていますか。"
-                    "1 文で書いてください。条件: 40 文字以内。前置きを書かない。",
-                    audio=[wav], limit=80) or "").strip().splitlines()
-                said = said[0].strip("「」\"' 　") if said else ""
+                said = transcribe(judge, wav)
             except Exception as exc:
                 # except を抜けると exc は消える。lambda に持ち込まない。
                 message = f"聞き取れませんでした: {type(exc).__name__}: {exc}"

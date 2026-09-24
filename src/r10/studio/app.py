@@ -1516,7 +1516,17 @@ class Studio(tk.Tk):
                   bd=0, padx=12, pady=4, cursor="hand2", highlightthickness=1,
                   highlightbackground=BAD, command=self.force_stop).pack(
             side="right", padx=12, pady=6)
+        tk.Button(band, text="この階層のナレッジを初期化", font=UI_SMALL,
+                  bg="#fff8e6", fg=INK, bd=0, padx=12, pady=4, cursor="hand2",
+                  highlightthickness=1, highlightbackground=LINE,
+                  command=self._reset_knowledge_here).pack(side="right", pady=6)
         return band
+
+    def _reset_knowledge_here(self) -> None:
+        """いま歩いている階層のナレッジだけを初期化する（利用者の指示）。"""
+        from r10.studio.today import reset_here
+
+        reset_here(self)
 
     # -- 足りないもの -------------------------------------------------------
 
@@ -1978,6 +1988,16 @@ class Studio(tk.Tk):
             except NoMicrophone as exc:
                 messagebox.showwarning("マイクを使えません", str(exc), parent=self)
                 return False
+            if self.mic.backend.name == "mci":
+                # 8bit で録れると、小さい声はモデルに届かない（実測、D-053）。
+                # 録音はできるので止めはしないが、最初の 1 回だけ言う。
+                messagebox.showwarning(
+                    "声がモデルに届きにくい録り方です",
+                    "sounddevice が入っていないため、Windows 標準の録音を使います。\n"
+                    "このドライバは 8bit でしか録れないことがあり、小さい声だと\n"
+                    "モデルが聞き違えます（5 問中 2 問しか当たらない、など）。\n\n"
+                    "  pip install sounddevice\n\n"
+                    "を入れて開き直すと 16bit になります。", parent=self)
         try:
             self.mic.start()
         except Exception as exc:
