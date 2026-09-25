@@ -130,14 +130,16 @@ DRAFT = """{grammar}
 """
 
 
-def draft(judge, want: str, *, context=None, images=(), limit: int = 900) -> str:
+def draft(judge, want: str, *, context=None, images=(), audio=(),
+          limit: int = 900) -> str:
     """手元のモデルに element.yaml の下書きを書かせる。
 
     **これはそのまま木に入らない。** 提案（:mod:`r10.agent.proposals`）に
-    なって、人が承認したときだけ入る。
+    なって、人が承認したときだけ入る。``want`` が空なら声で聞く（D-055）。
     """
     from r10.studio.model import strip_fence
 
-    got = judge.write(DRAFT.format(grammar=GRAMMAR, want=want.strip()),
-                      context=context, images=images, limit=limit)
+    want = want.strip() or "（利用者が声で話した作業です。音声をよく聞いてください）"
+    got = judge.write(DRAFT.format(grammar=GRAMMAR, want=want),
+                      context=context, images=images, audio=audio, limit=limit)
     return strip_fence((got or "").strip()).strip()

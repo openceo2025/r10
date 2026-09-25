@@ -137,6 +137,7 @@ class StepOutcome:
     status: Status
     detail: str = ""
     elapsed: float = 0.0
+    reason: str = ""  # 失敗したときの種類（not_found / timeout / …）
 
 
 @dataclass
@@ -1704,7 +1705,8 @@ class Runner:
                     continue
                 else:
                     outcomes.append(
-                        StepOutcome(step, Status.FAILED, str(exc), self.clock() - started)
+                        StepOutcome(step, Status.FAILED, str(exc), self.clock() - started,
+                                    reason=exc.reason)
                     )
                     self.log(str(exc))
                     ok = False

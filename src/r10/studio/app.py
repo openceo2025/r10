@@ -1749,19 +1749,24 @@ class Studio(tk.Tk):
         shown.after(1500, lambda: _let_go(shown))
 
     def _close_errand(self, result: RunResult) -> None:
-        """実行が終わったら、その実行を呼んだ依頼を閉じる。
+        """実行が終わった。**依頼から走らせたものなら、済んだかを判定器に聞く。**
 
-        成功/失敗/わからないを判定器に聞く道（docs/AGENT_PLAN.md の 4）が
-        できるまでは、**実行の結果をそのまま依頼の終わりとして書く**。
-        閉じないと「依頼中」のまま残り、次にマイクを押しても新しい依頼に
-        ならない（返事として扱われる）。依頼なしで走らせた実行では何もしない。
+        聞くのは別スレッド（判定器も人も待つので）。済んでいなければ、
+        判定器が選んだ直し方（道を間違えた／押せなかった）に入る
+        （:mod:`r10.agent.aftermath`、docs/AGENT_PLAN.md の 4〜6）。
+        依頼なしで走らせた実行では何もしない。
         """
+        from r10.agent import aftermath
+
         assert self.resident is not None
         if not self.resident.busy:
             return
-        kind = {"ok": "done", "failed": "failed"}.get(result.status, "note")
-        self.resident.finish(f"{result.program} を実行しました（{result.status}）",
-                             kind=kind)
+        if self.judging() is None:
+            kind = {"ok": "done", "failed": "failed"}.get(result.status, "note")
+            self.resident.finish(f"{result.program} を実行しました（{result.status}）",
+                                 kind=kind)
+            return
+        self._agent(lambda: aftermath.settle(self.resident, result))
 
     # -- 実行中に人へ聞く ---------------------------------------------------
 
@@ -1838,7 +1843,9 @@ class Studio(tk.Tk):
 
         self.resident = Resident(
             self.workspace, trail=self.trail, log=lambda _m: None,
-            look=self.look, ask=self.ask_human, show=self.show_errand)
+            look=self.look, ask=self.ask_human, show=self.show_errand,
+            tell=self.tell_human, approve=self.approve_human,
+            point=self.point_human)
         self.overlay.set_mode(IDLE)
         self.overlay.show()
         self.trail.add("start", "管理画面を開きました")
@@ -1968,6 +1975,97 @@ class Studio(tk.Tk):
         self.trail.add("answer", reply.describe())
         self._on_main(self._refresh_today)
         return reply
+
+    def tell_human(self, text: str) -> None:
+        """別スレッドから人に言う。窓を前に出し、読んだら閉じてもらう。"""
+        self._on_main(lambda: self._in_front(
+            lambda: messagebox.showinfo("r10", text, parent=self)))
+
+    def approve_human(self, title: str, detail: str) -> bool:
+        """木を変える前の承認。**1 操作 1 承認**（利用者の指示）。"""
+        from r10.studio.answer import ApproveDialog
+
+        def show() -> bool:
+            box: dict[str, bool] = {}
+            dialog = ApproveDialog(self, title, detail,
+                                   on_done=lambda yes: box.setdefault("yes", yes))
+            self.wait_window(dialog)
+            return bool(box.get("yes"))
+
+        approved = bool(self._on_main(lambda: self._in_front(show)))
+        self.trail.add("approve" if approved else "reject",
+                       f"{title}: {'承認' if approved else '却下'}")
+        self._on_main(self._refresh_today)
+        return approved
+
+    def point_human(self, why: str):
+        """丸の中で 3・2・1 と数え、数え終わった瞬間のカーソルの場所を撮る。
+
+        **カーソルが動いていなければ None**（常駐がもう一度数える）。数え始め
+        と同じ場所のままなら、人はまだ動かしていない——その場所を押す場所と
+        して覚えると、窓の閉じるボタンなどを覚えてしまう。
+
+        撮った場所は記録（:mod:`r10.agent.record`）にそのまま渡す。点に文字が
+        あれば ``click:``、無ければ周り 132×56 を切り取って ``image:``。
+        """
+        from r10.agent.record import Moment, Recorder
+        from r10.screen import Eyes
+
+        start = _cursor()
+        self._on_main(lambda: self.trail.add("note", f"{why}を数えて教わります"))
+        for count in (3, 2, 1):
+            self._on_main(lambda c=count: self.overlay.set_count(c))
+            time.sleep(1.0)
+        at = _cursor()
+        self._on_main(lambda: self.overlay.set_mode(self._talk_back_mode()))
+        if at is None or at == start:
+            self._on_main(lambda: self._in_front(lambda: messagebox.showinfo(
+                "カーソルが動いていません",
+                "数え終わったとき、カーソルが数え始めと同じ場所でした。\n"
+                "押すべきところにマウスを動かしてから、もう一度どうぞ。",
+                parent=self)))
+            return None
+        frame = self._on_main(self._grab_frame)
+        if frame is None:
+            return None
+        try:
+            from r10 import ocr as ocr_module
+
+            try:
+                engine = ocr_module.select("windows")
+            except ocr_module.OcrUnavailable:
+                engine = ocr_module.select(None)
+            recorder = Recorder(Eyes(engine))
+        except Exception as exc:
+            self._on_main(lambda: messagebox.showwarning("OCR がありません", str(exc),
+                                                         parent=self))
+            return None
+        recorder.add(Moment("click", time.time(), at[0], at[1], frame=frame))
+        return recorder.draft()
+
+    def _talk_back_mode(self) -> str:
+        from r10.studio.overlay import IDLE, WAITING
+
+        return WAITING if self.resident is not None and self.resident.busy else IDLE
+
+    def _grab_frame(self):
+        """メインモニタを 1 枚、Frame のまま。r10 の窓は撮る間だけ引っ込める。"""
+        from r10.screen import capture
+
+        hidden = self.state() == "normal"
+        if hidden:
+            self.withdraw()
+            self.update_idletasks()
+            time.sleep(GRAB_SETTLE)
+        try:
+            return capture()
+        except Exception as exc:
+            self.trail.add("failed", f"画面を撮れませんでした: {exc}")
+            return None
+        finally:
+            if hidden:
+                self.deiconify()
+                self.lift()
 
     def _open_answer(self, question: str, choices, note: str):
         """本体側で窓を出し、閉じるまで Tk のループを回して待つ。"""
@@ -2110,29 +2208,80 @@ class Studio(tk.Tk):
         self._refresh_today()
         messagebox.showwarning("進められません", message, parent=self)
 
+    def _agent(self, work) -> None:
+        """常駐の 1 手を別スレッドで進め、返ってきた手を本体側で受ける。"""
+        def run() -> None:
+            try:
+                act = work()
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                self.after(0, lambda: self._errand_failed(message))
+                return
+            self.after(0, lambda: self._errand_landed(act))
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _errand_landed(self, act) -> None:
-        """降り終わった。プログラムに着いたか、行き止まったか。"""
+        """常駐の手を受ける。**行き先はここ 1 か所。**
+
+        木を降り終えたとき、実行のあとで判定器に聞いたとき、作成モードが
+        終わったとき——どれもここに来る。
+        """
+        from r10.agent import creation
+
         assert self.resident is not None
         self._refresh_today()
         if act.kind == "run" and act.program is not None:
             self.trail.add("note", f"{act.program.address} に決めました（{act.why}）")
             self.start_run([act.program])
             return
-        if act.kind == "stop":
-            self._refresh_today()
+        if act.kind == "again":
+            self._agent(self.resident.walk)
             return
         if act.kind == "make":
-            self.resident.finish("新しく作ることにしました", kind="note")
+            # 作成モード（AGENT_PLAN の 7）。依頼は閉じずに続ける。
+            self._agent(lambda: creation.create(self.resident))
+            return
+        if act.kind == "chatgpt":
+            self._open_for_chatgpt(Path(act.program), act.why)
+            return
+        if act.kind == "record":
+            self.start_recording(str(act.program), act.why)
+            return
+        if act.kind in ("stop", "done"):
             self._refresh_today()
-            self.make_skill()
             return
         # give_up
-        self.resident.finish(act.why or "見つかりませんでした", kind="failed")
-        self._refresh_today()
-        if messagebox.askyesno(
+        if self.resident.busy and messagebox.askyesno(
                 "見つかりませんでした",
                 f"{act.why}\n\n新しく作りますか？", parent=self):
-            self.make_skill()
+            self._agent(lambda: creation.create(self.resident))
+            return
+        self.resident.finish(act.why or "見つかりませんでした", kind="failed")
+        self._refresh_today()
+
+    def _open_for_chatgpt(self, file: Path, request: str) -> None:
+        """骨組みのスキルをエディタで開き、**要望入りの指示書**をクリップボードへ。
+
+        指示書（docs/CHATGPT_SKILL.md）の後ろに、人が頼んだことをそのまま
+        付ける。貼るだけで ChatGPT に「何を作るか」まで伝わる（利用者の指示）。
+        """
+        from r10.studio.editor import chatgpt_opening, open_editor
+
+        opening = chatgpt_opening(self.workspace.root) or ""
+        text = f"{opening}\n\n{request}".strip()
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()
+        self.refresh_all()
+        open_editor(self, file, self.workspace)
+        self.trail.add("note", f"{file.parent.name} を ChatGPT で作り始めました"
+                               "（要望入りの指示書をクリップボードに入れました）")
+        messagebox.showinfo(
+            "ChatGPT に貼ってください",
+            "指示書と、今回の要望をクリップボードに入れました。\n"
+            "ChatGPT にそのまま貼り、返ってきた element.yaml を\n"
+            "エディタの「ChatGPT の返事を貼る」で入れてください。", parent=self)
 
     def force_stop(self) -> None:
         """帯の強制終了。依頼を捨てて、待機に戻る。"""
@@ -2297,6 +2446,23 @@ class Studio(tk.Tk):
         if self.control is not None:
             self.control.abort()
         self.overlay.set_paused(False)
+
+
+def _cursor() -> tuple[int, int] | None:
+    """いまのカーソルの場所（画面の座標）。取れなければ None。"""
+    try:
+        import win32api
+
+        x, y = win32api.GetCursorPos()
+        return int(x), int(y)
+    except Exception:
+        try:
+            import pyautogui
+
+            point = pyautogui.position()
+            return int(point[0]), int(point[1])
+        except Exception:
+            return None
 
 
 def _let_go(window: Any) -> None:

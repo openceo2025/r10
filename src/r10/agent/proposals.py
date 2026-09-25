@@ -257,9 +257,16 @@ def _check(file: Path, body: str, root: Path, workspace) -> None:
         from r10.studio.model import Workspace
 
         workspace = Workspace.load(root)
+    import shutil
+
     with tempfile.TemporaryDirectory() as folder:
         scratch = Path(folder) / file.name
         scratch.write_text(_ending(body), encoding="utf-8")
+        # 置き場所にある絵も一緒に見せる。見せないと image: の手順が
+        # 「絵がありません」で必ず落ちる（押す場所を教わって直す道、6）。
+        if file.parent.is_dir():
+            for picture in file.parent.glob("*.png"):
+                shutil.copy2(picture, Path(folder) / picture.name)
         problems = [p for p in check_file(scratch, workspace) if p.startswith("✗")]
     if problems:
         raise Refused("このままでは動きません:\n  " + "\n  ".join(problems))

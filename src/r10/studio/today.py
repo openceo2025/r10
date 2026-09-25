@@ -148,6 +148,32 @@ class TodayView(tk.Frame):
                  anchor="w", justify="left", wraplength=760).pack(side="left")
         if entry.kind == "judge" and entry.detail:
             self._button(row, "根拠", lambda e=entry: self._why(e)).pack(side="right")
+        if entry.kind == "teach" and entry.detail.get("folder") and entry.detail.get("at"):
+            self._button(row, "このナレッジを消す",
+                         lambda e=entry: self._forget(e)).pack(side="right")
+
+    def _forget(self, entry) -> None:
+        """覚えたことを 1 件だけ消す（``archive.yaml`` に退かす）。
+
+        判定器が**正しい枝を誤って捨てた**ときも、それはそのまま覚えられる。
+        木が静かに汚れていくので、人が 1 件ずつ消せる（AGENT_PLAN の 5）。
+        """
+        folder = Path(entry.detail["folder"])
+        if not messagebox.askokcancel(
+                "ナレッジを消す",
+                f"{_shown(self.app, folder)} で覚えたこの 1 件を消します。\n\n"
+                f"{entry.text}\n\n消しはせず {knowledge.ARCHIVE} に退かします。",
+                parent=self.app):
+            return
+        gone = knowledge.remove(folder, str(entry.detail["at"]))
+        if gone is None:
+            messagebox.showinfo("見つかりません",
+                                "もう消されているか、圧縮されてまとめられています。",
+                                parent=self.app)
+            return
+        self.app.trail.add("note", f"{_shown(self.app, folder)} のナレッジを 1 件消しました:"
+                                   f" {gone.text}")
+        self.refresh()
 
     def _why(self, entry) -> None:
         """その判断の中身。**迷い具合を数字のまま見せる。**"""
@@ -292,7 +318,9 @@ def _explain(app: Any, where: Path, frame, box) -> None:
     else:
         note = knowledge.add(where, said, said, png=to_png(crop), region=region)
     app.trail.add("teach", f"{_shown(app, where)}: {note.text}",
-                  said=said, region=region)
+                  said=said, region=region, folder=str(where),
+                  at=note.at.isoformat(timespec="seconds"))
+    knowledge.compact(app.judging(wake=False), where)
     messagebox.showinfo("覚えました", f"{_shown(app, where)} に覚えました。\n\n{note.text}",
                         parent=app)
     app.refresh_all()

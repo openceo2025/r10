@@ -134,6 +134,8 @@ def test_a_run_that_an_errand_started_closes_the_errand(studio, monkeypatch):
     shown: list[Any] = []
     monkeypatch.setattr(app_module, "Result",
                         lambda parent, _r: shown.append(tk.Toplevel(parent)) or shown[-1])
+    # 判定器が無いときは、実行の結果そのままで閉じる
+    monkeypatch.setattr(studio, "judging", lambda **_k: None)
     studio.start_resident()
     studio.resident.begin(said="毎日のレポート")
     studio._finished(RunResult("codex/mind-atlas", datetime.now(), 1.0, "ok", "ok"))
@@ -144,6 +146,51 @@ def test_a_run_that_an_errand_started_closes_the_errand(studio, monkeypatch):
     studio._finished(RunResult("何か", datetime.now(), 1.0, "failed", "x"))
     for window in shown:
         window.destroy()
+
+
+def test_a_run_from_an_errand_is_judged_afterwards(studio, monkeypatch):
+    """判定器があれば、実行のあとに「済んだか」を聞く（AGENT_PLAN の 4）。"""
+    from datetime import datetime
+
+    import r10.studio.app as app_module
+    from r10.agent import aftermath
+    from r10.judge import Judge, Scripted
+    from r10.session import RunResult
+
+    judge = Judge(Scripted(answers={aftermath.DONE: 5.0}))
+    told: list[str] = []
+    opened: list[Any] = []
+    monkeypatch.setattr(app_module, "Result",
+                        lambda *_a: opened.append(tk.Toplevel(studio)) or opened[-1])
+    monkeypatch.setattr(studio, "judging", lambda **_k: judge)
+    monkeypatch.setattr(studio, "look", lambda: b"PNG")
+    monkeypatch.setattr(studio, "_agent", lambda work: studio._errand_landed(work()))
+    studio.start_resident()
+    studio.resident.judge = judge
+    studio.resident._tell = told.append
+    studio.resident.begin(said="毎日のレポート")
+    studio._finished(RunResult("codex.mind-atlas", datetime.now(), 1.0, "ok", "ok"))
+    studio.update()
+    assert not studio.resident.busy
+    assert told and "済みました" in told[0]
+    assert any("依頼は果たせましたか" in ask.text for ask in judge.backend.asked)
+    for window in opened:
+        window.destroy()
+
+
+def test_the_approval_window_says_no_when_closed(studio):
+    """**黙って作る道を作らない。** 閉じたら却下。"""
+    from r10.studio.answer import ApproveDialog
+
+    got: list[bool] = []
+    dialog = ApproveDialog(studio, "スキルを作る", "elements/x を作ります",
+                           on_done=got.append)
+    studio.update()
+    dialog._finish(False)
+    dialog2 = ApproveDialog(studio, "スキルを作る", "…", on_done=got.append)
+    dialog2._finish(True)
+    dialog2._finish(False)  # 2 回目は効かない
+    assert got == [False, True]
 
 
 def test_an_answer_carries_whatever_the_person_gave(studio):
@@ -319,3 +366,36 @@ def test_a_written_answer_shows_the_choices_only_when_given():
 
     assert "- 東京" in talk_prompt("首都は？", ["東京", "大阪"], "")
     assert talk_prompt("", [], "", voiced=True) == VOICE_TALK
+
+
+def _pointing(studio, monkeypatch, positions):
+    """3・2・1 を待たずに、決まったカーソルの場所と画面で数える。"""
+    from PIL import Image
+
+    import r10.studio.app as app_module
+    from r10 import ocr as ocr_module
+    from r10.ocr.replay import Scripted as ScriptedOcr
+    from r10.screen import Frame
+    from r10.types import Box
+
+    places = iter(positions)
+    monkeypatch.setattr(app_module, "_cursor", lambda: next(places))
+    monkeypatch.setattr(app_module.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(studio, "_in_front", lambda work: None)
+    monkeypatch.setattr(studio, "_grab_frame",
+                        lambda: Frame(Image.new("RGB", (800, 600), "white"), (0, 0)))
+    monkeypatch.setattr(ocr_module, "select", lambda _name=None: ScriptedOcr(
+        lambda _n: [Box("サインイン", 380, 280, 80, 30, 0.99)]))
+
+
+def test_pointing_at_text_becomes_a_click(studio, monkeypatch):
+    """数え終わった場所に文字があれば ``click:``（記録と同じ名前づけ）。"""
+    _pointing(studio, monkeypatch, [(10, 10), (400, 290)])
+    draft = studio.point_human("押すべきところ")
+    assert draft is not None and draft.steps[0]["click"] == "サインイン"
+
+
+def test_a_cursor_that_did_not_move_is_not_taken(studio, monkeypatch):
+    """**動いていなければ撮らない。** 常駐がもう一度数える。"""
+    _pointing(studio, monkeypatch, [(400, 290), (400, 290)])
+    assert studio.point_human("押すべきところ") is None

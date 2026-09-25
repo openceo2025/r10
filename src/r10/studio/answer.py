@@ -216,3 +216,54 @@ class AnswerDialog(tk.Toplevel):
         if added not in had:
             had.append(added)
         self.extra.config(text="、".join(had) + " を添えます")
+
+
+class ApproveDialog(tk.Toplevel):
+    """木を変える前の 1 回の承認。**何が変わるかを全部見せてから押させる。**
+
+    1 操作 1 承認（利用者の指示）。フォルダ → プロジェクト → スキルなら 3 回
+    出る。閉じたら却下と同じ——**黙って作る道を作らない**。
+    """
+
+    def __init__(self, app: Any, title: str, detail: str, *,
+                 on_done: Callable[[bool], None]):
+        super().__init__(app)
+        self.on_done = on_done
+        self._answered = False
+        self.title(f"承認: {title}")
+        self.configure(bg=BG)
+        self.geometry("620x460")
+        self.minsize(480, 300)
+        self.transient(app)
+        self.protocol("WM_DELETE_WINDOW", lambda: self._finish(False))
+
+        from r10.studio.app import button
+
+        tk.Label(self, text=title, bg=BG, fg=INK, font=("Meiryo UI", 13, "bold"),
+                 anchor="w").pack(fill="x", padx=18, pady=(16, 4))
+        tk.Label(self, text="これを木に入れてよければ「承認」を押してください。",
+                 bg=BG, fg=SUB, font=UI_SMALL, anchor="w").pack(fill="x", padx=18)
+        row = tk.Frame(self, bg=BG)
+        row.pack(side="bottom", fill="x", padx=16, pady=(8, 14))
+        button(row, "承認", lambda: self._finish(True), primary=True).pack(
+            side="right", padx=3)
+        tk.Button(row, text="却下", font=UI, bg=CARD, fg=BAD, bd=0, padx=14, pady=7,
+                  cursor="hand2", highlightthickness=1, highlightbackground=BAD,
+                  command=lambda: self._finish(False)).pack(side="right", padx=3)
+        text = tk.Text(self, font=("Consolas", 10), bg=CARD, fg=INK, bd=0,
+                       highlightthickness=1, highlightbackground=LINE, wrap="word",
+                       padx=8, pady=6)
+        text.pack(fill="both", expand=True, padx=18, pady=(8, 0))
+        text.insert("1.0", detail)
+        text.config(state="disabled")
+        come_forward(self)
+
+    def _finish(self, yes: bool) -> None:
+        if self._answered:
+            return
+        self._answered = True
+        done, self.on_done = self.on_done, lambda _y: None
+        try:
+            self.destroy()
+        finally:
+            done(yes)

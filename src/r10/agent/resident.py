@@ -141,6 +141,7 @@ class Errand:
     at: Path | None = None  # いまいる節。None は根
     excluded: set[str] = field(default_factory=set)  # この依頼の間だけ外す枝
     notes: list[str] = field(default_factory=list)  # 人から聞き足したこと
+    ran: Path | None = None  # 走らせたプログラムのフォルダ（実行のあとで使う）
     started: datetime = field(default_factory=datetime.now)
     finished: str = ""  # 空なら生きている
 
@@ -171,6 +172,9 @@ class Resident:
                  ask: Callable[..., Any] | None = None,
                  show: Callable[[Any], None] | None = None,
                  log: Callable[[str], None] | None = None,
+                 tell: Callable[[str], None] | None = None,
+                 approve: Callable[[str, str], bool] | None = None,
+                 point: Callable[[str], Any] | None = None,
                  clock: Callable[[], datetime] = datetime.now):
         self.workspace = workspace
         self.judge = judge
@@ -179,6 +183,11 @@ class Resident:
         self._ask = ask
         self._show = show or (lambda _e: None)
         self.log = log or (lambda _m: None)
+        # 人に言う（返事は待たない）／木を変える前に 1 回ずつ承認をもらう／
+        # 3・2・1 で押す場所を教わる（:mod:`r10.agent.aftermath`）。
+        self._tell = tell or (lambda _m: None)
+        self._approve = approve
+        self._point = point
         self.clock = clock
         self.errand: Errand | None = None
 
@@ -428,6 +437,8 @@ class Resident:
         if act.kind == "enter":
             node = act.program  # enter が運ぶのは Node
             if node.runnable:
+                if self.errand is not None:
+                    self.errand.ran = Path(node.folder)
                 return Act("run", node.program, why=why, decision=decision)
             self.descend(node)
             return Act("again")
@@ -488,9 +499,12 @@ class Resident:
         text = lines[0].strip("「」\"' 　") if lines else ""
         if not text:
             return
-        knowledge.add(parent, f"（歩いて分かったこと）{errand.said}", text, by="slm")
+        note = knowledge.add(parent, f"（歩いて分かったこと）{errand.said}", text,
+                             by="slm")
         self.trail.add("teach", f"{_shown(self.workspace.root, parent)}: {text}",
-                       by="slm")
+                       by="slm", folder=str(parent),
+                       at=note.at.isoformat(timespec="seconds"))
+        knowledge.compact(self.judge, parent)
 
     # -- 外とのやりとり -----------------------------------------------------
 
@@ -508,6 +522,34 @@ class Resident:
         if self._ask is None:
             return None
         return self._ask(question, list(choices), note)
+
+    def tell(self, message: str) -> None:
+        self._tell(message)
+
+    def approve(self, title: str, detail: str) -> bool:
+        """木を変える前の承認。**聞く相手がいなければ、変えない。**"""
+        if self._approve is None:
+            return False
+        return bool(self._approve(title, detail))
+
+    def point(self, why: str):
+        """3・2・1 で押す場所を教わる。教われなければ None。"""
+        if self._point is None:
+            return None
+        return self._point(why)
+
+    def voices(self, reply=None) -> list[bytes]:
+        """判定器に渡す声。依頼が声なら依頼の声、返事が声なら返事の声も。"""
+        return _voices(self.errand, reply) if self.errand is not None else []
+
+    def request_line(self) -> str:
+        """判定器の問いに入れる「依頼」の書き方。**声だけなら文字を入れない**（D-055）。"""
+        errand = self.errand
+        if errand is None:
+            return ""
+        if errand.voice_only:
+            return "利用者は声で依頼しました（音声をよく聞いてください）。"
+        return f"利用者の依頼:「{errand.said}」"
 
     # -- 判定器に渡す事情 ---------------------------------------------------
 

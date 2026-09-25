@@ -45,6 +45,10 @@ class RunResult:
     folder: Path | None = None
     steps_done: int = 0
     steps_total: int = 0
+    # 止まった場所。実行のあとで判定器と人が「どこで・なぜ」を見るためのもの
+    # （docs/AGENT_PLAN.md の 4〜6）。element / folder / file / step / verb /
+    # argument / say / reason / detail。止まっていなければ空。
+    failure: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -128,6 +132,7 @@ class Session:
         self.assume_yes = assume_yes
         self.shots = shots
         self.steps_done = 0
+        self.failure: dict[str, Any] = {}
         self.steps_total = 0
         self._eyes_by_engine: dict[str | None, Eyes] = {}
         self._hands: Hands | None = None
@@ -164,6 +169,7 @@ class Session:
         clock = time.monotonic()
         journal = Journal(self.workspace.root, program.address, started)
         self.journal = journal
+        self.failure = {}
         journal.write(f"run    {program.address} 開始"
                       + ("  （dry）" if self.dry else ""))
         if not self.dry:
@@ -212,6 +218,7 @@ class Session:
             folder=journal.folder,
             steps_done=self.steps_done,
             steps_total=self.steps_total,
+            failure=dict(self.failure),
         )
         journal.close(result)
         self._breadcrumb(result)
@@ -231,6 +238,7 @@ class Session:
         """
         started = datetime.now()
         clock = time.monotonic()
+        self.failure = {}
         name = folder.name
         journal = Journal(self.workspace.root, f"試し_{name}", started)
         self.journal = journal
@@ -266,6 +274,7 @@ class Session:
             folder=journal.folder,
             steps_done=self.steps_done,
             steps_total=self.steps_total,
+            failure=dict(self.failure),
         )
         journal.close(result)
         self._breadcrumb(result)
@@ -369,6 +378,7 @@ class Session:
             program=label, started=started, took=time.monotonic() - clock,
             status="failed", summary=summary, log=list(journal.lines),
             folder=journal.folder,
+            failure={"reason": "preflight", "detail": summary},
         )
         journal.close(result)
         self._breadcrumb(result)
@@ -467,5 +477,14 @@ class Session:
         if not outcome.ok:
             failed = outcome.failed
             detail = failed[0].detail if failed else "止まりました"
+            if failed:
+                step = failed[0].step
+                self.failure = {
+                    "element": call.name, "folder": str(call.folder),
+                    "file": str(step.file or Path(call.folder) / "element.yaml"),
+                    "step": step.index, "verb": step.verb,
+                    "argument": step.argument, "say": step.say,
+                    "reason": failed[0].reason, "detail": detail,
+                }
             raise ProgramError(detail, where=call.name)
         return outcome.outputs

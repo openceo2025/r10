@@ -216,12 +216,19 @@ def reset(folder: Path | str) -> int:
     ``knowledge.yaml`` だけなので、これで次の判断からは効かなくなる。
     退かした数を返す（0 なら何もしていない）。
     """
-    import yaml
-
     folder = Path(folder)
     notes = load(folder)
     if not notes:
         return 0
+    _archive(folder, notes, "人が初期化した")
+    path_of(folder).unlink()
+    return len(notes)
+
+
+def _archive(folder: Path, notes: Sequence[Note], why: str) -> None:
+    """退かす。``archive.yaml`` の後ろに足すだけで、消さない。"""
+    import yaml
+
     archive = folder / ARCHIVE
     kept: list[Any] = []
     try:
@@ -232,8 +239,73 @@ def reset(folder: Path | str) -> int:
         if archive.exists():
             archive = folder / f"archive-{datetime.now():%Y%m%d%H%M%S}.yaml"
     moved = datetime.now().isoformat(timespec="seconds")
-    kept += [dict(note.as_yaml(), reset=moved) for note in notes]
+    kept += [dict(note.as_yaml(), moved=moved, why=why) for note in notes]
     archive.write_text(yaml.safe_dump(kept, allow_unicode=True, sort_keys=False),
                        encoding="utf-8")
-    path_of(folder).unlink()
-    return len(notes)
+
+
+def remove(folder: Path | str, at: str) -> Note | None:
+    """1 件だけ退かす。``at`` は覚えた時刻（``Note.as_yaml`` の ``at``）。
+
+    判定器が**正しい枝を誤って捨てた**ときも、それはそのままナレッジになる。
+    木が静かに汚れていくので、人が「きょう」から 1 件ずつ消せる道を持つ
+    （docs/AGENT_PLAN.md の 5）。消したものも ``archive.yaml`` に残る。
+    """
+    folder = Path(folder)
+    notes = load(folder)
+    for index, note in enumerate(notes):
+        if note.at.isoformat(timespec="seconds") == at:
+            _archive(folder, [note], "人が消した")
+            rest = notes[:index] + notes[index + 1:]
+            if rest:
+                save(folder, rest)
+            else:
+                path_of(folder).unlink(missing_ok=True)
+            return note
+    return None
+
+
+# 1 フォルダのナレッジがこの文字数を超えたら、判定器が圧縮する（利用者の指定）。
+# 毎回すべてを文脈に入れるので、際限なく増えると判定器の文脈を食い潰す。
+LIMIT = 1200
+
+COMPACT = """次は、業務ロボット R10 がこの場所で覚えていることの一覧です。
+
+{notes}
+
+同じことや似たことをまとめて、短い箇条書きに書き直してください。
+条件: 全体で {limit} 文字以内。事実だけ。1 行に 1 つ。行頭は「- 」。
+前置きや結びを書かない。元にない事実を足さない。"""
+
+
+def size(folder: Path | str) -> int:
+    """このフォルダで判定器に渡る文字数。"""
+    return sum(len(note.text) for note in load(folder))
+
+
+def compact(judge, folder: Path | str, *, limit: int = LIMIT) -> bool:
+    """文字数が ``limit`` を超えていたら、判定器に圧縮させる。圧縮したら True。
+
+    圧縮版を現役（``knowledge.yaml``）にし、**元の言葉は** ``archive.yaml``
+    **に退かす**（利用者の指定）。圧縮に失敗したら何もしない——覚えている
+    ものを壊すより、長いままのほうがいい。
+    """
+    folder = Path(folder)
+    notes = load(folder)
+    if judge is None or sum(len(note.text) for note in notes) <= limit:
+        return False
+    listing = "\n".join(f"- {note.text}" for note in notes)
+    try:
+        got = judge.write(COMPACT.format(notes=listing, limit=int(limit * 0.8)),
+                          limit=max(200, limit))
+    except Exception:  # noqa: BLE001 - 圧縮できなくても覚えたものは残す
+        return False
+    lines = [line.strip()[2:].strip() for line in (got or "").splitlines()
+             if line.strip().startswith("- ")]
+    lines = [line for line in lines if line]
+    if not lines or sum(len(line) for line in lines) > limit:
+        return False
+    _archive(folder, notes, "圧縮した元")
+    now = datetime.now()
+    save(folder, [Note(now, "（圧縮）", line, by="slm-compact") for line in lines])
+    return True
