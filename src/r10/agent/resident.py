@@ -39,6 +39,9 @@ BACK = "ここには無さそう。ひとつ上に戻る"
 MAKE = "この木には見当たらない。新しく作る"
 SURE = "はい、それです"
 ELSE = "ちがう。新しく作りたい"
+# 実行の前の確かめ（D-057）。判定器の点数差は正しさの保証ではない。
+RUN_IT = "これを実行する"
+NOT_IT = "違う。選び直す"
 # 1 位が MAKE をこれだけ上回らなければ、根では進まずに人に確かめる。
 #
 # 実測（gemma-4-E4B、木に codex / 勤怠管理 / 経費精算 がある状態）:
@@ -112,7 +115,47 @@ class Node:
         # 問いと取り違えて、プログラムとは何かを人に聞き返した。
         if note and note[0].strip() != PLACEHOLDER:
             bits.append(note[0])
+        steps = self.steps()
+        if steps:
+            bits.append("する操作: " + " → ".join(steps))
         return " — ".join(bits)
+
+    def steps(self, limit: int = 4) -> list[str]:
+        """このプログラムが呼ぶスキルを、順番に、その題つきで。
+
+        **説明欄だけでは候補の中身が揃わない。** 実際に、説明が雛形のままの
+        「ログイン」は名前だけ、説明のある「日次処理」は 1 文つきで判定器に
+        並び、「そしあにログインして」で日次処理を選んだ（差 4.98）。日次処理
+        はログインのあとに日次処理を呼ぶ——**何を呼ぶかを並べれば、「ログイン
+        だけ」と「ログインして日次処理まで」の違いが候補の文に出る。**
+        """
+        calls = list(getattr(self.program, "calls", None) or [])
+        if not calls:
+            return []
+        refs = {getattr(ref, "name", ""): ref for ref in
+                getattr(self.program, "refs", None) or []}
+        out: list[str] = []
+        for call in calls[:limit]:
+            title = _skill_title(getattr(refs.get(call), "target", None))
+            out.append(f"{call}（{title}）" if title and title != call else call)
+        if len(calls) > limit:
+            out.append(f"ほか {len(calls) - limit} 個")
+        return out
+
+
+def _skill_title(folder) -> str:
+    """参照先のスキル（element.yaml）の題。読めなければ空。"""
+    if folder is None:
+        return ""
+    import yaml
+
+    try:
+        data = yaml.safe_load((Path(folder) / "element.yaml").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - 題が読めなくても候補は出す
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("title") or "").strip()
 
 
 @dataclass(frozen=True)
@@ -175,6 +218,7 @@ class Resident:
                  tell: Callable[[str], None] | None = None,
                  approve: Callable[[str, str], bool] | None = None,
                  point: Callable[[str], Any] | None = None,
+                 confirm_runs: bool = True,
                  clock: Callable[[], datetime] = datetime.now):
         self.workspace = workspace
         self.judge = judge
@@ -188,6 +232,8 @@ class Resident:
         self._tell = tell or (lambda _m: None)
         self._approve = approve
         self._point = point
+        # 走らせる前に、何を走らせるかを人に見せて承認をもらう（D-057）。
+        self.confirm_runs = confirm_runs
         self.clock = clock
         self.errand: Errand | None = None
 
@@ -327,13 +373,64 @@ class Resident:
         """プログラムに着くか、行き止まるまで降りる。"""
         if self.errand is None:
             return Act("give_up", why="依頼がありません")
+        errand = self.errand
         for _ in range(MAX_STEPS):
             act = self.advance()
+            # **止められた依頼は、どの手も返さない。** 判定の途中で強制終了
+            # されても、判定器の答はあとから返ってくる。それを受けて走らせる
+            # 道が残っていた（外部のレビューで再現、D-057）。
+            if self.errand is not errand or not self.busy:
+                return Act("stop")
+            if act.kind == "run" and self.confirm_runs:
+                act = self.confirm_run(act)
+                if self.errand is not errand or not self.busy:
+                    return Act("stop")
             if act.terminal:
                 return act
-            if not self.busy:  # 途中で止められた
-                return Act("stop")
         return Act("give_up", why="降りすぎました。木が深すぎます")
+
+    def confirm_run(self, act: Act) -> Act:
+        """**選んだものを見せて、承認されるまで走らせない**（D-057）。
+
+        判定器は迷っていなくても間違える。「そしあにログインして」で、ログイン
+        のあとに日次処理まで呼ぶプロジェクトを差 4.98 で選び、そのまま走った。
+        だから、どこの何を、何を呼んで走らせるのかを見せてから走らせる。
+
+        「違う」と言われたら、その階層で**どれが正しかったか**を聞き、そこに
+        覚える（実行のあとの道 A と同じ。まだ走らせていないので文だけ違う）。
+        """
+        from r10.agent import aftermath
+
+        errand = self.errand
+        if errand is None or act.program is None:
+            return act
+        node = self.node(Path(getattr(act.program, "folder", errand.ran)))
+        where = node.address(self.workspace.programs_root).replace("/", " / ")
+        steps = node.steps(limit=8)
+        inputs = [str(item) for item in getattr(act.program, "inputs", None) or []]
+        lines = [f"聞き取った依頼: 「{errand.said}」"]
+        if steps:
+            lines.append("する操作: " + " → ".join(steps))
+        if inputs:
+            lines.append("入力: " + "、".join(inputs))
+        if act.why:
+            lines.append(f"判定器の選んだ理由: {act.why}")
+        lines.append("違うときは「違う。選び直す」を押すか、下の欄で教えてください。"
+                     "教わったことは、この階層に覚えます。")
+        self._show(errand)
+        reply = self.ask(f"{where} を実行します。よいですか？", [RUN_IT, NOT_IT],
+                         note="\n".join(lines))
+        if reply is None or getattr(reply, "stopped", False):
+            self.stop()
+            return Act("stop")
+        if getattr(reply, "choice", "") == RUN_IT:
+            self.trail.add("approve", f"{where} を実行することにしました")
+            return act
+        if _anything(reply):
+            errand.remember(_said(reply))
+        self.trail.add("reject", f"{where} は違うと言われました")
+        return aftermath.recover_way(self, aftermath.Report(where, "not_run"),
+                                     before_run=True)
 
     def advance(self) -> Act:
         """1 階層ぶん。**降りるたびに画面を見て、人に見せる。**"""
@@ -356,6 +453,8 @@ class Resident:
             images=[png] if png else (),
             audio=[errand.wav] if errand.wav else (),
             kind=f"{self.where(errand) or '根'} で次を選ぶ")
+        if self.errand is not errand or not errand.alive:
+            return Act("stop")  # 判定の間に止められた
 
         if decision.ask:
             # **問いは r10 が組む。判定器に書かせない。** 書かせると、選択肢の
@@ -439,6 +538,7 @@ class Resident:
             if node.runnable:
                 if self.errand is not None:
                     self.errand.ran = Path(node.folder)
+                    self._show(self.errand)  # 帯と木に「これを走らせる」を出す
                 return Act("run", node.program, why=why, decision=decision)
             self.descend(node)
             return Act("again")

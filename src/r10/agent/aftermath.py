@@ -65,14 +65,14 @@ POINT_TRIES = 3
 
 WRONG_NOTE = """{request}
 
-「{wrong}」を実行しましたが、違っていました。人に聞いたところ、正しくは
+「{wrong}」を{did}、違っていました。人に聞いたところ、正しくは
 「{right}」でした。次に同じような依頼が来たとき、同じ間違いをしないよう、
 1 文で書き留めてください。
 条件: 60 文字以内。事実だけ。前置きを書かない。"""
 
 TOLD_NOTE = """{request}
 
-「{wrong}」を実行しましたが、違っていました。人はこう言いました:
+「{wrong}」を{did}、違っていました。人はこう言いました:
 {told}
 次に同じような依頼が来たとき、同じ間違いをしないよう、1 文で書き留めて
 ください。
@@ -157,13 +157,15 @@ def settle(resident, result) -> Act:
         return _close(resident, "人が実行を止めました", kind="note", tell=False)
 
     verdict = judge_outcome(resident, report)
+    if not resident.busy:
+        return Act("stop")  # 聞いている間に強制終了された（D-057）
     if verdict == DONE:
         return _close(resident, f"済みました（{report.program}）", kind="done")
     if verdict is None:
         return _stopped(resident)
 
     branch = why_not(resident, report)
-    if branch is None:
+    if branch is None or not resident.busy:
         return _stopped(resident)
     resident.trail.add("note", f"{report.program}: 済んでいない — {branch}")
     if branch == WRONG_WAY:
@@ -242,11 +244,15 @@ def why_not(resident, report: Report) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def recover_way(resident, report: Report) -> Act:
+def recover_way(resident, report: Report, *, before_run: bool = False) -> Act:
     """「どれを選ぶべきでしたか」を聞き、その階層に覚える。**承認は要らない。**
 
     間違えたのは、走らせたプログラムを選んだ階層とは限らない。人が「もっと
     上」と言えば 1 つ上に上がって聞き直す。
+
+    ``before_run`` は、走らせる前の確かめ（D-057）で「違う」と言われたとき。
+    覚える文が「実行したが違った」ではなく「選びかけたが違った」になる。
+    人がここで選んだものは、**人が選んだのだから**確かめずに走らせる。
     """
     errand = resident.errand
     ran = Path(errand.ran) if errand.ran else None
@@ -262,13 +268,14 @@ def recover_way(resident, report: Report) -> Act:
                  if ran is None or Path(node.folder) != ran]
         labels = [node.describe() for node in nodes]
         extra = [UPPER] if level != root else []
+        said = "は違うのですね" if before_run else "は違っていました"
         reply = resident.ask(
-            f"「{wrong}」は違っていました。{_shown(root, level) if level != root else 'いちばん上'}"
+            f"「{wrong}」{said}。{_shown(root, level) if level != root else 'いちばん上'}"
             " では、どれを選ぶべきでしたか？",
             labels + extra + [NOWHERE],
             note="どれでもなければ、下の欄に言葉で教えてください（声でも）。"
                  "教わったことはこの階層に覚えます。")
-        if _stopped_reply(reply):
+        if _stopped_reply(reply) or not resident.busy:
             return _stopped(resident)
         choice = getattr(reply, "choice", "")
         if choice == UPPER:
@@ -279,7 +286,8 @@ def recover_way(resident, report: Report) -> Act:
         if choice in labels:
             node = nodes[labels.index(choice)]
             learn(resident, level, WRONG_NOTE, wrong=wrong, right=node.title,
-                  fallback=f"「{wrong}」ではなく「{node.title}」を選ぶべき依頼があった")
+                  fallback=f"「{wrong}」ではなく「{node.title}」を選ぶべき依頼があった",
+                  before_run=before_run)
             if node.runnable:
                 errand.ran = Path(node.folder)
                 return Act("run", node.program, why=f"人が「{node.title}」だと教えました")
@@ -291,14 +299,15 @@ def recover_way(resident, report: Report) -> Act:
         told = _said(reply)
         errand.remember(told)
         learn(resident, level, TOLD_NOTE, wrong=wrong, told=told,
-              reply=reply, fallback=f"「{wrong}」は違った。人の言葉: {told}")
+              reply=reply, fallback=f"「{wrong}」は違った。人の言葉: {told}",
+              before_run=before_run)
         errand.at = None if level == root else level
         resident._show(errand)
         return Act("again", why="人の言葉を覚えて、歩き直します")
 
 
 def learn(resident, folder: Path, template: str, *, wrong: str, right: str = "",
-          told: str = "", reply=None, fallback: str) -> str:
+          told: str = "", reply=None, fallback: str, before_run: bool = False) -> str:
     """その階層に 1 文覚える。**判定器が書く。承認は要らない**（D-052）。
 
     声だけの依頼なら、判定器には声を渡して書かせる。人が打っていない文字
@@ -315,7 +324,9 @@ def learn(resident, folder: Path, template: str, *, wrong: str, right: str = "",
         try:
             got = resident.judge.write(
                 template.format(request=resident.request_line(), wrong=wrong,
-                                right=right, told=told),
+                                right=right, told=told,
+                                did="選びかけましたが、実行する前に人から"
+                                if before_run else "実行しましたが"),
                 audio=resident.voices(reply), limit=100)
             lines = (got or "").strip().splitlines()
             text = lines[0].strip("「」\"' 　") if lines else ""
@@ -497,7 +508,8 @@ def _stopped_reply(reply) -> bool:
 
 
 def _stopped(resident) -> Act:
-    resident.stop()
+    if resident.busy:
+        resident.stop()
     return Act("stop")
 
 

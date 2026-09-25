@@ -25,6 +25,10 @@ from r10.studio.answer import Reply
 from r10.studio.model import PROGRAM_FILE, Workspace
 
 
+# 判定器に並ぶ経費精算の札。**何を呼ぶかも札に出る**（呼ぶスキルの題つき）。
+KEIHI = "経費精算 — する操作: 精算する"
+
+
 def workspace(tmp_path: Path) -> Workspace:
     """勤怠管理（まとまり）/ 日次処理、と 経費精算 の 2 本。"""
     programs = tmp_path / "programs"
@@ -68,7 +72,7 @@ def resident_of(tmp_path: Path, answers: dict | None = None, words=(),
     agent = Resident(space, judge=Judge(Scripted(answers=dict(answers or {}),
                                                  words=list(words))),
                      trail=Trail(tmp_path), look=eyes, ask=ask,
-                     show=shown.append, **kw)
+                     show=shown.append, **{"confirm_runs": False, **kw})
     agent.asked = asked  # type: ignore[attr-defined]
     agent.shown = shown  # type: ignore[attr-defined]
     agent.eyes = eyes  # type: ignore[attr-defined]
@@ -129,7 +133,7 @@ def test_a_group_shows_what_is_inside_it(tmp_path: Path):
 def test_walking_reaches_a_program(tmp_path: Path):
     agent = resident_of(tmp_path)
     errand = begin(agent)
-    agent.judge.backend.answers = {"経費精算": 5.0}
+    agent.judge.backend.answers = {KEIHI: 5.0}
     act = agent.walk()
     assert act.kind == "run"
     assert act.program.name == "経費精算"
@@ -186,7 +190,7 @@ def test_the_voice_goes_to_the_judge_at_every_level(tmp_path: Path):
     """**書き起こさずに音のまま渡す。** 語尾で判断が変わるため。"""
     agent = resident_of(tmp_path)
     begin(agent)
-    agent.judge.backend.answers = {"経費精算": 5.0}
+    agent.judge.backend.answers = {KEIHI: 5.0}
     agent.walk()
     assert any(ask.audio for ask in agent.judge.backend.asked)
 
@@ -287,7 +291,7 @@ def test_an_undecided_level_asks_the_person_and_then_chooses(tmp_path: Path):
     agent.judge.backend.answers = {label: 1.0 for label in labels_of(agent)}
 
     def answer(_question, _choices, _note):
-        agent.judge.backend.answers = {"経費精算": 9.0}
+        agent.judge.backend.answers = {KEIHI: 9.0}
         return Reply(text="経費のほう")
 
     agent._ask = answer
@@ -527,7 +531,7 @@ def test_a_thin_win_at_the_root_is_checked_with_the_person(tmp_path: Path):
     begin(agent, "焼きそばを作りたい")
     # 1 位と 2 位の差は開いている（判定器は迷っていない）のに、
     # 「どれでもない」との差が薄い、という形。
-    agent.judge.backend.answers = {"経費精算": 2.0, MAKE: 1.0,
+    agent.judge.backend.answers = {KEIHI: 2.0, MAKE: 1.0,
                                    "勤怠管理 — 1 個のまとまり": -5.0}
     agent._ask = lambda q, c, n: Reply(choice=SURE)
     act = agent.walk()
@@ -575,7 +579,7 @@ def test_explaining_more_sends_it_back_to_choose_again(tmp_path: Path):
     agent.judge.backend.answers = {labels[0]: 2.0, labels[1]: 1.8, MAKE: 1.0}
 
     def explain(_q, _c, _n):
-        agent.judge.backend.answers = {"経費精算": 9.0}
+        agent.judge.backend.answers = {KEIHI: 9.0}
         return Reply(text="領収書を出したいんだ")
 
     agent._ask = explain
@@ -590,7 +594,7 @@ def test_a_clear_win_is_not_questioned(tmp_path: Path):
 
     agent = resident_of(tmp_path)
     begin(agent, "経費を精算したい")
-    agent.judge.backend.answers = {"経費精算": 9.0, MAKE: -9.0}
+    agent.judge.backend.answers = {KEIHI: 9.0, MAKE: -9.0}
     asked: list[str] = []
     agent._ask = lambda q, c, n: asked.append(q) or Reply(stopped=True)
     act = agent.walk()
@@ -650,7 +654,8 @@ def test_a_plain_folder_says_what_is_inside_it(tmp_path: Path):
 def test_walking_reaches_a_program_three_folders_down(tmp_path: Path):
     space = deep(tmp_path)
     backend = Scripted()
-    agent = Resident(space, judge=Judge(backend), trail=Trail(tmp_path))
+    agent = Resident(space, judge=Judge(backend), trail=Trail(tmp_path),
+                     confirm_runs=False)
     agent.begin(said="毎日のレポートをやって")
     prefer(agent, "codex", "mind-atlas", "毎日のレポート")
     act = agent.walk()
@@ -666,3 +671,104 @@ def test_an_empty_folder_is_not_offered(tmp_path: Path):
     agent = Resident(space, judge=Judge(Scripted()), trail=Trail(tmp_path))
     agent.begin(said="何か")
     assert not any("からっぽ" in label for label in agent.choices()[0])
+
+
+# --- 走らせる前に確かめる（D-057） --------------------------------------------
+
+
+def _socia(tmp_path: Path) -> Resident:
+    """Socia / {ログイン, 日次処理}。日次処理はログインのあとに日次処理を呼ぶ。"""
+    from r10.studio.model import ELEMENT_FILE
+
+    root = tmp_path / "w"
+    for name, calls in (("ログイン", ["ログイン"]), ("日次処理", ["ログイン", "日次処理"])):
+        folder = root / "programs" / "Socia" / name
+        folder.mkdir(parents=True)
+        body = "".join(f"{call}()\n" for call in calls)
+        (folder / PROGRAM_FILE).write_text(f'"""{name}"""\n\n{body}', encoding="utf-8")
+        for call in calls:
+            (folder / f"{call}.ref").write_text(f"elements/socia/{call}\n", encoding="utf-8")
+    for call, title in (("ログイン", "Socia にログインする"), ("日次処理", "当日分を日次処理する")):
+        skill = root / "elements" / "socia" / call
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill / ELEMENT_FILE).write_text(f"name: socia.{call}\ntitle: {title}\nsteps: []\n",
+                                          encoding="utf-8")
+    return Resident(Workspace.load(root), judge=Judge(Scripted()), trail=Trail(root),
+                    look=lambda: b"PNG")
+
+
+def test_a_candidate_says_which_skills_it_calls(tmp_path: Path):
+    """説明欄が雛形のままでも、**何を呼ぶか**で中身が分かる（D-057）。"""
+    agent = _socia(tmp_path)
+    labels = {node.name: node.describe() for node in
+              agent.children_of(agent.node(tmp_path / "w" / "programs" / "Socia"))}
+    assert labels["ログイン"] == "ログイン — する操作: ログイン（Socia にログインする）"
+    assert "ログイン（Socia にログインする） → 日次処理（当日分を日次処理する）" in labels["日次処理"]
+
+
+def _walk_to_daily(agent: Resident, replies):
+    queue = list(replies)
+    asked = []
+
+    def ask(question, choices, note):
+        asked.append((question, list(choices), note))
+        reply = queue.pop(0) if queue else Reply(stopped=True)
+        return reply(choices) if callable(reply) else reply
+
+    agent._ask = ask
+    agent.begin(None, None, said="そしあにログインして")
+    agent.judge.backend.answers = {
+        label: 9.0 for label in agent.choices()[0] if label.startswith("Socia")}
+    agent.walk_labels = asked
+    return asked
+
+
+def test_nothing_runs_until_the_person_says_so(tmp_path: Path):
+    """**点数差は正しさの保証ではない。** 選んだものを見せて、承認されてから。"""
+    from r10.agent.resident import RUN_IT
+
+    agent = _socia(tmp_path)
+    asked = _walk_to_daily(agent, [Reply(choice=RUN_IT)])
+    agent.judge.backend.answers.update({
+        agent.node(tmp_path / "w" / "programs" / "Socia" / "日次処理").describe(): 9.0})
+    act = agent.walk()
+    assert act.kind == "run" and act.program.folder.name == "日次処理"
+    question, choices, note = asked[-1]
+    assert "Socia / 日次処理 を実行します" in question
+    assert "ログイン（Socia にログインする） → 日次処理" in note  # どこまでやるかが見える
+
+
+def test_saying_no_before_running_asks_which_and_learns_it(tmp_path: Path):
+    """「違う、ログインのほうだ」→ その階層に覚えて、正しいほうを走らせる。"""
+    from r10.agent import knowledge
+    from r10.agent.resident import NOT_IT
+
+    agent = _socia(tmp_path)
+    agent.judge.backend.words = ["ログインだけの依頼は、日次処理ではなくログインを選ぶ"]
+    asked = _walk_to_daily(agent, [
+        Reply(choice=NOT_IT),
+        lambda choices: Reply(choice=next(c for c in choices if c.startswith("ログイン")))])
+    agent.judge.backend.answers.update({
+        agent.node(tmp_path / "w" / "programs" / "Socia" / "日次処理").describe(): 9.0})
+    act = agent.walk()
+    assert act.kind == "run" and act.program.folder.name == "ログイン"
+    assert "違うのですね" in asked[-1][0]
+    notes = knowledge.load(tmp_path / "w" / "programs" / "Socia")
+    assert notes and notes[-1].text == "ログインだけの依頼は、日次処理ではなくログインを選ぶ"
+    wrote = [a for a in agent.judge.backend.asked if "書き留めて" in a.text]
+    assert "実行する前に" in wrote[-1].text  # 走らせたとは書かない
+
+
+def test_a_stopped_errand_never_runs_even_if_the_judge_answers_late(tmp_path: Path):
+    """判定の途中で強制終了されたら、あとから来た答では走らせない（D-057）。"""
+    agent = _socia(tmp_path)
+    _walk_to_daily(agent, [])
+    real = agent.judge.choose
+
+    def slow(*args, **kwargs):
+        decision = real(*args, **kwargs)
+        agent.stop()  # 判定器が考えている間に、人が帯の強制終了を押した
+        return decision
+
+    agent.judge.choose = slow
+    assert agent.walk().kind == "stop"

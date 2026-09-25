@@ -343,6 +343,19 @@ class TreeView(tk.Frame):
                 self.tree.see(node)
                 return
 
+    def reveal(self, path: Path) -> bool:
+        """その場所まで木を開いて選ぶ。見つからなければ読み直してもう一度。"""
+        path = Path(path)
+        for _ in range(2):
+            for node, candidate in self.paths.items():
+                if candidate == path:
+                    self.tree.see(node)
+                    self.tree.selection_set(node)
+                    self.tree.focus(node)
+                    return True
+            self.refresh()
+        return False
+
     def selected_path(self) -> Path | None:
         selection = self.tree.selection()
         return self.paths.get(selection[0]) if selection else None
@@ -1920,12 +1933,45 @@ class Studio(tk.Tk):
             return
         where = self.resident.where() if self.resident else ""
         self.band_said.config(text=f"依頼: {errand.said}")
-        self.band_where.config(text="いま: " + (where or "いちばん上"))
+        target = getattr(errand, "ran", None)
+        if target is not None:
+            # 走らせるものが決まった。**最後に選んだものまで**帯に出す。
+            # 階層だけ出していたころは「Socia」までしか見えず、日次処理を選んだ
+            # ことが分からなかった（外部のレビューの指摘、D-057）。
+            shown = self._under_programs(Path(target))
+            self.band_where.config(text=f"いま: {where or 'いちばん上'}　→ 実行するもの: {shown}")
+        else:
+            self.band_where.config(text="いま: " + (where or "いちばん上"))
+        self._reveal_in_tree(Path(target) if target is not None else
+                             (Path(errand.at) if getattr(errand, "at", None) else None))
         if not self._band_out:
             # `winfo_ismapped` は窓を引っ込めている間ずっと 0 を返す。撮る
             # たびに引っ込めるので、出ているかは自分で覚えておく。
             self.band.pack(fill="x", side="top", before=self.body)
             self._band_out = True
+
+    def _under_programs(self, folder: Path) -> str:
+        try:
+            return " / ".join(folder.relative_to(self.workspace.programs_root).parts)
+        except ValueError:
+            return folder.name
+
+    def _reveal_in_tree(self, folder: Path | None) -> None:
+        """プログラムの木を、常駐がいる場所まで開いて選ぶ。
+
+        帯の 1 行だけでは、どの枝を降りているのかを木の形で追えない。
+        木の上でも同じ場所が選ばれていれば、人は違うと気づいて止められる。
+        """
+        if folder is None:
+            return
+        view = self.views.get("work") if hasattr(self, "views") else None
+        tree = getattr(view, "programs", None)
+        if tree is None:
+            return
+        try:
+            tree.reveal(folder)
+        except Exception:  # noqa: BLE001 - 木が古くても依頼は止めない
+            pass
 
     # -- 画面を見る ---------------------------------------------------------
 
@@ -2074,7 +2120,11 @@ class Studio(tk.Tk):
         box: dict[str, Any] = {}
         dialog = AnswerDialog(self, question, choices, note=note,
                               on_done=lambda reply: box.setdefault("reply", reply))
-        self.wait_window(dialog)
+        self._asking = dialog  # 帯の強制終了で閉じるため
+        try:
+            self.wait_window(dialog)
+        finally:
+            self._asking = None
         return box.get("reply") or Reply(stopped=True)
 
     # -- 押しボタン（プッシュトーク） ---------------------------------------
@@ -2202,6 +2252,11 @@ class Studio(tk.Tk):
 
     def _errand_failed(self, message: str) -> None:
         self.mic_state = ""
+        if self.resident is not None and not self.resident.busy:
+            # 止めたあとに落ちたのなら、それは止めたせい。窓は出さない。
+            self.trail.add("note", f"止めた依頼の後始末で: {message}")
+            self._refresh_today()
+            return
         self.trail.add("failed", f"依頼を進められませんでした: {message}")
         if self.resident is not None:
             self.resident.finish("途中で落ちました", kind="failed")
@@ -2231,6 +2286,11 @@ class Studio(tk.Tk):
 
         assert self.resident is not None
         self._refresh_today()
+        if act.kind in ("run", "again", "make", "give_up") and not self.resident.busy:
+            # **止められた依頼の手は受けない。** 強制終了のあとに判定器の答が
+            # 遅れて届いても、それで走らせない（D-057）。
+            self.trail.add("note", f"止めた依頼の続き（{act.kind}）は捨てました")
+            return
         if act.kind == "run" and act.program is not None:
             self.trail.add("note", f"{act.program.address} に決めました（{act.why}）")
             self.start_run([act.program])
@@ -2284,11 +2344,22 @@ class Studio(tk.Tk):
             "エディタの「ChatGPT の返事を貼る」で入れてください。", parent=self)
 
     def force_stop(self) -> None:
-        """帯の強制終了。依頼を捨てて、待機に戻る。"""
+        """帯の強制終了。**依頼を捨て、走っているものも止め、待機に戻る。**
+
+        帯の強制終了は依頼を閉じるだけで、走り出したプログラムは止まらな
+        かった（外部のレビューの指摘、D-057）。止めるのは実行の中止と同じ
+        ``control.abort()``——画面はその場で止まる。出ている問いの窓も閉じる。
+        """
         from r10.studio.overlay import IDLE
 
         if self.resident is not None:
             self.resident.stop()
+        if self.control is not None:
+            self.control.abort()
+            self.trail.add("note", "帯の強制終了で、実行も止めました")
+        asking = getattr(self, "_asking", None)
+        if asking is not None and asking.winfo_exists():
+            asking.stop()
         self.overlay.set_mode(IDLE)
         self._draw_band(None)
         self._refresh_today()

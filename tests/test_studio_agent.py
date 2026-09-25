@@ -399,3 +399,42 @@ def test_a_cursor_that_did_not_move_is_not_taken(studio, monkeypatch):
     """**動いていなければ撮らない。** 常駐がもう一度数える。"""
     _pointing(studio, monkeypatch, [(400, 290), (400, 290)])
     assert studio.point_human("押すべきところ") is None
+
+
+def test_a_late_answer_for_a_stopped_errand_does_not_run(studio, monkeypatch):
+    """強制終了のあとに届いた「走らせる」は捨てる（D-057）。"""
+    from r10.agent.resident import Act
+
+    started: list = []
+    monkeypatch.setattr(studio, "start_run", started.append)
+    studio.start_resident()
+    studio.resident.begin(said="そしあにログインして")
+    studio.force_stop()
+    studio._errand_landed(Act("run", SimpleNamespace(address="Socia.日次処理")))
+    assert started == []
+
+
+def test_the_band_stop_also_stops_a_running_program(studio):
+    aborted: list = []
+    studio.control = SimpleNamespace(abort=lambda: aborted.append(1))
+    try:
+        studio.start_resident()
+        studio.resident.begin(said="何か")
+        studio.force_stop()
+    finally:
+        studio.control = None
+    assert aborted == [1]
+
+
+def test_the_band_and_the_tree_show_what_will_run(studio):
+    """最後に選んだものまで見せる。**「Socia」までしか見えない、にしない。**"""
+    from r10.agent.resident import Errand
+
+    daily = studio.workspace.programs_root / "勤怠管理" / "日次処理"
+    studio.views["work"].programs.refresh()
+    errand = Errand(said="勤怠を締めて", at=daily.parent, ran=daily)
+    studio.show_errand(errand)
+    studio.update()
+    assert "実行するもの: 勤怠管理 / 日次処理" in studio.band_where.cget("text")
+    assert studio.views["work"].programs.selected_path() == daily
+    studio.show_errand(None)
