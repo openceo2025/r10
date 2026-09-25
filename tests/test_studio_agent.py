@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -281,3 +282,40 @@ def _buttons(parent) -> list[Any]:
             out.append(child)
         out += _buttons(child)
     return out
+
+
+def test_the_lab_can_ask_for_a_written_answer(studio, monkeypatch):
+    """選ばせるだけでなく、普通に文章で答えさせる道もある（利用者の要望）。"""
+    from r10.judge import Judge, Scripted
+    from r10.studio import lab
+
+    view = studio.views["lab"]
+    backend = Scripted(words=["東京です。"])
+    monkeypatch.setattr(view, "_judge", lambda: Judge(backend))
+    # テストには Tk のループが無い。別スレッドの after() は届かないので、その場で回す。
+    monkeypatch.setattr(lab.threading, "Thread", lambda target, args=(), daemon=None:
+                        SimpleNamespace(start=lambda: target(*args)))
+    monkeypatch.setattr(view, "after", lambda _ms, work=None: work() if work else None)
+    view.how.set(lab.TALK)
+    view._how_changed()
+    view.question.delete(0, "end")
+    view.question.insert(0, "日本の首都は？")
+    view.choices.delete("1.0", "end")  # 選択肢は無くてよい
+    view.ask()
+    for _ in range(50):
+        studio.update()
+        if not view.busy:
+            break
+        __import__("time").sleep(0.05)
+    shown = view.out.get("1.0", "end")
+    assert "東京です。" in shown and "日本の首都は？" in shown
+    assert "選ぶなら" not in backend.asked[-1].text
+    view.how.set(lab.CHOOSE)
+    view._how_changed()
+
+
+def test_a_written_answer_shows_the_choices_only_when_given():
+    from r10.studio.lab import VOICE_TALK, talk_prompt
+
+    assert "- 東京" in talk_prompt("首都は？", ["東京", "大阪"], "")
+    assert talk_prompt("", [], "", voiced=True) == VOICE_TALK

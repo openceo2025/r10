@@ -140,7 +140,10 @@ class Trail:
 
     def lines(self, limit: int = FOR_JUDGE) -> tuple[str, ...]:
         """判定器に渡す形。新しいほうを優先して、後ろから ``limit`` 行。"""
-        kept = [entry for entry in self.entries() if entry.kind not in NOT_FOR_JUDGE]
+        # ``voice`` の印が付いた行は、声の依頼の**書き起こし**を含む。人が
+        # 打っていない文字なので判定器には渡さない（D-055）。
+        kept = [entry for entry in self.entries()
+                if entry.kind not in NOT_FOR_JUDGE and not entry.detail.get("voice")]
         return tuple(entry.line() for entry in kept[-limit:])
 
     def heading(self) -> str:

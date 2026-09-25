@@ -55,7 +55,7 @@ MAX_STEPS = 16
 # 依頼を 1 行に書き留めるときの長さ。帯に収まり、判定器にも毎回渡せる長さ。
 SAID_LIMIT = 40
 
-DEAD_END = """利用者の依頼: 「{said}」
+DEAD_END = """利用者の依頼: {said}
 
 「{name}」に入ってみましたが、違いました。次に同じような依頼が来たときに、
 同じ枝に入らずに済むよう、1 文で書き留めてください。
@@ -135,6 +135,7 @@ class Errand:
     """1 件の依頼。**終わるまで次は受け付けない。**"""
 
     said: str = ""  # 聞こえた言葉を 1 行にしたもの。帯に出る
+    typed: bool = False  # said を人が打ったか。False なら書き起こし（人に見せるだけ）
     wav: bytes | None = None  # 生の声。判定のたびに渡す
     png: bytes | None = None  # 呼ばれた瞬間の画面
     at: Path | None = None  # いまいる節。None は根
@@ -146,6 +147,16 @@ class Errand:
     @property
     def alive(self) -> bool:
         return not self.finished
+
+    @property
+    def voice_only(self) -> bool:
+        """声だけの依頼か。**そうなら判定器には音だけを渡す。**
+
+        書き起こしは r10 が作った文字で、人が渡した文字ではない。渡すと
+        「小シアのログイン」のような聞き違いに判定器が引っぱられる。
+        人が明示的に渡していない文字は渡さない（利用者の指示、D-055）。
+        """
+        return bool(self.wav) and not self.typed
 
     def remember(self, said: str) -> None:
         if said:
@@ -185,11 +196,12 @@ class Resident:
         **人が「r10 はこう受け取った」を見られるようにする**ため。取り違えて
         いたら、その場で強制終了できる。
         """
-        errand = Errand(said=said, wav=wav, png=png)
+        errand = Errand(said=said, wav=wav, png=png, typed=bool(said))
         if not errand.said:
             errand.said = self.write_down(wav, png) or "（聞き取れませんでした）"
         self.errand = errand
-        self.trail.add("errand", f"依頼: {errand.said}")
+        # 「きょう」には書き起こしも出す。判定器には渡さない（voice の印）。
+        self.trail.add("errand", f"依頼: {errand.said}", voice=errand.voice_only)
         self._show(errand)
         return errand
 
@@ -214,7 +226,8 @@ class Resident:
             return
         said = self.errand.said
         self.errand.finished = why or "終わり"
-        self.trail.add(kind, f"依頼おわり: {said} — {why}")
+        self.trail.add(kind, f"依頼おわり: {said} — {why}",
+                       voice=self.errand.voice_only)
         self.errand = None
         self._show(None)
 
@@ -354,11 +367,10 @@ class Resident:
                 return self.take(acts[labels.index(picked)], decision)
             errand.remember(_said(reply))
             decision = self.judge.choose(
-                self._question(errand), labels, context=self.context(errand),
+                self._question(errand, reply), labels, context=self.context(errand),
                 images=[getattr(reply, "png", None) or png] if (
                     png or getattr(reply, "png", None)) else (),
-                audio=[getattr(reply, "wav", None) or errand.wav] if (
-                    errand.wav or getattr(reply, "wav", None)) else (),
+                audio=_voices(errand, reply),
                 allow_ask=False,
                 kind=f"{self.where(errand) or '根'} で次を選ぶ（返事のあと）")
 
@@ -403,9 +415,9 @@ class Resident:
         if not _anything(reply):
             return Act("make", why="どれでもないようです")
         again = self.judge.choose(
-            self._question(errand), labels, context=self.context(errand),
+            self._question(errand, reply), labels, context=self.context(errand),
             images=[getattr(reply, "png", None)] if getattr(reply, "png", None) else (),
-            audio=[getattr(reply, "wav", None)] if getattr(reply, "wav", None) else (),
+            audio=_voices(errand, reply),
             allow_ask=False, kind="根で次を選ぶ（聞き直したあと）")
         if again.index < 0:
             return Act("make", why="聞き直しても決まりませんでした")
@@ -463,9 +475,12 @@ class Resident:
         parent = Path(leaving.folder).parent
         if knowledge.refusal(self.workspace.root, parent):
             return
+        said = ("（声で依頼しました。音声を聞いてください）" if errand.voice_only
+                else f"「{errand.said}」")
         try:
             got = self.judge.write(
-                DEAD_END.format(said=errand.said, name=leaving.title), limit=100)
+                DEAD_END.format(said=said, name=leaving.title),
+                audio=[errand.wav] if errand.voice_only else (), limit=100)
         except Exception as exc:
             self.log(f"judge  書き留められませんでした: {exc}")
             return
@@ -496,18 +511,22 @@ class Resident:
 
     # -- 判定器に渡す事情 ---------------------------------------------------
 
-    def _question(self, errand: Errand) -> str:
+    def _question(self, errand: Errand, reply=None) -> str:
+        """選ばせる問い。**声だけの依頼なら、依頼の文字は入れない。**
+
+        書き起こしを「参考」として添えていたころも、判定器は聞き違えた文字
+        （「小シアのログイン」）に引っぱられうる。人が打っていない文字は
+        渡さず、音だけで聞かせる（利用者の指示、D-055）。
+        """
         where = self.where(errand) or "いちばん上"
-        if errand.wav:
-            # **声が本体で、文字は聞き取りの参考。** 文字を「依頼」と書くと、
-            # 起こし間違えたときに判定器は声より文字を信じる。
-            return ("利用者は声で依頼しました。音声をよく聞いてください"
-                    f"（文字に起こすと「{errand.said}」。聞き違いがありえます）。\n"
-                    f"いま {where} にいます。この依頼を処理するには、次のどれに"
-                    "進むべきですか。")
-        return (f"利用者の依頼:「{errand.said}」\n"
-                f"いま {where} にいます。この依頼を処理するには、次のどれに"
+        step = (f"いま {where} にいます。この依頼を処理するには、次のどれに"
                 "進むべきですか。")
+        if not errand.voice_only:
+            return f"利用者の依頼:「{errand.said}」\n{step}"
+        if getattr(reply, "wav", None):
+            return ("利用者は声で依頼しました。音声は 2 つあります。1 つ目が依頼、"
+                    "2 つ目は r10 の問いへの返事です。よく聞いてください。\n" + step)
+        return "利用者は声で依頼しました。音声をよく聞いてください。\n" + step
 
     def context(self, errand: Errand | None = None):
         from r10.agent import knowledge
@@ -517,7 +536,8 @@ class Resident:
         variables: dict[str, str] = {}
         note = ""
         if errand is not None:
-            variables["依頼"] = errand.said
+            if not errand.voice_only:
+                variables["依頼"] = errand.said
             if errand.excluded:
                 variables["入ってみて違った場所"] = "、".join(sorted(errand.excluded))
             note = "\n".join(errand.notes)
@@ -548,6 +568,15 @@ def _holds_programs(folder: Path) -> bool:
         return any(folder.rglob(PROGRAM_FILE))
     except OSError:
         return False
+
+
+def _voices(errand: Errand, reply) -> list[bytes]:
+    """選び直すときに渡す声。**依頼の声は落とさない。**
+
+    返事の声だけを渡していたころは、返事で「そっち」と言われると、何の
+    依頼だったのかが判定器から消えていた。
+    """
+    return [wav for wav in (errand.wav, getattr(reply, "wav", None)) if wav]
 
 
 def _said(reply) -> str:

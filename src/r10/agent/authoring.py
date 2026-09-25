@@ -47,9 +47,15 @@ ROUTE_BY_NAME = {route.name: route for route in ROUTES}
 
 
 def pick(judge, want: str, *, context=None, images=(), audio=()):
-    """どの作り方にするかを選ばせる。返すのは :class:`r10.judge.Decision`。"""
+    """どの作り方にするかを選ばせる。返すのは :class:`r10.judge.Decision`。
+
+    ``want`` が空なら声だけで聞く（人が打っていない書き起こしは渡さない、D-055）。
+    """
+    asked = (f"「{want}」を自動化したい。どの作り方がよいですか" if want else
+             "利用者は、自動化したいことを声で話しました。音声をよく聞いてください。"
+             "どの作り方がよいですか")
     return judge.choose(
-        f"「{want}」を自動化したい。どの作り方がよいですか",
+        asked,
         [route.line for route in ROUTES],
         context=context, images=images, audio=audio, kind="作り方を選ぶ")
 

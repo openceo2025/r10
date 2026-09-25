@@ -47,6 +47,13 @@ MAX_CHOICES = 10
 # 質問欄が空で声だけ添えたときの問い。
 VOICE_QUESTION = ("質問は音声で話されています。音声をよく聞いて、"
                   "その質問への正しい答えを選んでください。")
+VOICE_TALK = "質問は音声で話されています。音声をよく聞いて、その質問に答えてください。"
+
+# 答え方。**選ばせる**は r10 の判定器そのもの（記号 1 文字の確率を比べる。
+# Jev と同じ使い方）。**文章で**は普通の LLM として書かせる。同じモデルが
+# 選ぶときと書くときで何を考えているかを見比べるための道（利用者の要望）。
+CHOOSE, TALK = "選ばせる（選択肢ごとの確率）", "文章で答えてもらう（普通の使い方）"
+TALK_LIMIT = 400
 
 
 class LabView(tk.Frame):
@@ -127,6 +134,27 @@ class LabView(tk.Frame):
                        bg=BG, fg=INK, font=UI_SMALL, activebackground=BG,
                        selectcolor=CARD).pack(side="left", padx=10)
 
+        # 答え方
+        self._label(body, "答え方")
+        self.how = tk.StringVar(value=CHOOSE)
+        for name in (CHOOSE, TALK):
+            tk.Radiobutton(body, text=name, variable=self.how, value=name,
+                           bg=BG, fg=INK, font=UI_SMALL, anchor="w",
+                           activebackground=BG, selectcolor=CARD,
+                           command=self._how_changed).pack(fill="x", padx=4)
+        length = tk.Frame(body, bg=BG)
+        length.pack(fill="x", padx=4, pady=(2, 4))
+        tk.Label(length, text="文章の長さの上限（トークン）", bg=BG, fg=SUB,
+                 font=UI_SMALL).pack(side="left")
+        self.limit = tk.Spinbox(length, from_=16, to=4096, increment=50, width=6,
+                                font=UI_SMALL)
+        self.limit.delete(0, "end")
+        self.limit.insert(0, str(TALK_LIMIT))
+        self.limit.pack(side="left", padx=6)
+        self.how_note = tk.Label(body, text="", bg=BG, fg=SUB, font=UI_SMALL,
+                                 anchor="w", justify="left", wraplength=430)
+        self.how_note.pack(fill="x", padx=4, pady=(0, 4))
+
         # 中身
         self._label(body, "状況（省いてよい）")
         self.state = self._text(body, height=4)
@@ -134,8 +162,11 @@ class LabView(tk.Frame):
         self.question = tk.Entry(body, font=UI, bg=CARD, fg=INK, bd=0,
                                  highlightthickness=1, highlightbackground=LINE)
         self.question.pack(fill="x", padx=4, ipady=5)
-        self._label(body, f"選択肢（1 行に 1 つ・{MAX_CHOICES} 個まで）")
+        self.choices_label = tk.Label(body, text="", bg=BG, fg=INK, font=UI_SMALL,
+                                      anchor="w")
+        self.choices_label.pack(fill="x", padx=4, pady=(8, 2))
         self.choices = self._text(body, height=7)
+        self._how_changed()
 
         # 添えるもの
         self._label(body, "添えるもの")
@@ -167,6 +198,16 @@ class LabView(tk.Frame):
         button(press, "聞く", self.ask, primary=True).pack(side="left")
         button(press, "目と耳が届いているか確かめる",
                self.check_senses).pack(side="left", padx=6)
+
+    def _how_changed(self) -> None:
+        talking = self.how.get() == TALK
+        self.choices_label.config(
+            text=("選択肢（省いてよい。書けば文の中で見せます）" if talking else
+                  f"選択肢（1 行に 1 つ・{MAX_CHOICES} 個まで）"))
+        self.how_note.config(text=(
+            "モデルに自由に書かせます。点数は出ません。Jev は書けないので使えません。"
+            if talking else
+            "記号 1 文字の確率を比べて選ばせます（r10 の判定器と同じ）。"))
 
     def _label(self, parent, text: str) -> None:
         tk.Label(parent, text=text, bg=BG, fg=INK, font=UI_SMALL,
@@ -288,6 +329,12 @@ class LabView(tk.Frame):
                      "r10 からは止めません。そちらを止めてからもう一度。")
         else:
             self.after(0, self.app.judging)  # 常駐も新しいモデルで使う
+            # 目（mmproj）はあっても耳が無いモデルがある（gemma-4-26B-A4B は
+            # 画像だけ）。声を添えた瞬間に 500 で落ちる前に、ここで言う。
+            detail = server.client().available()[1]
+            if "audio" not in detail:
+                note += ("\n\n⚠ このモデルは耳（音声）を持っていません。"
+                         "声を添えると答えられません。常駐の声の依頼にも使えません。")
         self.after(0, lambda: (self.write(note), self.refresh()))
 
     # -- 添える -------------------------------------------------------------
@@ -420,6 +467,9 @@ class LabView(tk.Frame):
         question = self.question.get().strip()
         options = [line.strip() for line in
                    self.choices.get("1.0", "end").splitlines() if line.strip()]
+        if self.how.get() == TALK:
+            self._talk(question, options)
+            return
         if not question and self.wav:
             question = VOICE_QUESTION
         if not question:
@@ -443,6 +493,53 @@ class LabView(tk.Frame):
                          args=(question, options,
                                self.state.get("1.0", "end").strip()),
                          daemon=True).start()
+
+    def _talk(self, question: str, options: list[str]) -> None:
+        """文章で答えさせる。選択肢は無くてよい。"""
+        if self.who.get() == JEV:
+            messagebox.showinfo(
+                "Jev は文章を書きません",
+                "Jev は選ぶだけのモデルです。文章で答えさせるなら、"
+                "相手を手元の SLM にしてください。", parent=self)
+            return
+        if not question and not (self.wav or self.png):
+            messagebox.showinfo("質問がありません",
+                                "聞きたいことを書くか、声や画像を添えてください",
+                                parent=self)
+            return
+        if self.busy:
+            return
+        try:
+            limit = max(16, int(self.limit.get()))
+        except ValueError:
+            limit = TALK_LIMIT
+        text = talk_prompt(question, options, self.state.get("1.0", "end").strip(),
+                           voiced=bool(self.wav))
+        self.busy = True
+        self.write("書かせています…")
+        threading.Thread(target=self._talk_worker, args=(text, limit),
+                         daemon=True).start()
+
+    def _talk_worker(self, text: str, limit: int) -> None:
+        import time
+
+        try:
+            judge = self._judge()
+            started = time.monotonic()
+            said = judge.write(text, images=[self.png] if self.png else (),
+                               audio=[self.wav] if self.wav else (), limit=limit)
+            took = int((time.monotonic() - started) * 1000)
+            model = judge.describe() if hasattr(judge, "describe") else ""
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            self.after(0, lambda: self._done(message))
+            return
+        sent = [bit for bit, have in (("声", self.wav), ("画像", self.png)) if have]
+        out = (f"文章での答え:\n\n{said or '（何も書きませんでした）'}\n\n"
+               f"{took} ms　{model}　上限 {limit} トークン"
+               + (f"　添えたもの: {'、'.join(sent)}" if sent else "")
+               + "\n\n── 渡した文 ──\n" + text)
+        self.after(0, lambda: self._done(out))
 
     def _ask_worker(self, question: str, options: list[str], state: str) -> None:
         from r10.judge.prompt import Context
@@ -494,6 +591,18 @@ class LabView(tk.Frame):
                 "——/props が true と言っていても、渡した絵が着いているとは"
                 "限らない。当てさせて確かめる。\n\n")
         self.after(0, lambda: self._done(head + report(results)))
+
+
+def talk_prompt(question: str, options: list[str], state: str, *,
+                voiced: bool = False) -> str:
+    """文章で答えさせるときの文。**足すのは人が書いたものだけ。**"""
+    lines: list[str] = []
+    if state:
+        lines += ["［状況］", state, ""]
+    lines.append(question or (VOICE_TALK if voiced else "添えたものについて説明してください。"))
+    if options:
+        lines += ["", "［選ぶなら、この中から］"] + [f"- {option}" for option in options]
+    return "\n".join(lines)
 
 
 def _render(decision, judge) -> str:

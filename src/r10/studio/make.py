@@ -145,6 +145,7 @@ class MakeDialog(tk.Toplevel):
     def _heard(self, said: str) -> None:
         from r10.audio import seconds_of
 
+        self.heard_text = said
         if said:
             self.want.delete(0, "end")
             self.want.insert(0, said)
@@ -164,6 +165,10 @@ class MakeDialog(tk.Toplevel):
         if judge is None:
             return
         self.note.config(text="判定器に聞いています…")
+        # 欄の文字が**書き起こしのまま**なら、人が打った文字ではない。声だけで
+        # 聞く。人が直していれば、それは人の文字なので渡す（D-055）。
+        if self.wav and want == getattr(self, "heard_text", None):
+            want = ""
         threading.Thread(target=self._ask, args=(judge, want),
                          daemon=True).start()
 
