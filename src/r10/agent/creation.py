@@ -42,6 +42,11 @@ FINISH = "これで終える"
 TRY = "作ったプロジェクトを実行してみる"
 
 MAX_STEPS = 12
+# 置き場所をすすめるのは、1 位がこれだけ抜けているときだけ。実測（E4B）では
+# 上位がほぼ並び（メール要約: 新しいフォルダ 5.3 / mind-atlas 4.6、経費精算:
+# codex 4.3 / mind-atlas 4.1 / 新しいフォルダ 4.1）、「おすすめ」は当てずっぽう
+# だった。当てずっぽうに★を付けると、人はそれを押す。
+PLACE_MARGIN = 1.0
 NAME_LIMIT = 20
 
 NAME_PROMPT = """{request}
@@ -170,9 +175,13 @@ def find_skill(resident) -> Path | None | Any:
         if not leaf:
             here = folder
             continue
-        reply = resident.ask(f"「{label}」が使えそうです。これを使いますか？",
-                             [USE, DONT_USE],
-                             note="使うなら、このスキルを呼ぶプロジェクトを作ります。")
+        reply = resident.ask(
+            f"判定器は「{label}」が使えそうだと言っています。これを使いますか？",
+            [USE, DONT_USE],
+            note="使うなら、このスキルを呼ぶプロジェクトを作ります。\n"
+                 "※ 判定器は、関係の薄いスキルでも「使える」と言いがちです"
+                 "（ログインのように、どの仕事の前にもありそうなもの）。"
+                 "違うと思ったら「使わない」を押してください。")
         if _stopped(reply):
             return STOPPED
         if getattr(reply, "choice", "") == USE:
@@ -248,7 +257,8 @@ def place(resident) -> tuple[Path, bool] | Any:
             "よいですか。",
             choices, context=resident.context(), audio=resident.voices(),
             kind="作成: 置く場所", allow_ask=False)
-        recommended = decision.choice or None
+        if decision.margin >= PLACE_MARGIN:
+            recommended = decision.choice or None
     ordered = ([recommended] if recommended else []) + [c for c in choices if c != recommended]
     reply = resident.ask(
         "プロジェクトをどこに置きますか？", ordered,
