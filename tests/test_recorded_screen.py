@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -24,6 +25,9 @@ from r10.layout import cell, find_row, header_row_for, section_region, table
 from r10.matching import MatchStatus, find, snap
 from r10.ocr.replay import boxes_from_json
 from r10.types import Box, Region, Screen
+
+if TYPE_CHECKING:
+    from r10.engine import RunResult
 
 DATA = Path(__file__).parent / "data" / "kintai_before.json"
 STATUSES = ["未処理", "仮確", "本確"]

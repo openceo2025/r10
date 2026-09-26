@@ -53,6 +53,8 @@ DEFAULT_UPSCALE = 2.0
 # get worse rather than better, so the factor is capped instead of being
 # applied blindly.
 MAX_PIXELS = 4_000_000
+# 小さな絵だけに足す 3 回目の拡大率（上の read を参照）。
+SMALL_UPSCALE = 4.0
 
 # Windows OCR silently drops content from a large, busy image — on the practice
 # system the whole-window pass returned the tables but none of the buttons, and
@@ -184,6 +186,12 @@ class WindowsOcr:
         scales = [1.0]
         if self.upscale and self.upscale > 1.0:
             scales.append(self.upscale)
+        if image.width * image.height * SMALL_UPSCALE ** 2 <= MAX_PIXELS:
+            # 小さな絵（表の一部など）だけ、もっと大きくしてもう 1 回。12px の
+            # 1 文字のセル（日付の「8」、曜日の「火」）は 2 倍でも落ち、4 倍で
+            # 初めて読めた（実測）。大きな画面はもともと MAX_PIXELS で頭打ち
+            # なので、この回は小さな絵にしか効かない。
+            scales.append(SMALL_UPSCALE)
 
         # Every band is absorbed against everything kept so far, not just
         # across scales: adjacent bands overlap by design, so a line inside a

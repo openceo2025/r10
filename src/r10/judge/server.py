@@ -70,11 +70,17 @@ class Settings:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             raw = {}
+        if not isinstance(raw, dict):  # 壊れた中身でも起動は止めない
+            raw = {}
         for key, value in raw.items():
             if hasattr(found, key):
                 setattr(found, key, value)
         found.url = os.environ.get(ENV_URL, found.url)
-        found.model = os.environ.get(ENV_MODEL, found.model)
+        # 環境変数のモデルは**既定**。実験室で選んで保存したモデルがあれば、
+        # そちらが勝つ。環境変数が常に勝っていたころは、R10_JUDGE_MODEL を
+        # 入れた PC で実験室の切り替えが黙って効かなかった（D-060）。
+        if not raw.get("model"):
+            found.model = os.environ.get(ENV_MODEL, found.model)
         return found
 
     def save(self, path: Path | None = None) -> Path:

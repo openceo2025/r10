@@ -19,7 +19,7 @@ from typing import Any, Callable
 from r10.agent import knowledge
 from r10.agent.trail import Trail, now_line
 from r10.control import Aborted, Control
-from r10.engine import Runner, Status, flatten, load_scenario
+from r10.engine import Runner, flatten, load_scenario
 from r10.input import Hands
 from r10.program import Call, Interpreter, ProgramError
 from r10.screen import Eyes, capture

@@ -96,3 +96,22 @@ def test_a_missing_core_module_still_says_the_plain_install():
 
 def test_an_unknown_module_is_named_as_it_is():
     assert needs.install_line([needs.of_missing("foo.bar")]) == "pip install foo"
+
+
+def test_a_model_picked_in_the_lab_beats_the_environment(monkeypatch, tmp_path):
+    """R10_JUDGE_MODEL は既定。保存した選択が勝つ（D-060）。"""
+    import json
+
+    from r10.judge.server import ENV_MODEL
+
+    monkeypatch.setenv(ENV_MODEL, r"C:\models\env.gguf")
+    path = tmp_path / "judge.json"
+    assert Settings.load(path).model == r"C:\models\env.gguf"  # 何も選んでいない
+    path.write_text(json.dumps({"model": r"C:\models\picked.gguf"}), encoding="utf-8")
+    assert Settings.load(path).model == r"C:\models\picked.gguf"
+
+
+def test_a_settings_file_that_is_not_an_object_does_not_stop_start_up(tmp_path):
+    path = tmp_path / "judge.json"
+    path.write_text("[1, 2]", encoding="utf-8")
+    assert Settings.load(path).url

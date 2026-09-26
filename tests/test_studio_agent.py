@@ -138,6 +138,7 @@ def test_a_run_that_an_errand_started_closes_the_errand(studio, monkeypatch):
     monkeypatch.setattr(studio, "judging", lambda **_k: None)
     studio.start_resident()
     studio.resident.begin(said="毎日のレポート")
+    studio._run_for_errand = True  # 依頼が走らせた実行
     studio._finished(RunResult("codex/mind-atlas", datetime.now(), 1.0, "ok", "ok"))
     studio.update()
     assert not studio.resident.busy
@@ -169,6 +170,7 @@ def test_a_run_from_an_errand_is_judged_afterwards(studio, monkeypatch):
     studio.resident.judge = judge
     studio.resident._tell = told.append
     studio.resident.begin(said="毎日のレポート")
+    studio._run_for_errand = True
     studio._finished(RunResult("codex.mind-atlas", datetime.now(), 1.0, "ok", "ok"))
     studio.update()
     assert not studio.resident.busy
@@ -510,3 +512,45 @@ def test_the_lab_can_look_for_where_to_press(studio, monkeypatch):
     view.png = None
     view.how.set(lab.CHOOSE)
     view._how_changed()
+
+
+def test_a_run_the_errand_did_not_start_is_not_its_answer(studio, monkeypatch):
+    """予定で走ったものの結果を、いまの依頼の答にしない（D-060）。"""
+    from datetime import datetime
+
+    import r10.studio.app as app_module
+    from r10.session import RunResult
+
+    opened: list[Any] = []
+    monkeypatch.setattr(app_module, "Result",
+                        lambda *_a: opened.append(tk.Toplevel(studio)) or opened[-1])
+    studio.start_resident()
+    studio.resident.begin(said="何か")
+    studio._run_for_errand = False
+    studio._finished(RunResult("勤怠管理.日次処理", datetime.now(), 1.0, "ok", "ok"))
+    assert studio.resident.busy  # 依頼はそのまま
+    studio.force_stop()
+    for window in opened:
+        window.destroy()
+
+
+def test_the_schedule_waits_while_an_errand_or_a_recording_is_open(studio, monkeypatch):
+    """人が問いに答えている間・録っている間に、予定の実行を始めない（D-060）。"""
+    from datetime import datetime
+
+    import r10.studio.app as app_module
+
+    started: list = []
+    monkeypatch.setattr(studio, "start_run", started.append)
+    monkeypatch.setattr(app_module, "due_now", lambda *_a: (["日次処理"], []))
+    studio.start_resident()
+    studio.resident.begin(said="何か")
+    studio.check_schedule(datetime(2026, 9, 28, 9, 0))
+    assert started == []
+    studio.force_stop()
+    studio._watcher = object()
+    studio.check_schedule(datetime(2026, 9, 28, 9, 0))
+    assert started == []
+    studio._watcher = None
+    studio.check_schedule(datetime(2026, 9, 28, 9, 0))
+    assert started == [["日次処理"]]

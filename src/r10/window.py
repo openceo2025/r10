@@ -11,11 +11,9 @@ Under a future camera build this becomes Alt+Tab plus reading the title bar.
 
 from __future__ import annotations
 
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
 
 from r10.input import _refuse_under_test
 from r10.matching import contains_similarity
@@ -126,7 +124,7 @@ def find_window(title: str, windows: list[WindowInfo] | None = None) -> WindowIn
     """Best window whose title contains ``title``.
 
     Titles carry suffixes nobody wants to type (``勤務表 - socia とプロファイル 1
-    - Microsoft​ Edge``), so this is a substring-tolerant fuzzy match, the same
+    - Microsoft\u200b Edge``), so this is a substring-tolerant fuzzy match, the same
     one used for on-screen text.
     """
     candidates = windows if windows is not None else list_windows()

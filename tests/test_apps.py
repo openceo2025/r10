@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from r10 import apps
 from r10.window import WindowInfo, pick

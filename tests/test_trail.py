@@ -176,3 +176,14 @@ def test_somewhere_else_under_the_workspace_is_refused(tmp_path: Path):
 def test_outside_the_workspace_is_refused(tmp_path: Path):
     reason = knowledge.refusal(tmp_path / "space", tmp_path / "elsewhere")
     assert reason and "外には覚えられません" in reason
+
+
+def test_broken_lines_are_skipped_not_fatal(tmp_path: Path):
+    from r10.agent.trail import Trail
+
+    trail = Trail(tmp_path)
+    trail.folder.mkdir(parents=True)
+    trail.path.write_text('[1, 2]\n"text"\n{"at": "2026-09-27T10:00:00", "kind": "note", '
+                          '"text": "ok", "detail": [1]}\n', encoding="utf-8")
+    entries = trail.entries()
+    assert [e.text for e in entries] == ["ok"] and entries[0].detail == {}

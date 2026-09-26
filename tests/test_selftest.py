@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from r10.judge.selftest import (LOW, HIGH, Probe, Result, check_hearing,
                                 check_vision, number_image, report)

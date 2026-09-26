@@ -18,7 +18,6 @@ from r10.studio.model import (
     parse_program,
     read_ref,
     reorder,
-    sort_key,
     write_meta,
     write_ref,
 )
@@ -608,3 +607,14 @@ def test_what_r10_actually_needs_is_installed_here():
     from r10.needs import missing
 
     assert missing() == []
+
+
+def test_a_broken_run_record_is_skipped(tmp_path: Path):
+    from r10.studio.history import read_run
+
+    bad = tmp_path / "result.json"
+    bad.write_text("[1]", encoding="utf-8")
+    assert read_run(bad) is None
+    odd = tmp_path / "odd.json"
+    odd.write_text('{"program": "a", "steps_done": "x"}', encoding="utf-8")
+    assert read_run(odd).steps_done == 0

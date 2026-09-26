@@ -101,11 +101,20 @@ def _plain(value: Any) -> Any:
     return str(value)
 
 
+def _count(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def read_run(path: Path) -> RunRecord | None:
     try:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if not isinstance(payload, dict):
+        return None  # 壊れた記録 1 つで履歴全体を落とさない
     started = None
     raw = payload.get("started")
     if isinstance(raw, str):
@@ -119,8 +128,8 @@ def read_run(path: Path) -> RunRecord | None:
         took=str(payload.get("took", "")),
         status=str(payload.get("status", "bad")),
         summary=str(payload.get("summary", "")),
-        steps_done=int(payload.get("steps_done", 0) or 0),
-        steps_total=int(payload.get("steps_total", 0) or 0),
+        steps_done=_count(payload.get("steps_done")),
+        steps_total=_count(payload.get("steps_total")),
         variables=dict(payload.get("variables", {}) or {}),
         log=list(payload.get("log", []) or []),
         shots=list(payload.get("shots", []) or []),

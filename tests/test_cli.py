@@ -9,7 +9,7 @@ import pytest
 
 from r10.cli import main, render_scan
 from r10.ocr.replay import boxes_from_json
-from r10.types import Region, Screen
+from r10.types import Screen
 
 DATA = Path(__file__).parent / "data" / "kintai_before.json"
 

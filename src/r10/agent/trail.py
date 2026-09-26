@@ -77,12 +77,15 @@ class Entry:
 
     @classmethod
     def of(cls, raw: dict[str, Any]) -> "Entry | None":
+        if not isinstance(raw, dict):
+            return None  # 壊れた行は読み飛ばす
         try:
             at = datetime.fromisoformat(str(raw["at"]))
         except (KeyError, ValueError):
             return None
+        detail = raw.get("detail")
         return cls(at, str(raw.get("kind") or "note"), str(raw.get("text") or ""),
-                   dict(raw.get("detail") or {}))
+                   dict(detail) if isinstance(detail, dict) else {})
 
 
 class Trail:

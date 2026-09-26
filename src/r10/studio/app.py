@@ -23,11 +23,10 @@ import sys
 import threading
 import time
 import tkinter as tk
-from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
-from typing import Any, Callable
+from typing import Any
 
 from r10.agent.trail import Trail
 from r10.control import Control
@@ -47,7 +46,7 @@ from r10.studio.model import (
     reorder,
     write_meta,
 )
-from r10.studio.history import RunRecord, last_run_of, load_records
+from r10.studio.history import RunRecord, load_records
 from r10.studio.overlay import Overlay
 from r10.studio.scan import ScanPanel
 from r10.studio.timer import INTERVAL_MS, describe_late, due_now
@@ -717,7 +716,7 @@ class TreeView(tk.Frame):
         self._header(box, ref.name, "参照")
         tk.Label(box, text="このプログラムから、この名前で呼べます。",
                  bg=CARD, fg=SUB, font=UI, anchor="w").pack(fill="x")
-        tk.Label(box, text=f"\n参照先", bg=CARD, fg=INK, font=UI_BOLD,
+        tk.Label(box, text="\n参照先", bg=CARD, fg=INK, font=UI_BOLD,
                  anchor="w").pack(fill="x")
         colour = BAD if ref.kind == "missing" else ACCENT
         link = tk.Label(box, text=f"　{ref.shown}", bg=CARD, fg=colour,
@@ -1628,7 +1627,13 @@ class Studio(tk.Tk):
             self.views["issues"].refresh()
             self._badge()
 
-        if run and self.session is None and self._scan_panel is None:
+        busy = (self.session is not None or self._scan_panel is not None
+                or self._watcher is not None
+                or (self.resident is not None and self.resident.busy))
+        if run and not busy:
+            # 依頼の途中（人が問いに答えている）や録画の最中には走らせない。
+            # 走らせると、録っている画面を r10 が押し、その結果が依頼の答として
+            # 判定器に渡っていた（D-060）。次の点検でまた拾う。
             self.start_run([run[0]])
 
     def start_scan(self, folder: Path) -> None:
@@ -1772,8 +1777,9 @@ class Studio(tk.Tk):
         from r10.agent import aftermath
 
         assert self.resident is not None
-        if not self.resident.busy:
-            return
+        mine, self._run_for_errand = getattr(self, "_run_for_errand", False), False
+        if not self.resident.busy or not mine:
+            return  # 依頼から走らせたものでなければ、依頼の答にしない（D-060）
         if self.judging() is None:
             kind = {"ok": "done", "failed": "failed"}.get(result.status, "note")
             self.resident.finish(f"{result.program} を実行しました（{result.status}）",
@@ -2098,7 +2104,8 @@ class Studio(tk.Tk):
                 engine = ocr_module.select(None)
             recorder = Recorder(Eyes(engine))
         except Exception as exc:
-            self._on_main(lambda: messagebox.showwarning("OCR がありません", str(exc),
+            message = str(exc)  # except を抜けると exc は消える。lambda に持ち込まない
+            self._on_main(lambda: messagebox.showwarning("OCR がありません", message,
                                                          parent=self))
             return None
         recorder.add(Moment("click", time.time(), at[0], at[1], frame=frame))
@@ -2363,6 +2370,7 @@ class Studio(tk.Tk):
             return
         if act.kind == "run" and act.program is not None:
             self.trail.add("note", f"{act.program.address} に決めました（{act.why}）")
+            self._run_for_errand = True  # この実行の結果だけが、依頼の答になる
             self.start_run([act.program])
             return
         if act.kind == "again":
