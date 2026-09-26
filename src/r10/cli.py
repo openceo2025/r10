@@ -287,6 +287,55 @@ def cmd_senses(args: argparse.Namespace) -> int:
     return 0 if all(r.ok or r.skipped for r in results) else 1
 
 
+def cmd_locate(args: argparse.Namespace) -> int:
+    """押す場所を、画面を 4 つに割って判定器に選ばせて探す（D-059）。
+
+    押しはしない。見つけた点と道筋を出し、``--save`` なら道筋を描いた絵を残す。
+    画像ファイルを渡せばそれで、無ければいまのメインモニタで探す。
+    """
+    from PIL import Image
+
+    from r10.judge import JudgeUnavailable, open_judge
+    from r10.judge.locate import available, draw_path, locate, snap
+
+    try:
+        judge = open_judge(log=lambda m: print(f"  {m}"))
+    except JudgeUnavailable as exc:
+        print(exc)
+        return 1
+    usable, why = available(judge)
+    if not usable:
+        print(why)
+        return 1
+    if args.image:
+        image, origin = Image.open(args.image).convert("RGB"), (0, 0)
+    else:
+        frame = capture()
+        image, origin = frame.image, frame.origin
+    seen: list = []
+
+    def show(step) -> None:
+        seen.append(step)
+        chose = step.chose + 1 if step.chose >= 0 else "どこにも無い"
+        print(f"  {len(seen)} 段目: 区画 {step.region.w}×{step.region.h}px → {chose}"
+              f"（差 {step.margin:.2f}）")
+
+    found = locate(judge, image, args.target, origin=origin, on_step=show)
+    try:
+        from r10 import ocr as ocr_module
+
+        engine = ocr_module.select("windows")
+    except Exception:  # noqa: BLE001 - OCR が無ければ判定器だけの答
+        engine = None
+    found = snap(found, image, args.target, engine, origin=origin)
+    print()
+    print(found.describe())
+    if args.save:
+        draw_path(image, found, origin).save(args.save)
+        print(f"道筋を描いた絵: {args.save}")
+    return 0 if found.sure else 1
+
+
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
@@ -432,6 +481,12 @@ def build_parser() -> argparse.ArgumentParser:
     senses = sub.add_parser("senses", help="目と耳が届いているか確かめる")
     senses.add_argument("--rounds", type=int, default=3, help="何回試すか")
     senses.set_defaults(func=cmd_senses)
+
+    where = sub.add_parser("locate", help="押す場所を判定器に探させる（押さない）")
+    where.add_argument("target", help='押すもの（例: "「保存」ボタン"）')
+    where.add_argument("--image", help="画面の代わりに使う画像ファイル")
+    where.add_argument("--save", help="道筋を描いた絵を保存する場所（.png）")
+    where.set_defaults(func=cmd_locate)
 
     studio = sub.add_parser("studio", help="管理画面を開く")
     studio.add_argument("workspace", nargs="?", default=".",
