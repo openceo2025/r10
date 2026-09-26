@@ -572,3 +572,29 @@ def test_closing_while_running_asks_and_stops_the_run(tmp_path_factory, monkeypa
     monkeypatch.setattr(app_module.messagebox, "askokcancel", lambda *_a, **_k: True)
     app.close()
     assert aborted == [1]
+
+
+def test_a_judge_that_would_not_start_is_tried_again_later(studio, monkeypatch):
+    """起こせなかったら、しばらくは警告を繰り返さず、時間が経てばまた試す。"""
+    import r10.judge as judge_module
+    import r10.studio.app as app_module
+    from r10.judge import JudgeUnavailable
+
+    tries: list = []
+    warned: list = []
+
+    def fail(**_kw):
+        tries.append(1)
+        raise JudgeUnavailable("llama-server が見つかりません")
+
+    clock = [1000.0]
+    monkeypatch.setattr(judge_module, "open_judge", fail)
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(app_module.messagebox, "showwarning",
+                        lambda *a, **k: warned.append(a))
+    studio._judge, studio._judge_tried, studio._judge_tried_at = None, False, 0.0
+    assert studio.judging() is None and len(tries) == 1 and len(warned) == 1
+    assert studio.judging() is None and len(tries) == 1  # すぐには試さない
+    clock[0] += app_module.RETRY_JUDGE + 1
+    assert studio.judging() is None and len(tries) == 2  # 時間が経てば、また試す
+    studio._judge_tried = False

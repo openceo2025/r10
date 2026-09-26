@@ -71,6 +71,8 @@ UI_SMALL = ("Meiryo UI", 9)
 UI_BOLD = ("Meiryo UI", 11, "bold")
 # 窓を引っ込めてから撮るまでの間。短すぎると r10 自身が写り込む。
 GRAB_SETTLE = 0.18
+# 判定器を起こせなかったあと、次に試すまでの秒数（同じ警告を連打しない）。
+RETRY_JUDGE = 30.0
 
 
 def enable_dpi() -> None:
@@ -1426,6 +1428,7 @@ class Studio(tk.Tk):
         self.trail = Trail(self.workspace.root)
         self._judge: Any = None
         self._judge_tried = False
+        self._judge_tried_at = 0.0
         self.judge_state = "判定器: まだ起こしていません"
         self.mic_state = ""
         self.mic: Any = None
@@ -1908,29 +1911,50 @@ class Studio(tk.Tk):
         self._refresh_today()
 
     def judging(self, *, wake: bool = True):
-        """判定器を 1 つだけ作って使い回す。無ければ入れ方を画面に出す。"""
+        """判定器を 1 つだけ作って使い回す。無ければ入れ方を画面に出す。
+
+        **どのスレッドから呼んでもよい。** 実験室や依頼の流れは別スレッドから
+        呼ぶ。起こす（10 秒ほど）のは呼んだスレッドでやり、画面に触るところ
+        （状態の行・警告の窓）だけを本体側に回す。別スレッドから Tk に触ると、
+        固まったり落ちたりすることがある（D-060）。
+
+        起こせなかったら、しばらく（RETRY_JUDGE 秒）は同じ警告を繰り返さない。
+        そのあとはまた試す——llama-server を入れ直したあと、管理画面を開き
+        直さなくても使えるように。
+        """
         from r10.judge import JudgeUnavailable, open_judge
 
         if self._judge is not None or not wake:
             return self._judge
-        if self._judge_tried:
+        now = time.monotonic()
+        if self._judge_tried and now - self._judge_tried_at < RETRY_JUDGE:
             return None
-        self._judge_tried = True
-        self.judge_state = "判定器: 起こしています…"
-        self._refresh_today()
+        self._judge_tried, self._judge_tried_at = True, now
+        self._ui(lambda: self._judge_state("判定器: 起こしています…"))
         try:
-            self._judge = open_judge(record=self.trail.judged)
+            judge = open_judge(record=self.trail.judged)
         except JudgeUnavailable as exc:
-            self.judge_state = "判定器: 使えません"
-            self._refresh_today()
-            messagebox.showwarning("判定器を使えません", str(exc), parent=self)
+            message = str(exc)  # except を抜けると exc は消える
+            self._ui(lambda: (self._judge_state("判定器: 使えません"),
+                              messagebox.showwarning("判定器を使えません", message,
+                                                     parent=self)))
             return None
-        _usable, detail = self._judge.available()
-        self.judge_state = f"判定器: {detail}"
+        self._judge = judge
+        _usable, detail = judge.available()
         if self.resident is not None:
-            self.resident.judge = self._judge
+            self.resident.judge = judge
+        self._ui(lambda: self._judge_state(f"判定器: {detail}"))
+        return judge
+
+    def _judge_state(self, text: str) -> None:
+        self.judge_state = text
         self._refresh_today()
-        return self._judge
+
+    def _ui(self, work) -> Any:
+        """画面に触る用事。本体スレッドならその場で、別スレッドなら本体に頼む。"""
+        if threading.current_thread() is threading.main_thread():
+            return work()
+        return self._on_main(work)
 
     def forget_judge(self):
         """いまの判定器を手放す。モデルを替えたあと、次に呼ぶとき作り直す。"""
