@@ -25,12 +25,15 @@ r10 の下 2 層（実行要素と上位層）は、いまも LLM 抜きで走�
     実行要素（element.yaml）      ← judge: の印のところだけ判定器を呼ぶ
 ```
 
-## 呼ばれる場所は 2 つだけ
+## 呼ばれる場所
 
 | どこ | いつ | 何を選ぶ |
 |---|---|---|
 | `judge:`（element.yaml） | その手順に来たとき | その場で決めたいこと |
-| 常駐 | 人が丸を押して話したとき | ここから呼べるもののどれか |
+| `point:`（element.yaml） | その手順に来たとき | 押すものがある区画（4 分割を繰り返す、D-059） |
+| 常駐: 木を歩く | 人が丸を押して話したとき | ここから呼べるもののどれか |
+| 常駐: 実行のあと | 依頼から走らせたものが終わったとき | 済んだか／なぜ済んでいないか（D-056） |
+| 常駐: 作成モード | 木に無かったとき | 何を作るか・使えるスキル・置き場所・誰が書くか |
 
 これ以外では**1 行も呼ばれない**。`@schedule` の時刻判定は判定器を通らない
 ——時計とプログラムの一覧があれば r10 が決められる。
@@ -50,12 +53,16 @@ r10 の下 2 層（実行要素と上位層）は、いまも LLM 抜きで走�
 | `r10/judge/server.py` | `llama-server` を見つけて立ち上げる |
 | `r10/judge/jev.py` | 外の判定器（TypeSafe の Jev）。文字だけ・外に出る |
 | `r10/judge/selftest.py` | 目と耳が本当に届いているかを、当てさせて確かめる |
+| `r10/judge/hearing.py` | 声を文字に起こす（人に見せるためだけ、D-053/055） |
+| `r10/judge/locate.py` | 押す場所を 4 分割で探し、OCR の文字で確かめる（D-059） |
 | `r10/agent/resident.py` | 木の上に立ち、次を決める。画面も音も持たない |
 | `r10/agent/trail.py` | その日のパンくず。判定器にも人にも同じものを渡す |
 | `r10/agent/knowledge.py` | 教わったこと。節ごとに `knowledge.yaml` |
 | `r10/agent/proposals.py` | 木の手入れの提案。人が承認するまで入らない |
 | `r10/agent/authoring.py` | 新しいスキルの作り方 3 つと、その選び方 |
 | `r10/agent/record.py` | やってみせてもらったものを手順にする |
+| `r10/agent/aftermath.py` | 実行のあと: 済んだか、道の直し（A）、押す場所の直し（B） |
+| `r10/agent/creation.py` | 作成モード: フォルダ／プロジェクト＋スキルを 1 操作 1 承認で |
 | `r10/audio.py` | 耳。押している間だけ録る |
 | `r10/studio/today.py` | 「きょう」タブ。パンくずと承認と「教える」 |
 | `r10/studio/make.py` | 「新しいスキルを作る」の入口 |
@@ -100,7 +107,8 @@ judge.choose("今日の勤務行はどれですか", ["日=8、曜=日…", "日
 ```bash
 python -m pytest tests/test_judge.py tests/test_judge_steps.py \
                  tests/test_resident.py tests/test_trail.py \
-                 tests/test_record.py -q
+                 tests/test_record.py tests/test_aftermath.py \
+                 tests/test_creation.py tests/test_locate.py -q
 ```
 
 本物のモデルに当てる側（`llama-server` が動いていなければ飛ばす）:
@@ -109,6 +117,7 @@ python -m pytest tests/test_judge.py tests/test_judge_steps.py \
 python -m pytest tests/test_judge_live.py -q
 python -m r10.cli judge "いま見えているのは何ですか" "勤務表" "エディタ" "ブラウザ" --look
 python -m r10.cli senses     # 目と耳が本当に届いているか（3 回ずつ・20 秒）
+python -m r10.cli locate "「保存」ボタン" --save path.png   # 押す場所を探す（押さない）
 ```
 
 手で 1 問ずつ試すなら、管理画面の**実験室**タブ。相手（手元の SLM / Jev）、
@@ -120,4 +129,8 @@ python -m r10.cli senses     # 目と耳が本当に届いているか（3 回�
 - **声で返す。** いまは人への質問を画面に出しているだけ。読み上げは未
 - **日本語の入力を録る。** IME を通る文字はキーの上げ下げでは拾えない（D-047）
 - **動画。** モデルは受け取れる（`modalities.video`）が、まだ渡していない
+- **声だけの細かな聞き分け。** E4B は「ログイン」と「日次処理」の階層で
+  声を聞き分けられていない（D-057）。いまは走らせる前の承認が歯止め
+- **文字の無いアイコンを探す。** 4 分割の探し方は、文字で確かめられない
+  ものではまだ当てにならない（D-059）
 - **承認バイパス。** 判断の場所は `Book.approve` 1 か所にまとめてある（D-046）
