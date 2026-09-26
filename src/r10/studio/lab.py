@@ -111,10 +111,14 @@ class LabView(tk.Frame):
         self._label(body, "モデル")
         self.model = ttk.Combobox(body, font=UI_SMALL, state="readonly")
         self.model.pack(fill="x", padx=4)
+        # **選んだら、それだけで切り替える。** 一覧で選んでも別のボタンを押す
+        # まで何も起きず、「聞く」はずっと gemma のままだった（利用者の報告）。
+        self.model.bind("<<ComboboxSelected>>", lambda _e: self.switch())
         row = tk.Frame(body, bg=BG)
         row.pack(fill="x", padx=4, pady=(4, 8))
-        button(row, "このモデルに切り替える", self.switch).pack(side="left")
-        self.model_note = tk.Label(row, text="", bg=BG, fg=SUB, font=UI_SMALL)
+        button(row, "このモデルで立て直す", self.switch).pack(side="left")
+        self.model_note = tk.Label(row, text="", bg=BG, fg=SUB, font=UI_SMALL,
+                                   justify="left", wraplength=300)
         self.model_note.pack(side="left", padx=8)
 
         # 設定
@@ -286,7 +290,11 @@ class LabView(tk.Frame):
             self.who_note.config(
                 text="手元で動きます。画面も音も 1 バイトも外に出ません。",
                 fg=SUB)
-            self.model_note.config(text="")
+            running = self._running()
+            self.model_note.config(
+                text=(f"いま動いているのは {Path(running).stem}" if running
+                      else "まだ立ち上がっていません（聞くときに立ち上げます）"),
+                fg=GOOD if running else SUB)
         self.state_line.config(text=self.app.judge_state)
 
     def switch(self) -> None:
@@ -294,20 +302,26 @@ class LabView(tk.Frame):
         from r10.judge import use_settings
         from r10.judge.server import Settings
 
-        if self.who.get() == JEV:
+        if self.who.get() == JEV or self.busy:
             return
         index = self.model.current()
         models = getattr(self, "_models", [])
         if index < 0 or index >= len(models):
             return
         chosen = models[index]
+        running = self._running()
+        if running and chosen.path.name == running:
+            self.model_note.config(text=f"いま動いているのは {chosen.name} です", fg=GOOD)
+            return
         settings = Settings.load()
         settings.model = str(chosen.path)
         settings.mmproj = str(chosen.mmproj) if chosen.mmproj else ""
         settings.save()
         self.app.forget_judge()
         server = use_settings(settings)
-        self.write(f"{chosen.name} に切り替えます。立ち上げに 10 秒ほどかかります…")
+        self.busy = True  # 立て直している間は聞かない
+        self.model_note.config(text=f"{chosen.name} を立ち上げています…", fg=WARN)
+        self.write(f"{chosen.name} に切り替えます。立ち上げに 10〜20 秒かかります…")
         threading.Thread(target=self._switch_worker, args=(server, chosen),
                          daemon=True).start()
 
@@ -318,7 +332,8 @@ class LabView(tk.Frame):
             server.ensure()
         except JudgeUnavailable as exc:
             message = str(exc)  # except を抜けると exc は消える
-            self.after(0, lambda: self.write(message))
+            self.after(0, lambda: (setattr(self, "busy", False), self.write(message),
+                                   self.refresh()))
             return
         using = server.using()
         note = f"いま動いているのは {using} です。"
@@ -328,14 +343,21 @@ class LabView(tk.Frame):
                      "もの（LM Studio など）が動いているようです。"
                      "r10 からは止めません。そちらを止めてからもう一度。")
         else:
-            self.after(0, self.app.judging)  # 常駐も新しいモデルで使う
             # 目（mmproj）はあっても耳が無いモデルがある（gemma-4-26B-A4B は
             # 画像だけ）。声を添えた瞬間に 500 で落ちる前に、ここで言う。
             detail = server.client().available()[1]
             if "audio" not in detail:
                 note += ("\n\n⚠ このモデルは耳（音声）を持っていません。"
                          "声を添えると答えられません。常駐の声の依頼にも使えません。")
-        self.after(0, lambda: (self.write(note), self.refresh()))
+        # **窓に触るのは本体側だけ。** ここ（別スレッド）で after を呼ぶと
+        # 落ちることがあり、そのあとの「いま動いているのは…」が出なかった。
+        self.after(0, lambda: self._switched(note))
+
+    def _switched(self, note: str) -> None:
+        self.busy = False
+        self.write(note)
+        self.app.judging()  # 常駐も新しいモデルで使う
+        self.refresh()
 
     # -- 添える -------------------------------------------------------------
 
@@ -450,6 +472,15 @@ class LabView(tk.Frame):
             raise RuntimeError("手元の判定器を起こせませんでした")
         return Judge(judge.backend, passes=self._passes(), margin=self._margin(),
                      calibrate=self.calibrate.get())
+
+    def _running(self) -> str:
+        """いま動いている判定器のモデルのファイル名。動いていなければ空。"""
+        from r10.judge import shared_server
+
+        try:
+            return shared_server().using()
+        except Exception:  # noqa: BLE001 - 表示のためだけ
+            return ""
 
     def _passes(self) -> int:
         try:
