@@ -56,6 +56,7 @@ DUNNO = "分からない"
 UPPER = "ここではなく、もっと上の階層で間違えた"
 NOWHERE = "この木には無い。新しく作る"
 POINT = "カーソルで教える（丸の中で 3・2・1 と数えたら、その位置を撮ります）"
+SEEK = "r10 に探させる（画面を 4 つに割って判定器に選ばせ、見つけた場所を見せます）"
 GIVE_UP = "もういい。直さずに終わる"
 RERUN = "もう一度実行する"
 END = "ここで終わる"
@@ -366,9 +367,11 @@ def recover_press(resident, report: Report) -> Act:
             "押すべきところにマウスを置けるようにしてから「カーソルで教える」を"
             "押してください。先に声・画面・文字で補足してもかまいません。")
     heard: list[str] = []
+    draft = None
     while True:
+        offered = ([SEEK] if resident.can_seek else []) + [POINT, GIVE_UP]
         reply = resident.ask(f"「{step_name}」で押す場所が分かりませんでした。"
-                             "押すべきところを教えてください", [POINT, GIVE_UP],
+                             "押すべきところを教えてください", offered,
                              note=note + (f"\n受け取った補足: {'／'.join(heard)}"
                                           if heard else ""))
         if _stopped_reply(reply):
@@ -379,11 +382,19 @@ def recover_press(resident, report: Report) -> Act:
             errand.remember(_said(reply))
         if choice == GIVE_UP:
             return _close(resident, "押す場所は直さずに終えました", kind="note")
+        if choice == SEEK:
+            draft = resident.seek(seek_target(failure, heard))
+            if not resident.busy:
+                return Act("stop")
+            if draft is not None and getattr(draft, "steps", None):
+                break
+            note = ("r10 が探した場所は違ったようです。カーソルで教えるか、"
+                    "声や文字で補足してからもう一度探させてください。")
+            continue
         if choice == POINT:
             break
 
-    draft = None
-    for _ in range(POINT_TRIES):
+    for _ in range(POINT_TRIES if draft is None else 0):
         draft = resident.point(f"「{step_name}」で押すべきところ")
         if draft is not None and getattr(draft, "steps", None):
             break
@@ -428,6 +439,24 @@ def recover_press(resident, report: Report) -> Act:
         return Act("run", resident.workspace.program(Path(errand.ran)),
                    why="押す場所を直したので、もう一度")
     return _close(resident, "押す場所を直して終えました", kind="done")
+
+
+def seek_target(failure: dict[str, Any], heard: list[str]) -> str:
+    """判定器に探させるときの「押すべきもの」。
+
+    手順の言い方（say）と、押そうとしていた文字（click: の引数）と、人が
+    足した補足を並べる。文字が分かっていれば「」で囲む——絞った区画を
+    その文字で確かめられる（:func:`r10.judge.locate.snap`）。
+    """
+    bits: list[str] = []
+    argument = failure.get("argument")
+    if isinstance(argument, str) and argument.strip():
+        bits.append(f"「{argument.strip()}」")
+    say = str(failure.get("say") or "").strip()
+    if say:
+        bits.append(f"（{say}）")
+    bits += [h for h in heard if h]
+    return " ".join(bits) or "押すべきボタン"
 
 
 def patched(file: Path, index: int, verb: str, step: dict[str, Any], *,

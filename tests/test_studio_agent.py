@@ -472,3 +472,41 @@ def test_a_recording_fills_the_skeleton_it_was_made_for(studio, monkeypatch):
     assert waiting and waiting[-1].kind == "edit"
     assert waiting[-1].target == "elements/骨組み/element.yaml"
     assert "name: 骨組み" in waiting[-1].body and "click: 保存" in waiting[-1].body
+
+
+def test_the_lab_can_look_for_where_to_press(studio, monkeypatch):
+    """実験室の 3 つめの答え方: 画面を 4 つに割って場所を探す（D-059）。"""
+    import io
+
+    from PIL import Image
+
+    from r10.judge.locate import NAMES
+    from r10.studio import lab
+
+    class Right:
+        calibrate = False
+
+        def choose(self, question, choices, **_kw):
+            return SimpleNamespace(choice=NAMES[3], margin=5.0, scores={NAMES[3]: 5.0},
+                                   ask=False)
+
+    view = studio.views["lab"]
+    monkeypatch.setattr(view, "_judge", lambda: Right())
+    monkeypatch.setattr(lab.threading, "Thread", lambda target, args=(), daemon=None:
+                        SimpleNamespace(start=lambda: target(*args)))
+    monkeypatch.setattr(view, "after", lambda _ms, work=None: work() if work else None)
+    pictures: list = []
+    monkeypatch.setattr(view, "_show_picture", pictures.append)
+    buffer = io.BytesIO()
+    Image.new("RGB", (800, 600), "white").save(buffer, format="PNG")
+    view.png = buffer.getvalue()
+    view.how.set(lab.SPOT)
+    view._how_changed()
+    view.question.delete(0, "end")
+    view.question.insert(0, "右下の角")
+    view.ask()
+    shown = view.out.get("1.0", "end")
+    assert "1 段目 → 4（右下）" in shown and pictures
+    view.png = None
+    view.how.set(lab.CHOOSE)
+    view._how_changed()

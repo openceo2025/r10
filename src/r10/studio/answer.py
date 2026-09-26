@@ -267,3 +267,57 @@ class ApproveDialog(tk.Toplevel):
             self.destroy()
         finally:
             done(yes)
+
+
+class SpotCheck(tk.Toplevel):
+    """判定器が見つけた場所を絵で見せて、「ここですか」と聞く（D-059）。
+
+    絵には、選んだ区画を段ごとの色の枠で、押す点を赤い十字で描いてある。
+    閉じたら「違う」と同じ——**確かめていない場所は押さない**。
+    """
+
+    def __init__(self, app: Any, picture, text: str, *,
+                 on_done: Callable[[bool], None]):
+        super().__init__(app)
+        self.on_done = on_done
+        self._answered = False
+        self.title("r10 から質問: ここですか？")
+        self.configure(bg=BG)
+        self.transient(app)
+        self.protocol("WM_DELETE_WINDOW", lambda: self._finish(False))
+
+        from r10.studio.app import button
+
+        tk.Label(self, text="判定器が見つけた場所です。赤い十字のところを押します。",
+                 bg=BG, fg=INK, font=("Meiryo UI", 12), anchor="w").pack(
+            fill="x", padx=18, pady=(14, 4))
+        tk.Label(self, text=text, bg=BG, fg=SUB, font=UI_SMALL, anchor="w",
+                 justify="left", wraplength=860).pack(fill="x", padx=18)
+        self._photo = None
+        try:
+            from PIL import ImageTk
+
+            shown = picture.copy()
+            shown.thumbnail((900, 520))
+            self._photo = ImageTk.PhotoImage(shown)
+            tk.Label(self, image=self._photo, bg=BG).pack(padx=18, pady=8)
+        except Exception:  # noqa: BLE001 - 絵が出せなくても文で確かめられる
+            pass
+        row = tk.Frame(self, bg=BG)
+        row.pack(fill="x", padx=16, pady=(4, 14))
+        button(row, "ここを押す", lambda: self._finish(True), primary=True).pack(
+            side="right", padx=3)
+        tk.Button(row, text="違う", font=UI, bg=CARD, fg=BAD, bd=0, padx=14, pady=7,
+                  cursor="hand2", highlightthickness=1, highlightbackground=BAD,
+                  command=lambda: self._finish(False)).pack(side="right", padx=3)
+        come_forward(self)
+
+    def _finish(self, yes: bool) -> None:
+        if self._answered:
+            return
+        self._answered = True
+        done, self.on_done = self.on_done, lambda _y: None
+        try:
+            self.destroy()
+        finally:
+            done(yes)

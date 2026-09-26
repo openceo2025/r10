@@ -218,6 +218,7 @@ class Resident:
                  tell: Callable[[str], None] | None = None,
                  approve: Callable[[str, str], bool] | None = None,
                  point: Callable[[str], Any] | None = None,
+                 seek: Callable[[str], Any] | None = None,
                  confirm_runs: bool = True,
                  clock: Callable[[], datetime] = datetime.now):
         self.workspace = workspace
@@ -232,6 +233,8 @@ class Resident:
         self._tell = tell or (lambda _m: None)
         self._approve = approve
         self._point = point
+        # 判定器に場所を探させ、人に「ここですか」と確かめる（D-059）。
+        self._seek = seek
         # 走らせる前に、何を走らせるかを人に見せて承認をもらう（D-057）。
         self.confirm_runs = confirm_runs
         self.clock = clock
@@ -637,6 +640,16 @@ class Resident:
         if self._point is None:
             return None
         return self._point(why)
+
+    def seek(self, what: str):
+        """判定器に ``what`` の場所を探させる。人が「ここだ」と言えば Draft。"""
+        if self._seek is None:
+            return None
+        return self._seek(what)
+
+    @property
+    def can_seek(self) -> bool:
+        return self._seek is not None
 
     def voices(self, reply=None) -> list[bytes]:
         """判定器に渡す声。依頼が声なら依頼の声、返事が声なら返事の声も。"""

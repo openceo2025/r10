@@ -32,7 +32,7 @@ from r10.variables import Context, VariableError, expand, expand_deep
 VERBS = (
     "launch", "window", "click", "click_near", "click_cell", "type", "paste",
     "key", "wait", "wait_gone", "scroll", "scroll_until", "read", "verify",
-    "confirm", "sleep", "uses", "image", "judge",
+    "confirm", "sleep", "uses", "image", "judge", "point",
 )
 MODIFIERS = (
     "say", "timeout", "retry", "optional", "in_section", "until",
@@ -59,6 +59,8 @@ TABLE_KEYS = ("rows", "in_table", "columns", "where", "expect", "in_section", "u
 JUDGE_KEYS = ("question", "choices", "rows", "in_section", "until", "look",
               "ask", "margin")
 ROWS_KEYS = ("in_table", "columns", "where", "in_section", "until")
+# `point` は**判定器に場所を探させて押す**（画面を 4 分割して選ばせる、D-059）。
+POINT_KEYS = ("what", "in_section", "unsure")
 # 人が確かめられる数に抑える。これを超える表は where で絞ってもらう。
 MAX_MARKS = 20
 DEFAULT_TIMEOUT = 10.0
@@ -557,6 +559,18 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
                     where))
             else:
                 _check_part(name, where, out, folder)
+        elif step.verb == "point":
+            spec = step.argument
+            if isinstance(spec, dict):
+                unknown = set(spec) - set(POINT_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"point の不明なキー: {', '.join(sorted(unknown))}", where))
+                spec = spec.get("what")
+            if not isinstance(spec, str) or not spec.strip():
+                out.append(Diagnostic(
+                    "error", 'point は押すものの説明です（例: point: "青い『送信』ボタン"）',
+                    where))
         elif step.verb == "judge":
             if not isinstance(step.argument, dict) or not step.argument:
                 out.append(Diagnostic(
@@ -1106,6 +1120,47 @@ class Runner:
         self.hands.click(x, y)
         self.eyes.blink()
         return f"「{box.text}」 ({x}, {y})"
+
+    def _do_point(self, step: Step) -> str:
+        """``point: "説明"`` — 判定器に場所を探させて押す（D-059）。
+
+        画面を 4 つに割って「どれにあるか」を選ばせ、選ばれた区画をまた割る。
+        絞れたら、その区画の中を OCR で読んで**書いてある文字で確かめる**。
+        文字で確かめられず、途中で迷ってもいたなら押さない——当てずっぽうの
+        場所を押すくらいなら止まるほうがいい（``unsure: click`` で押させられる）。
+
+        文字で指せるものは ``click:`` のほうが速くて確か。これは、文字の無い
+        アイコンや「左の一覧のいちばん上」のように、言葉でしか言えない場所の
+        ための道。
+        """
+        from r10.judge.locate import locate, snap
+
+        spec = expand_deep(step.argument, self.ctx)
+        what = str(spec.get("what") if isinstance(spec, dict) else spec).strip()
+        unsure = str(spec.get("unsure", "stop")) if isinstance(spec, dict) else "stop"
+        if self.judge is None:
+            if self.dry:
+                return f"（判定器が無いので未解決: {what}）"
+            raise StepFailure(self._no_judge(step), reason="no_judge")
+        frame = self._frame(step)
+        if frame.image is None:
+            raise StepFailure(f"✗ {step.label}: 画面を撮れませんでした", reason="not_found")
+        found = locate(self.judge, frame.image, what, origin=frame.origin,
+                       context=self._situation(step, "point"))
+        found = snap(found, frame.image, what, self.eyes.ocr, origin=frame.origin)
+        self.log(f"point  {step.label}: {found.describe()}")
+        if found.point is None or (not found.sure and unsure != "click"):
+            raise StepFailure(
+                f"✗ {step.label}: 「{what}」の場所を決められませんでした\n"
+                f"  {found.describe()}\n"
+                "  対処: 押すものの文字を「」で書く（例: 「送信」ボタン）か、"
+                "image: で絵を撮ってください", reason="not_found")
+        x, y = found.point
+        if self.dry:
+            return f"解決: 「{what}」 ({x}, {y})"
+        self.hands.click(x, y)
+        self.eyes.blink()
+        return f"「{what}」 ({x}, {y}){'　文字で確認' if found.snapped else ''}"
 
     def _do_image(self, step: Step) -> str:
         """``image: "名前"`` — 切り抜いた絵を画面から探して、その中心を押す。
@@ -1840,6 +1895,8 @@ class Runner:
         # resolved — that is the whole point of --dry — but nothing is pressed.
         if verb == "click":
             return Status.OK, self._do_click(step)
+        if verb == "point":
+            return Status.OK, self._do_point(step)
         if verb == "click_near":
             return Status.OK, self._do_click_near(step)
         if verb == "click_cell":

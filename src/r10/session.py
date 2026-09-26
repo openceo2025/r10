@@ -106,7 +106,7 @@ class Journal:
 
 def _marked(scenario) -> bool:
     """この実行要素に、判断の印（``judge:``）が付いているか。"""
-    return any(step.verb == "judge" for step in flatten(scenario))
+    return any(step.verb in ("judge", "point") for step in flatten(scenario))
 
 
 def _safe(text: str) -> str:

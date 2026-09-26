@@ -53,6 +53,8 @@ VOICE_TALK = "質問は音声で話されています。音声をよく聞いて
 # Jev と同じ使い方）。**文章で**は普通の LLM として書かせる。同じモデルが
 # 選ぶときと書くときで何を考えているかを見比べるための道（利用者の要望）。
 CHOOSE, TALK = "選ばせる（選択肢ごとの確率）", "文章で答えてもらう（普通の使い方）"
+# 画面を 4 つに割って「どれにあるか」を選ばせ、繰り返す（D-059）。
+SPOT = "画面のどこを押すか探す（4 分割を繰り返す）"
 TALK_LIMIT = 400
 
 
@@ -141,7 +143,7 @@ class LabView(tk.Frame):
         # 答え方
         self._label(body, "答え方")
         self.how = tk.StringVar(value=CHOOSE)
-        for name in (CHOOSE, TALK):
+        for name in (CHOOSE, TALK, SPOT):
             tk.Radiobutton(body, text=name, variable=self.how, value=name,
                            bg=BG, fg=INK, font=UI_SMALL, anchor="w",
                            activebackground=BG, selectcolor=CARD,
@@ -204,14 +206,17 @@ class LabView(tk.Frame):
                self.check_senses).pack(side="left", padx=6)
 
     def _how_changed(self) -> None:
-        talking = self.how.get() == TALK
+        how = self.how.get()
         self.choices_label.config(
-            text=("選択肢（省いてよい。書けば文の中で見せます）" if talking else
-                  f"選択肢（1 行に 1 つ・{MAX_CHOICES} 個まで）"))
-        self.how_note.config(text=(
-            "モデルに自由に書かせます。点数は出ません。Jev は書けないので使えません。"
-            if talking else
-            "記号 1 文字の確率を比べて選ばせます（r10 の判定器と同じ）。"))
+            text={TALK: "選択肢（省いてよい。書けば文の中で見せます）",
+                  SPOT: "選択肢（使いません）"}.get(
+                how, f"選択肢（1 行に 1 つ・{MAX_CHOICES} 個まで）"))
+        self.how_note.config(text={
+            TALK: "モデルに自由に書かせます。点数は出ません。Jev は書けないので使えません。",
+            SPOT: "質問の欄に「押すもの」を書きます（例:「保存」ボタン、左上の黄色い"
+                  "アイコン）。添えた画像が無ければ、いまの画面を撮って探します。"
+                  "文字は「」で囲むと、絞った場所をその文字で確かめます。",
+        }.get(how, "記号 1 文字の確率を比べて選ばせます（r10 の判定器と同じ）。"))
 
     def _label(self, parent, text: str) -> None:
         tk.Label(parent, text=text, bg=BG, fg=INK, font=UI_SMALL,
@@ -498,6 +503,9 @@ class LabView(tk.Frame):
         question = self.question.get().strip()
         options = [line.strip() for line in
                    self.choices.get("1.0", "end").splitlines() if line.strip()]
+        if self.how.get() == SPOT:
+            self._spot(question)
+            return
         if self.how.get() == TALK:
             self._talk(question, options)
             return
@@ -524,6 +532,80 @@ class LabView(tk.Frame):
                          args=(question, options,
                                self.state.get("1.0", "end").strip()),
                          daemon=True).start()
+
+    def _spot(self, target: str) -> None:
+        """押すものを探させる。画像が無ければ、いまの画面を撮る。"""
+        if self.who.get() == JEV:
+            messagebox.showinfo("Jev は画像を見られません",
+                                "場所を探すには目が要ります。相手を手元の SLM に"
+                                "してください。", parent=self)
+            return
+        if not target:
+            messagebox.showinfo("押すものがありません",
+                                "質問の欄に、押すものを書いてください"
+                                "（例:「保存」ボタン）", parent=self)
+            return
+        if self.busy:
+            return
+        self.busy = True
+        self.write("探しています…（1 段 0.3〜0.5 秒、5〜6 段）")
+        threading.Thread(target=self._spot_worker, args=(target,), daemon=True).start()
+
+    def _spot_worker(self, target: str) -> None:
+        import io
+        import time
+
+        from PIL import Image
+
+        from r10.judge.locate import NAMES, draw_path, locate, snap
+
+        try:
+            judge = self._judge()
+            if self.png:
+                image, origin = Image.open(io.BytesIO(self.png)).convert("RGB"), (0, 0)
+            else:
+                frame = self.app._on_main(self.app._grab_frame)
+                image, origin = frame.image, frame.origin
+            started = time.monotonic()
+            found = locate(judge, image, target, origin=origin)
+            searched = int((time.monotonic() - started) * 1000)
+            try:
+                from r10 import ocr as ocr_module
+
+                engine = ocr_module.select("windows")
+            except Exception:  # noqa: BLE001 - OCR が無ければ判定器だけ
+                engine = None
+            found = snap(found, image, target, engine, origin=origin)
+            picture = draw_path(image, found, origin)
+        except Exception as exc:
+            text = f"{type(exc).__name__}: {exc}"
+            self.after(0, lambda: self._done(text))
+            return
+        lines = [f"押すもの: {target}", "", found.describe(), "",
+                 f"判定器 {searched} ms　{len(found.steps)} 段"
+                 + ("　（OCR で文字を確かめました）" if found.snapped else ""), "",
+                 "段ごとの点数（大きいほうが選ばれる）:"]
+        for depth, step in enumerate(found.steps, start=1):
+            chose = NAMES[step.chose] if step.chose >= 0 else "どこにも無い"
+            lines.append(f"  {depth} 段目 → {chose}　差 {step.margin:.2f}　"
+                         f"区画 {step.region.w}×{step.region.h}px")
+            for name, value in sorted(step.scores.items(), key=lambda kv: -kv[1])[:4]:
+                lines.append(f"      {value:+7.2f}  {name}")
+        text = "\n".join(lines)
+        self.after(0, lambda: (self._done(text), self._show_picture(picture)))
+
+    def _show_picture(self, picture) -> None:
+        """探した道筋の絵を別の窓で見せる。"""
+        try:
+            from PIL import ImageTk
+        except Exception:  # noqa: BLE001
+            return
+        window = tk.Toplevel(self)
+        window.title("探した場所")
+        shown = picture.copy()
+        shown.thumbnail((1100, 700))
+        window._photo = ImageTk.PhotoImage(shown)  # 窓が生きている間だけ持つ
+        tk.Label(window, image=window._photo).pack()
 
     def _talk(self, question: str, options: list[str]) -> None:
         """文章で答えさせる。選択肢は無くてよい。"""

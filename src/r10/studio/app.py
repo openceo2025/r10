@@ -1859,7 +1859,7 @@ class Studio(tk.Tk):
             self.workspace, trail=self.trail, log=lambda _m: None,
             look=self.look, ask=self.ask_human, show=self.show_errand,
             tell=self.tell_human, approve=self.approve_human,
-            point=self.point_human)
+            point=self.point_human, seek=self.seek_spot)
         self.overlay.set_mode(IDLE)
         self.overlay.show()
         self.trail.add("start", "管理画面を開きました")
@@ -2102,6 +2102,61 @@ class Studio(tk.Tk):
                                                          parent=self))
             return None
         recorder.add(Moment("click", time.time(), at[0], at[1], frame=frame))
+        return recorder.draft()
+
+    def seek_spot(self, what: str):
+        """判定器に ``what`` の場所を探させ、絵で見せて「ここですか」と聞く。
+
+        画面を 4 つに割って選ばせ、絞った区画の中の文字で確かめる
+        （:mod:`r10.judge.locate`）。人が「ここを押す」と言えば、その点を記録
+        の名前づけ（文字なら click:、無ければ絵で image:）に渡す。
+        """
+        from r10.agent.record import Moment, Recorder
+        from r10.judge.locate import available, draw_path, locate, snap
+        from r10.screen import Eyes
+        from r10.studio.answer import SpotCheck
+
+        judge = self._on_main(self.judging)
+        if judge is None:
+            return None
+        usable, why = available(judge)
+        if not usable:
+            self.tell_human(why)
+            return None
+        frame = self._on_main(self._grab_frame)
+        if frame is None or frame.image is None:
+            return None
+        try:
+            from r10 import ocr as ocr_module
+
+            try:
+                engine = ocr_module.select("windows")
+            except ocr_module.OcrUnavailable:
+                engine = ocr_module.select(None)
+        except Exception:  # noqa: BLE001 - OCR が無くても判定器だけで探せる
+            engine = None
+        found = locate(judge, frame.image, what, origin=frame.origin)
+        found = snap(found, frame.image, what, engine, origin=frame.origin)
+        self.trail.add("note", f"場所を探しました: {what} → {found.describe()}")
+        if found.point is None:
+            self.tell_human(f"見つけられませんでした。\n{found.describe()}")
+            return None
+        picture = draw_path(frame.image, found, frame.origin)
+
+        def ask() -> bool:
+            box: dict[str, bool] = {}
+            dialog = SpotCheck(self, picture, found.describe(),
+                               on_done=lambda yes: box.setdefault("yes", yes))
+            self.wait_window(dialog)
+            return bool(box.get("yes"))
+
+        if not self._on_main(lambda: self._in_front(ask)):
+            return None
+        x, y = found.point
+        recorder = Recorder(Eyes(engine)) if engine is not None else None
+        if recorder is None:
+            return None
+        recorder.add(Moment("click", time.time(), x, y, frame=frame))
         return recorder.draft()
 
     def _talk_back_mode(self) -> str:
