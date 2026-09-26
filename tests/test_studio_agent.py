@@ -554,3 +554,21 @@ def test_the_schedule_waits_while_an_errand_or_a_recording_is_open(studio, monke
     studio._watcher = None
     studio.check_schedule(datetime(2026, 9, 28, 9, 0))
     assert started == [["日次処理"]]
+
+
+def test_closing_while_running_asks_and_stops_the_run(tmp_path_factory, monkeypatch):
+    """閉じる手当て: 走っているなら聞いてから止める（D-060）。"""
+    import r10.studio.app as app_module
+    from r10.studio.app import Studio
+
+    app = Studio(seeded(tmp_path_factory.mktemp("closing")))
+    app.withdraw()
+    aborted: list = []
+    app.session = object()
+    app.control = SimpleNamespace(abort=lambda: aborted.append(1))
+    monkeypatch.setattr(app_module.messagebox, "askokcancel", lambda *_a, **_k: False)
+    app.close()  # 「やめる」なら閉じない
+    assert app.winfo_exists() and aborted == []
+    monkeypatch.setattr(app_module.messagebox, "askokcancel", lambda *_a, **_k: True)
+    app.close()
+    assert aborted == [1]

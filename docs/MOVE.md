@@ -66,7 +66,7 @@ python -m r10.cli doctor
 ウィンドウ。緑になっていないところだけ直せばいい。
 
 ```bash
-python -m pytest -q     # 576 passed（OCR も画面も無くて通る）
+python -m pytest -q     # 681 passed（OCR も画面も無くて通る）
 python studio.py        # 管理画面
 ```
 

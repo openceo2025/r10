@@ -1420,6 +1420,7 @@ class Studio(tk.Tk):
         self.title("r10")
         self.geometry("1240x820")
         self.configure(bg=BG)
+        self.protocol("WM_DELETE_WINDOW", self.close)
 
         # 常駐の持ちもの。パンくずは 1 日 1 本、判定器は要るまで作らない。
         self.trail = Trail(self.workspace.root)
@@ -1432,7 +1433,8 @@ class Studio(tk.Tk):
         self._talk_started = 0.0
         self._watcher: Any = None
         self._recorder: Any = None
-        self._recording: tuple[str, str] = ("", "")
+        # 録っているもの: (名前, 頼まれたこと, 埋める骨組みのフォルダ か None)
+        self._recording: tuple[str, str, Path | None] = ("", "", None)
         self._talk_back = ""  # 話し終わったら戻る顔
         self._band_out = False  # 帯を出しているか
         self._shown_png: bytes | None = None  # 📷 で見せてもらった画面
@@ -1579,6 +1581,40 @@ class Studio(tk.Tk):
             f"{kind.__name__}: {value}\n\n"
             "詳しい内容はコンソールに出ています。",
             parent=self)
+
+    def close(self) -> None:
+        """管理画面を閉じる。**走っているものは止めてから。**
+
+        閉じる手当てが無かったころは、実行の途中で閉じると、画面を押している
+        途中のまま Python ごと終わり、録画やマイクも開いたまま捨てられた。
+        走っているなら聞いてから止める。llama-server は残す——次に開いたとき
+        10 秒待たずに済み、違うモデルなら開いたときに立て直す（D-054）。
+        """
+        if self.session is not None:
+            if not messagebox.askokcancel(
+                    "実行中です",
+                    "プログラムが実行中です。止めて閉じますか？\n"
+                    "（画面はその場で止まります）", parent=self):
+                return
+            if self.control is not None:
+                self.control.abort()
+        if self._watcher is not None:
+            try:
+                self._watcher.stop()
+            except Exception:  # noqa: BLE001 - 閉じるのを止めない
+                pass
+            self._watcher = None
+        if self.mic is not None and getattr(self.mic, "recording", False):
+            try:
+                self.mic.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if self.resident is not None and self.resident.busy:
+            self.resident.stop()
+        try:
+            self.overlay.hide()
+        finally:
+            self.destroy()
 
     # -- タブ ---------------------------------------------------------------
 
