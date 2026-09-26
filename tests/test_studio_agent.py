@@ -438,3 +438,37 @@ def test_the_band_and_the_tree_show_what_will_run(studio):
     assert "実行するもの: 勤怠管理 / 日次処理" in studio.band_where.cget("text")
     assert studio.views["work"].programs.selected_path() == daily
     studio.show_errand(None)
+
+
+def test_the_circle_goes_back_to_blue_when_the_errand_ends(studio):
+    """問いのたびに琥珀にして、依頼が閉じても戻さなかった（D-058）。"""
+    from r10.studio.overlay import IDLE, WAITING
+
+    studio.start_resident()
+    studio.resident.begin(said="何か")
+    studio.overlay.set_mode(WAITING)
+    studio.resident.finish("失敗して終わった", kind="failed")
+    studio.update()
+    assert studio.overlay.mode == IDLE
+
+
+def test_a_recording_fills_the_skeleton_it_was_made_for(studio, monkeypatch):
+    """作成モードで作った骨組みは、録ったもので**埋める**（「すでにあります」にしない）。"""
+    from r10.agent.proposals import Book
+    from r10.agent.record import Draft
+
+    folder = studio.workspace.elements_root / "骨組み"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "element.yaml").write_text(
+        "name: 骨組み\ntitle: 骨組み\nsteps:\n  - say: まだ\n    confirm: まだ\n",
+        encoding="utf-8")
+    studio._watcher = SimpleNamespace(stop=lambda: None)
+    studio._recorder = SimpleNamespace(draft=lambda: Draft(
+        steps=[{"say": "「保存」を押す", "click": "保存"}]))
+    studio._recording = ("骨組み", "保存して", folder)
+    monkeypatch.setattr(studio, "select_tab", lambda _key: None)
+    studio.stop_recording()
+    waiting = [p for p in Book(studio.workspace.root).pending() if "骨組み" in p.target]
+    assert waiting and waiting[-1].kind == "edit"
+    assert waiting[-1].target == "elements/骨組み/element.yaml"
+    assert "name: 骨組み" in waiting[-1].body and "click: 保存" in waiting[-1].body

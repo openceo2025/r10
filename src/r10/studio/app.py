@@ -1829,6 +1829,7 @@ class Studio(tk.Tk):
                 pass
             if was_mode is not None:
                 self.overlay.set_mode(was_mode)
+            self._idle_if_free()  # 問いの間に依頼が閉じていたら、待機に戻す
             if was_hidden and self.control is not None:
                 self.iconify()
 
@@ -1930,6 +1931,7 @@ class Studio(tk.Tk):
             if self._band_out:
                 self.band.pack_forget()
                 self._band_out = False
+            self._idle_if_free()
             return
         where = self.resident.where() if self.resident else ""
         self.band_said.config(text=f"依頼: {errand.said}")
@@ -1949,6 +1951,19 @@ class Studio(tk.Tk):
             # たびに引っ込めるので、出ているかは自分で覚えておく。
             self.band.pack(fill="x", side="top", before=self.body)
             self._band_out = True
+
+    def _idle_if_free(self) -> None:
+        """依頼も実行も録画も無いなら、丸を待機（青）に戻す。
+
+        丸の色は依頼の生き死にと結びついていなかった。問いを出すたびに
+        「回答待ち（琥珀）」にし、依頼が閉じても誰も戻さなかったので、実行が
+        失敗して依頼が終わったあとも琥珀のままだった（利用者の報告、D-058）。
+        """
+        from r10.studio.overlay import IDLE
+
+        if self.session is None and self._watcher is None and not (
+                self.resident is not None and self.resident.busy):
+            self.overlay.set_mode(IDLE)
 
     def _under_programs(self, folder: Path) -> str:
         try:
@@ -2306,7 +2321,8 @@ class Studio(tk.Tk):
             self._open_for_chatgpt(Path(act.program), act.why)
             return
         if act.kind == "record":
-            self.start_recording(str(act.program), act.why)
+            folder = Path(act.program)
+            self.start_recording(folder.name, act.why, folder=folder)
             return
         if act.kind in ("stop", "done"):
             self._refresh_today()
@@ -2372,7 +2388,8 @@ class Studio(tk.Tk):
 
         MakeDialog(self)
 
-    def start_recording(self, name: str, want: str = "") -> None:
+    def start_recording(self, name: str, want: str = "", *,
+                        folder: Path | None = None) -> None:
         """人の操作を見て、手順にする。丸を押すと録り終わる。
 
         管理画面は引っ込める。**録りたいのは業務の画面であって、r10 の画面
@@ -2400,11 +2417,14 @@ class Studio(tk.Tk):
             messagebox.showwarning("OCR がありません", str(exc), parent=self)
             return
 
-        self._recorder = Recorder(eyes)
-        self._recording = (name, want)
+        self._recorder = Recorder(eyes, own_window=_own_window,
+                                  own_point=self.overlay.contains)
+        # folder が渡されたら、そこにある骨組み（作成モードで承認済み）を
+        # 録ったもので**埋める**。無ければ elements/名前 に新しく作る。
+        self._recording = (name, want, folder)
         self._watcher = Watcher(self._recorder.add, capture=capture)
         title = _front_title()
-        if title:
+        if title and not _own_window(title):
             from r10.agent.record import Moment
 
             self._recorder.add(Moment("window", 0.0, text=title))
@@ -2430,7 +2450,7 @@ class Studio(tk.Tk):
         self.deiconify()
         self.lift()
 
-        name, want = self._recording
+        name, want, target = self._recording
         draft = self._recorder.draft()
         self._recorder = None
         if not draft.steps:
@@ -2443,12 +2463,28 @@ class Studio(tk.Tk):
 
         # 絵は先に置く。提案の中身（YAML）はその絵を名前で指すので、承認
         # したときに揃っていないと走らない。
-        folder = self.workspace.elements_root / name
+        folder = Path(target) if target else self.workspace.elements_root / name
         draft.save(folder)
-        body = draft.yaml(f"録画.{name}", name)
-        _propose(self, name, want or name, body,
-                 f"記録　{len(draft.steps)} 手" +
-                 (f"　絵 {len(draft.pictures)} 枚" if draft.pictures else ""))
+        how = (f"記録　{len(draft.steps)} 手" +
+               (f"　絵 {len(draft.pictures)} 枚" if draft.pictures else ""))
+        if (folder / ELEMENT_FILE).exists():
+            # 作成モードで作った骨組みを**埋める**。新しく作る提案にすると
+            # 「すでにあります」で入らなかった（利用者の報告、D-058）。
+            from r10.agent.proposals import Book, Proposal
+
+            address = ".".join(folder.relative_to(self.workspace.elements_root).parts)
+            shown = str(folder.relative_to(self.workspace.root)).replace("\\", "/")
+            Book(self.workspace.root).propose(
+                Proposal("edit", f"{shown}/{ELEMENT_FILE}", f"{name}（{how}）",
+                         why=f"「{want or name}」のために録りました。骨組みを、録った"
+                             "手順で置き換えます。承認すると木に入ります。",
+                         body=draft.yaml(address, name)),
+                trail=self.trail)
+            self.select_tab("today")
+            self.refresh_all()
+        else:
+            body = draft.yaml(f"録画.{name}", name)
+            _propose(self, name, want or name, body, how)
         self.trail.add("note",
                        f"{name} を {len(draft.steps)} 手で録りました"
                        + (f"（{draft.unnamed} か所は名前を付けられませんでした）"
@@ -2517,6 +2553,13 @@ class Studio(tk.Tk):
         if self.control is not None:
             self.control.abort()
         self.overlay.set_paused(False)
+
+
+def _own_window(title: str) -> bool:
+    """r10 自身の窓か。管理画面・問いの窓・承認の窓・エディタ。"""
+    text = (title or "").strip()
+    return (text == "r10" or text.startswith(("r10 ", "承認:", "新しいスキルを作る"))
+            or text in ("実行結果", "一時停止中"))
 
 
 def _cursor() -> tuple[int, int] | None:

@@ -24,6 +24,9 @@ from typing import Any
 
 from r10.agent.resident import Act, _anything, _said, _shown
 
+# ⓪ 何を作るか
+FOLDER_ONLY = "フォルダ（業務やアプリのまとまり）を作るだけ"
+AUTOMATION = "自動化（プロジェクトとスキル）を作る"
 # ① 探す
 NO_SKILL = "使えるスキルは無い。新しく作る"
 SKILL_BACK = "ここには無さそう。ひとつ上に戻る"
@@ -51,7 +54,11 @@ NAME_LIMIT = 20
 
 NAME_PROMPT = """{request}
 
-この依頼を自動化する{what}に、短い日本語の名前を 1 つ付けてください。
+この依頼のために作る{what}に、短い名前を 1 つ付けてください。
+依頼の**中身**（どのアプリか、何の業務か）から名前を付けます。
+「A はあるけど B を作って」「B を作って」のように、**作ってほしいもの**の名前が
+言われていれば、それ（B）をそのまま使います。例に出ただけのもの（A）は使いません。
+「音声」「声」「依頼」「自動化」という言葉は名前に入れないでください。
 条件: {limit} 文字以内。フォルダ名になるので記号（\\ / : * ? " < > | .）を使わない。
 名前だけを書く。前置きを書かない。"""
 
@@ -95,6 +102,12 @@ def create(resident) -> Act:
     plan = Plan()
     resident.trail.add("note", "作成モードに入りました")
 
+    what = kind(resident)
+    if what is STOPPED:
+        return _stop(resident)
+    if what == FOLDER_ONLY:
+        return folder_only(resident)
+
     found = find_skill(resident)
     if found is STOPPED:
         return _stop(resident)
@@ -125,6 +138,59 @@ def create(resident) -> Act:
             plan.body = _draft(resident, plan)
 
     return build(resident, plan)
+
+
+def kind(resident):
+    """何を作るか。**フォルダだけ**か、プロジェクトとスキルか。
+
+    「コーデックスってあるけど、クロードを作って」はフォルダ（まとまり）を
+    1 つ作ってほしいという依頼だった。作成モードがプロジェクトとスキルしか
+    作れず、関係のない自動化の骨組みが 3 つできた（利用者の報告、D-058）。
+    判定器がすすめ、人が決める。
+    """
+    choices = [AUTOMATION, FOLDER_ONLY]
+    recommended = None
+    if resident.judge is not None:
+        decision = resident.judge.choose(
+            f"{resident.request_line()}\n利用者は、何を新しく作ってほしいと言って"
+            "いますか。", choices, context=resident.context(),
+            audio=resident.voices(), kind="作成: 何を作るか", allow_ask=False)
+        if decision.margin >= PLACE_MARGIN:
+            recommended = decision.choice
+    ordered = ([recommended] if recommended else []) + [c for c in choices if c != recommended]
+    reply = resident.ask(
+        "何を作りますか？", ordered,
+        note=(f"おすすめ: {recommended}（いちばん上）。" if recommended else "")
+        + "決めるのはあなたです。")
+    if _stopped(reply):
+        return STOPPED
+    choice = getattr(reply, "choice", "")
+    return choice if choice in choices else AUTOMATION
+
+
+def folder_only(resident) -> Act:
+    """フォルダを 1 つ作るだけ。置く場所 → 名前 → 承認 → 終わり。"""
+    root = Path(resident.workspace.programs_root)
+    groups = [root] + _groups(root)
+    labels = [_where(root, folder) for folder in groups]
+    reply = resident.ask("どこの下に作りますか？", labels,
+                         note="いちばん上なら「（いちばん上）」です。")
+    if _stopped(reply):
+        return _stop(resident)
+    choice = getattr(reply, "choice", "")
+    parent = groups[labels.index(choice)] if choice in labels else root
+    folder_name = name(resident, "フォルダ（業務やアプリのまとまり）")
+    if not folder_name:
+        return _stop(resident)
+    folder = _free(parent / folder_name)
+    shown = _shown(Path(resident.workspace.root), folder)
+    if not resident.approve("フォルダを作る",
+                            f"{shown} を作ります。中はまだ空です。"):
+        return _declined(resident, "フォルダ")
+    folder.mkdir(parents=True, exist_ok=True)
+    resident.trail.add("approve", f"フォルダ {shown} を作りました")
+    resident.workspace.reload()
+    return _close(resident, f"フォルダを作りました: {shown}")
 
 
 class _Stopped:
@@ -321,12 +387,42 @@ def name(resident, what: str, *, default: str = "") -> str:
             resident.log(f"judge  名前の案を出せませんでした: {exc}")
     suggestion = suggestion or "新しいもの"
     reply = resident.ask(f"{what}の名前はこれでよいですか？", [suggestion],
-                         note="違う名前にするなら、下の欄に書いて「送る」を"
-                              "押してください。フォルダ名になります。")
+                         note="違う名前にするなら、下の欄に書くか、押しながら"
+                              "話して「送る」を押してください。フォルダ名になります。")
     if _stopped(reply):
         return ""
+    if getattr(reply, "choice", "") == suggestion:
+        return suggestion
     typed = _clean(getattr(reply, "text", "") or "")
-    return typed or suggestion
+    if typed:
+        return typed
+    # **声で答えられたら、その声が名前。** 声を捨てて案のほうを使っていた
+    # ため、話した名前がどれも無視された（利用者の報告、D-058）。
+    spoken = _clean(_heard(resident, getattr(reply, "wav", None)))
+    if spoken:
+        confirm = resident.ask(f"「{spoken}」と聞こえました。この名前でよいですか？",
+                               [spoken, suggestion],
+                               note="違えば、下の欄に書いて「送る」を押してください。")
+        if _stopped(confirm):
+            return ""
+        if getattr(confirm, "choice", "") in (spoken, suggestion):
+            return confirm.choice
+        return _clean(getattr(confirm, "text", "") or "") or spoken
+    return suggestion
+
+
+def _heard(resident, wav) -> str:
+    """声を文字に起こす。**名前は文字にしないと付けられない**ので、ここだけは
+    起こした文字を使い、人に「こう聞こえた」と確かめてもらう。"""
+    if not wav or resident.judge is None:
+        return ""
+    from r10.judge.hearing import transcribe
+
+    try:
+        return transcribe(resident.judge, wav)
+    except Exception as exc:  # noqa: BLE001 - 起こせなければ案を使う
+        resident.log(f"judge  名前を聞き取れませんでした: {exc}")
+        return ""
 
 
 def _clean(text: str) -> str:
@@ -477,7 +573,7 @@ def _make_skill(resident, plan: Plan) -> Act | None:
     if plan.route == RECORD:
         request = _request(resident)
         resident.finish(f"{shown} の骨組みを作りました。続きはやってみせて", kind="note")
-        return Act("record", plan.skill_name, why=request)
+        return Act("record", plan.skill, why=request)
     return None
 
 

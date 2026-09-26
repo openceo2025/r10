@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from r10.agent import creation
-from r10.agent.creation import (CHATGPT, DONT_USE, FINISH, LOCAL, NEW_FOLDER,
+from r10.agent.creation import (AUTOMATION, CHATGPT, FOLDER_ONLY, DONT_USE, FINISH, LOCAL, NEW_FOLDER,
                                 NO_SKILL, RECORD, TRY, USE, project_body, skeleton)
 from r10.agent.resident import Resident
 from r10.agent.trail import Trail
@@ -66,7 +66,7 @@ def resident(tmp_path: Path, human: Human, *, answers=None, words=(), said="勤�
 
 def test_an_existing_skill_is_offered_before_making_one(tmp_path: Path):
     """**作らずに済むなら作らない。** まず elements を歩く。"""
-    human = Human([Reply(choice=USE), pick("勤怠管理"), Reply(text="Socia 締め"),
+    human = Human([Reply(choice=AUTOMATION), Reply(choice=USE), pick("勤怠管理"), Reply(text="Socia 締め"),
                    Reply(choice=FINISH)])
     agent = resident(tmp_path, human, answers={"socia": 5.0, "ログイン": 5.0})
     # 判定器: socia に降り、ログインを選ぶ（名前の案は words が空なので既定）
@@ -85,6 +85,7 @@ def test_an_existing_skill_is_offered_before_making_one(tmp_path: Path):
 def test_three_approvals_folder_project_skill(tmp_path: Path):
     """**1 操作 1 承認。** フォルダ → プロジェクト → スキル で 3 回。"""
     human = Human([
+        Reply(choice=AUTOMATION),
         Reply(choice=NO_SKILL),                  # ① 迷ったら人に: 使えるスキルは無い
         Reply(choice=NEW_FOLDER, text="経理"),   # ② 新しいフォルダ（名前は欄に）
         Reply(text="経費精算"),                  # ③ プロジェクトの名前
@@ -106,7 +107,7 @@ def test_three_approvals_folder_project_skill(tmp_path: Path):
 
 
 def test_nothing_is_made_past_a_declined_approval(tmp_path: Path):
-    human = Human([Reply(choice=NO_SKILL), pick("勤怠管理"), Reply(text="締め"),
+    human = Human([Reply(choice=AUTOMATION), Reply(choice=NO_SKILL), pick("勤怠管理"), Reply(text="締め"),
                    Reply(text="締め")],
                   approve=lambda title: title != "プロジェクトを作る")
     agent = resident(tmp_path, human, answers={LOCAL: 5.0})
@@ -119,7 +120,7 @@ def test_nothing_is_made_past_a_declined_approval(tmp_path: Path):
 
 def test_chatgpt_gets_the_persons_request_in_the_prompt(tmp_path: Path):
     """ChatGPT に渡す文には、**人が入れた自動化要望**を入れる（利用者の指示）。"""
-    human = Human([Reply(choice=NO_SKILL), pick("勤怠管理"), Reply(text="日報"),
+    human = Human([Reply(choice=AUTOMATION), Reply(choice=NO_SKILL), pick("勤怠管理"), Reply(text="日報"),
                    Reply(text="日報を書く")])
     agent = resident(tmp_path, human, answers={CHATGPT: 5.0}, said="毎日の日報を書いて送る")
     act = creation.create(agent)
@@ -132,16 +133,17 @@ def test_chatgpt_gets_the_persons_request_in_the_prompt(tmp_path: Path):
 
 
 def test_the_person_decides_when_the_judge_leaves_it_to_them(tmp_path: Path):
-    human = Human([Reply(choice=NO_SKILL), pick("勤怠管理"), Reply(text="締め"),
+    human = Human([Reply(choice=AUTOMATION), Reply(choice=NO_SKILL), pick("勤怠管理"), Reply(text="締め"),
                    Reply(text="締め入力"), Reply(choice=RECORD)])
     agent = resident(tmp_path, human, answers={creation.HUMAN: 5.0})
     act = creation.create(agent)
-    assert act.kind == "record" and act.program == "締め入力"
+    assert act.kind == "record"
+    assert Path(act.program) == tmp_path / "elements" / "締め入力"  # 骨組みを埋める
     assert human.asked[-1][1] == [RECORD, CHATGPT, LOCAL]
 
 
 def test_trying_the_new_project_runs_it(tmp_path: Path):
-    human = Human([Reply(choice=USE), pick("勤怠管理"), Reply(text="ログインだけ"),
+    human = Human([Reply(choice=AUTOMATION), Reply(choice=USE), pick("勤怠管理"), Reply(text="ログインだけ"),
                    Reply(choice=TRY)])
     agent = resident(tmp_path, human)
     agent.judge.backend.answers = {
@@ -151,7 +153,7 @@ def test_trying_the_new_project_runs_it(tmp_path: Path):
 
 
 def test_declining_the_found_skill_makes_a_new_one(tmp_path: Path):
-    human = Human([Reply(choice=DONT_USE), pick("勤怠管理"), Reply(text="別の"),
+    human = Human([Reply(choice=AUTOMATION), Reply(choice=DONT_USE), pick("勤怠管理"), Reply(text="別の"),
                    Reply(text="別のスキル"), Reply(choice=FINISH)])
     agent = resident(tmp_path, human, answers={LOCAL: 5.0})
     agent.judge.backend.answers = {
@@ -185,3 +187,36 @@ def test_the_project_and_the_skeleton_pass_the_checks(tmp_path: Path):
     space.reload()
     for file in (folder / ELEMENT_FILE, project / PROGRAM_FILE):
         assert not [p for p in check_file(file, space) if p.startswith("✗")], file
+
+
+# --- D-058: 利用者が触って出たもの ----------------------------------------------
+
+
+def test_a_folder_alone_can_be_made(tmp_path: Path):
+    """「コーデックスってあるけど、クロードを作って」は、フォルダを 1 つ作る話。"""
+    human = Human([Reply(choice=FOLDER_ONLY), Reply(choice="（いちばん上）"),
+                   Reply(text="claude")])
+    agent = resident(tmp_path, human, said="コーデックスってあるけど、クロードを作ってほしい")
+    act = creation.create(agent)
+    assert act.kind == "done"
+    assert (tmp_path / "programs" / "claude").is_dir()
+    assert [title for title, _ in human.approvals] == ["フォルダを作る"]  # 1 回だけ
+    assert not (tmp_path / "elements" / "claude").exists()  # スキルは作らない
+
+
+def test_a_name_said_out_loud_is_the_name(tmp_path: Path):
+    """**声で答えた名前を捨てない。** 聞こえた名前を見せて確かめる。"""
+    human = Human([Reply(wav=b"RIFFclaude"),
+                   lambda _q, choices: Reply(choice=choices[0])])
+    agent = resident(tmp_path, human, words=["新しい案", "「claude」"])
+    assert creation.name(agent, "フォルダ") == "claude"
+    assert "「claude」と聞こえました" in human.asked[-1][0]
+
+
+def test_the_name_prompt_names_the_content_not_the_voice(tmp_path: Path):
+    """声の依頼だと「音声依頼の自動化」と名付けた。中身から付けさせる。"""
+    human = Human([Reply(choice="x")])
+    agent = resident(tmp_path, human, words=["claude"])
+    creation.name(agent, "フォルダ")
+    sent = agent.judge.backend.asked[-1].text
+    assert "「音声」「声」「依頼」「自動化」という言葉は名前に入れない" in sent

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from PIL import Image, ImageDraw
 
@@ -162,3 +163,22 @@ def test_the_draft_leaves_a_place_for_the_result():
 
 def test_the_draft_names_the_ocr_it_was_recorded_with():
     assert "windows" in Draft().yaml("a.b", "題")
+
+
+def test_r10s_own_windows_and_the_circle_are_not_recorded():
+    """録り始めは管理画面が前にいる。録り終わりに丸を押す。どちらも手順ではない。"""
+    from r10.agent.record import Moment, Recorder
+
+    recorder = Recorder(SimpleNamespace(ocr=None),
+                        own_window=lambda title: title == "r10",
+                        own_point=lambda x, y: x > 1800 and y < 60)
+    for moment in (Moment("window", 0.0, text="r10"),
+                   Moment("key", 0.1, key="ctrl+t"),          # r10 の窓の中
+                   Moment("window", 0.2, text="Socia - Chrome"),
+                   Moment("key", 0.3, key="enter"),
+                   Moment("click", 0.4, x=1850, y=30)):       # 丸を押して止めた
+        recorder.add(moment)
+    steps = recorder.draft().steps
+    assert steps == [{"say": "Socia - Chrome を前面に出す",
+                      "window": {"title": "Socia - Chrome"}},
+                     {"say": "enter を押す", "key": "enter"}]

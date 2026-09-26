@@ -140,6 +140,28 @@ class Overlay:
     def visible(self) -> bool:
         return self.win is not None
 
+    def contains(self, x: int, y: int, margin: int = 6) -> bool:
+        """画面の (x, y) が丸の上か。**録るときに、丸を押したことを録らない**ため。
+
+        座標は録る側（``GetCursorPos``）と同じ物差しで測る。Tk の座標は
+        DPI の扱いしだいで論理座標になるので、窓の四隅も Windows に聞く。
+        """
+        if self.win is None:
+            return False
+        try:
+            import win32gui
+
+            hwnd = win32gui.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        except Exception:  # noqa: BLE001 - Windows 以外・取れないとき
+            try:
+                left, top = self.win.winfo_rootx(), self.win.winfo_rooty()
+                right, bottom = left + self.win.winfo_width(), top + self.win.winfo_height()
+            except tk.TclError:
+                return False
+        return (left - margin <= x <= right + margin
+                and top - margin <= y <= bottom + margin)
+
     def place(self) -> None:
         if self.win is None:
             return

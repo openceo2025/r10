@@ -97,10 +97,17 @@ class Recorder:
     違うと、録れた名前で押せない。
     """
 
-    def __init__(self, eyes, *, near: int = NEAR):
+    def __init__(self, eyes, *, near: int = NEAR,
+                 own_window: Callable[[str], bool] | None = None,
+                 own_point: Callable[[int, int], bool] | None = None):
         self.eyes = eyes
         self.near = near
         self.moments: list[Moment] = []
+        # **r10 自身は録らない。** 録り始めた瞬間は管理画面が前にいるので
+        # 「r10 を前面に出す」が入り、録り終わりに押した丸が「部品1 を押す」
+        # になった（利用者の報告、D-058）。
+        self.own_window = own_window or (lambda _title: False)
+        self.own_point = own_point or (lambda _x, _y: False)
 
     def add(self, moment: Moment) -> None:
         self.moments.append(moment)
@@ -108,7 +115,14 @@ class Recorder:
     def draft(self) -> Draft:
         out = Draft()
         parts = 0
+        ours = False  # いま前にいるのが r10 の窓か
         for moment in _merge(self.moments):
+            if moment.kind == "window":
+                ours = self.own_window(moment.text)
+                if ours:
+                    continue
+            elif ours or (moment.kind == "click" and self.own_point(moment.x, moment.y)):
+                continue
             if moment.kind == "window" and moment.text:
                 out.steps.append({"say": f"{moment.text} を前面に出す",
                                   "window": {"title": moment.text}})
