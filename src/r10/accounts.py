@@ -101,6 +101,40 @@ def missing_message(platform: str) -> str:
             f"{described_path()}）。「つなぎ先」タブで登録してください")
 
 
+def _key(text: str) -> str:
+    import unicodedata
+
+    return unicodedata.normalize("NFKC", text or "").lower().replace("@", "").replace(
+        " ", "").replace("　", "")
+
+
+def pick(candidates: list[Account], words: str) -> Account | None:
+    """人が書いた（言った）言葉から、候補のアカウントを 1 つ選ぶ。決まらなければ None。
+
+    ref・呼び名・@ID・選択肢の 1 行のどれかと**同じ**なら、それ。無ければ、言葉の
+    中に呼び名か @ID が入っているもののうち、**いちばん長く当たったもの**
+    （「moru_novel で」は moru ではなく moru_novel）。同じ長さで 2 つ当たれば
+    決めない。
+    """
+    key = _key(words)
+    if not key:
+        return None
+    same = [a for a in candidates
+            if key in {_key(a.ref), _key(a.label), _key(a.handle), _key(a.choice)} - {""}]
+    if len(same) == 1:
+        return same[0]
+    hits: list[tuple[int, Account]] = []
+    for account in candidates:
+        names = [n for n in (_key(account.handle), _key(account.label)) if n and n in key]
+        if names:
+            hits.append((max(len(n) for n in names), account))
+    if not hits:
+        return None
+    longest = max(length for length, _ in hits)
+    best = [account for length, account in hits if length == longest]
+    return best[0] if len(best) == 1 else None
+
+
 def load(where: Path | None = None) -> list[Account]:
     where = where or path()
     try:

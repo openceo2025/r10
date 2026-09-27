@@ -807,3 +807,57 @@ def test_closing_an_input_window_stops_the_run(studio, monkeypatch):
     monkeypatch.setattr(studio, "_ask_text", lambda name, suggested="": None)
     with pytest.raises(Aborted):
         studio._ask("本文", AskFor("text"))
+
+
+def test_pressing_send_without_choosing_takes_the_heard_account(studio, monkeypatch, tmp_path):
+    """案がいちばん上にあるのに、押さずに「送る」で実行が「人が止めた」で終わった（D-068）。"""
+    from r10 import accounts
+    from r10.studio.answer import Reply
+
+    monkeypatch.setenv("R10_ACCOUNTS", str(tmp_path / "accounts.json"))
+    for ref, label in (("x-moru", "moru"), ("x-openceo", "openceo")):
+        accounts.add(accounts.Account(ref=ref, platform="x", label=label, handle=label,
+                                      profile="Default"))
+    replies = [Reply(text="")]
+    monkeypatch.setattr(studio, "_open_answer", lambda *_a: replies.pop(0))
+    assert studio._ask_account("アカウント", "x", "x-openceo") == "x-openceo"
+
+
+def test_an_answer_that_names_no_account_is_asked_again_not_stopped(studio, monkeypatch,
+                                                                    tmp_path):
+    from r10 import accounts
+    from r10.studio.answer import Reply
+
+    monkeypatch.setenv("R10_ACCOUNTS", str(tmp_path / "accounts.json"))
+    for ref, label in (("x-moru", "moru"), ("x-openceo", "openceo")):
+        accounts.add(accounts.Account(ref=ref, platform="x", label=label, handle=label,
+                                      profile="Default"))
+    asked: list[str] = []
+    replies = [Reply(text="だれだっけ"), Reply(text="openceo で")]
+
+    def answer(question, choices, note):
+        asked.append(note)
+        return replies.pop(0)
+
+    monkeypatch.setattr(studio, "_open_answer", answer)
+    assert studio._ask_account("アカウント", "x") == "x-openceo"
+    assert len(asked) == 2 and "決められませんでした" in asked[1]
+
+
+def test_an_empty_body_is_asked_again_not_stopped(studio, monkeypatch):
+    import r10.studio.answer as answer_module
+    from r10.studio.answer import Reply
+
+    replies = [Reply(text=""), Reply(text="テスト2回目です")]
+    notes: list[str] = []
+
+    class Fake(tk.Toplevel):
+        def __init__(self, app, question, choices, *, on_done, note="", initial="", **_k):
+            super().__init__(app)
+            notes.append(note)
+            reply = replies.pop(0)
+            self.after(10, lambda: (on_done(reply), self.destroy()))
+
+    monkeypatch.setattr(answer_module, "AnswerDialog", Fake)
+    assert studio._ask_text("本文", "テスト2回目") == "テスト2回目です"
+    assert len(notes) == 2 and "空です" in notes[1]

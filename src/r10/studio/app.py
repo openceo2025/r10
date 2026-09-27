@@ -2073,7 +2073,8 @@ class Studio(tk.Tk):
             # 人が窓を閉じた・強制終了した → 止めた（失敗ではない）
             if self.control is not None:
                 self.control.abort()
-            raise Aborted()
+            self.trail.add("answer", f"入力「{name}」の窓が閉じられました")
+            raise Aborted(f"入力「{name}」の窓が閉じられたので止めました。画面はそのままです")
         return value
 
     def _ask_account(self, name: str, platform: str, suggested: str = "") -> str | None:
@@ -2092,15 +2093,52 @@ class Studio(tk.Tk):
             return None
         first = next((a for a in mine if a.ref == suggested), None)
         ordered = ([first] if first else []) + [a for a in mine if a is not first]
-        note = ("登録してあるアカウントです。ここに無いものは「つなぎ先」タブで"
-                "登録してください。")
+        note = ("登録してあるアカウントです。押すか、名前・@ID を書くか、話してください。"
+                "ここに無いものは「つなぎ先」タブで登録してください。")
         if first is not None:
             note = (f"依頼では「{first.choice}」と聞き取りました（いちばん上）。"
-                    "違っていたら選び直してください。\n" + note)
-        reply = self._open_answer(f"「{name}」はどれですか？", [a.choice for a in ordered],
-                                  note)
-        chosen = next((a for a in mine if a.choice == reply.choice), None)
-        return chosen.ref if chosen is not None else None
+                    "そのままでよければ押すか「送る」、違っていたら選び直してください。\n"
+                    + note)
+        while True:
+            reply = self._open_answer(f"「{name}」はどれですか？",
+                                      [a.choice for a in ordered], note)
+            if reply.stopped:
+                return None
+            chosen = self._account_from(reply, ordered, first, name)
+            if chosen is not None:
+                self.trail.add("answer", f"入力「{name}」: {chosen.choice}")
+                self._refresh_today()
+                return chosen.ref
+            # **決められなかったら、止めずに聞き直す。** 選択肢を押さずに「送る」
+            # や声で答えたのを「人が止めた」として実行を終えていた（D-068）。
+            self.trail.add("answer", f"入力「{name}」: 答から 1 つに決められませんでした"
+                                     f"（{reply.describe()}）")
+            note = ("どのアカウントか決められませんでした。一覧から 1 つ押してください。\n"
+                    + note)
+
+    def _account_from(self, reply, ordered: list, first, name: str):
+        """窓の答から、アカウントを 1 つ。押した・書いた・話した・送っただけ、の順に見る。"""
+        from r10 import accounts
+
+        chosen = next((a for a in ordered if a.choice == getattr(reply, "choice", "")), None)
+        if chosen is not None:
+            return chosen
+        text = (getattr(reply, "text", "") or "").strip()
+        if text:
+            return accounts.pick(ordered, text)
+        if getattr(reply, "wav", None):
+            judge = self.judging()
+            if judge is None:
+                return None
+            decision = judge.choose(
+                f"利用者は声で「{name}」を答えました（音声をよく聞いてください）。"
+                "どのアカウントのことですか。", [a.choice for a in ordered],
+                audio=[reply.wav], margin=1.0, kind=f"入力: {name}")
+            if decision.ask:
+                return None
+            return next((a for a in ordered if a.choice == decision.choice), None)
+        # 何も選ばず・書かずに「送る」 → 聞き取った案のまま（窓にそう書いてある）
+        return first
 
     def _ask_text(self, name: str, suggested: str = "") -> str | None:
         """文章を聞く。**書いたとおりに（1 文字も変えずに）使う。**
@@ -2123,25 +2161,29 @@ class Studio(tk.Tk):
             return box.get("reply") or Reply(stopped=True)
 
         if suggested:
-            reply = ask("依頼から聞き取った言葉を入れてあります。聞き違いがあれば直して"
-                        "から「送る」を押してください。このとおりに、1 文字も変えずに"
-                        "使います。", initial=suggested)
+            note = ("依頼から聞き取った言葉を入れてあります。聞き違いがあれば直して"
+                    "から「送る」を押してください。このとおりに、1 文字も変えずに使います。")
         else:
-            reply = ask("書いたとおりに、1 文字も変えずに使います。")
-        if reply.stopped:
-            return None
-        if reply.text.strip():
-            return reply.text
-        if reply.wav:
-            from r10.judge.hearing import transcribe
-
-            heard = transcribe(self.judging(), reply.wav)
-            again = ask("聞き取った文字です。直してから「送る」を押してください。"
-                        "このとおりに使います。", initial=heard)
-            if again.stopped or not again.text.strip():
+            note = "書いたとおりに、1 文字も変えずに使います。"
+        initial = suggested
+        while True:
+            reply = ask(note, initial=initial)
+            if reply.stopped:
                 return None
-            return again.text
-        return None
+            if reply.text.strip():
+                self.trail.add("answer", f"入力「{name}」: {len(reply.text)} 文字を受け取りました")
+                self._refresh_today()
+                return reply.text
+            if reply.wav:
+                from r10.judge.hearing import transcribe
+
+                initial = transcribe(self.judging(), reply.wav)
+                note = ("聞き取った文字です。直してから「送る」を押してください。"
+                        "このとおりに使います。")
+                continue
+            # 空のまま「送る」 → 止めずに聞き直す（D-068）
+            note = f"「{name}」が空です。書くか話してから「送る」を押してください。"
+            initial = ""
 
     def _confirm(self, message: str) -> bool:
         return bool(self._on_main(lambda: self._in_front(lambda: messagebox.askokcancel(

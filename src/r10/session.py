@@ -230,8 +230,9 @@ class Session:
         try:
             outputs = machine.run(program, inputs or {})
             summary = "、".join(f"{k}={v}" for k, v in outputs.items()) or "完了"
-        except Aborted:
-            status, summary = "stopped", "人が止めました。画面はそのままです"
+        except Aborted as exc:
+            # 何で止まったかが分かるなら、それを言う（入力の窓を閉じた、など、D-068）
+            status, summary = "stopped", str(exc) or "人が止めました。画面はそのままです"
             journal.write("run    中断  " + summary)
         except ProgramError as exc:
             status, summary = "failed", str(exc)

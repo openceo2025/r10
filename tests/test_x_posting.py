@@ -362,3 +362,17 @@ def test_a_post_that_could_not_be_confirmed_is_outcome_unknown():
         "element": "x.投稿する", "step": step, "reason": "not_confirmed"})
     status, error = outcome(result, PROCEDURES["x"], root)
     assert status == "outcome_unknown" and error["retryable"] is False
+
+
+def test_a_written_or_spoken_name_picks_one_account_or_none(registry):
+    """押さずに書いた・話した答からも選ぶ。1 つに決まらなければ選ばない（D-068）。"""
+    accounts.add(accounts.Account(ref="x-moru_novel", platform="x", label="moru_novel",
+                                  handle="moru_novel", profile="Profile 2"))
+    mine = accounts.for_platform("x")
+    assert accounts.pick(mine, "openceo").ref == "x-openceo"
+    assert accounts.pick(mine, "@openceo2025").ref == "x-openceo"
+    assert accounts.pick(mine, "ＯｐｅｎＣＥＯ のアカウントで").ref == "x-openceo"
+    assert accounts.pick(mine, "moru_novel で").ref == "x-moru_novel"  # moru ではない
+    assert accounts.pick(mine, "moru").ref == "x-moru"
+    assert accounts.pick(mine, "だれか") is None
+    assert accounts.pick(mine, "") is None
