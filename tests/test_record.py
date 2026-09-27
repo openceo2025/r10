@@ -64,7 +64,7 @@ def test_a_click_with_no_text_becomes_a_picture(tmp_path: Path):
     rec = recorder(BUTTON)
     rec.add(Moment("click", 1.0, 370, 280, frame=painted()))
     draft = rec.draft()
-    assert draft.steps == [{"say": "部品1 を押す", "image": "部品1"}]
+    assert draft.clean_steps() == [{"say": "部品1 を押す", "image": "部品1"}]
     assert set(draft.pictures) == {"部品1"}
     assert draft.pictures["部品1"].startswith(b"\x89PNG")
     assert draft.unnamed == 1
@@ -182,3 +182,70 @@ def test_r10s_own_windows_and_the_circle_are_not_recorded():
     assert steps == [{"say": "Socia - Chrome を前面に出す",
                       "window": {"title": "Socia - Chrome"}},
                      {"say": "enter を押す", "key": "enter"}]
+
+
+# --- D-062: 録ったものを手順として成り立たせる --------------------------------
+
+
+def test_a_taskbar_click_is_not_a_step_but_the_window_switch_is():
+    """タスクバーでブラウザに切り替えた操作が「0 を押す」になっていた。"""
+    recorder = Recorder(SimpleNamespace(ocr=None))
+    for moment in (Moment("click", 0.0, x=765, y=1056, where="taskbar"),
+                   Moment("window", 0.1, text="X - Google Chrome"),
+                   Moment("window", 0.2, text="X - Google Chrome"),  # 同じ窓の繰り返し
+                   Moment("key", 0.3, key="enter")):
+        recorder.add(moment)
+    draft = recorder.draft()
+    assert draft.clean_steps() == [
+        {"say": "X - Google Chrome を前面に出す", "window": {"title": "X - Google Chrome"}},
+        {"say": "enter を押す", "key": "enter"}]
+    assert draft.first_window == "X - Google Chrome"
+
+
+def test_japanese_typing_becomes_one_step_to_fill_in():
+    """IME で打ったところは録れない。1 手にまとめて、中身は人に書いてもらう。"""
+    from r10.agent.record import FLAG, IME_TEXT
+
+    recorder = Recorder(SimpleNamespace(ocr=None))
+    keys = [Moment("text", 0.1 * i, text=c, ime=True) for i, c in enumerate("tesuto")]
+    keys += [Moment("key", 0.7, key="backspace", ime=True),
+             Moment("key", 0.8, key="enter", ime=True),
+             Moment("key", 0.9, key="enter")]
+    for moment in keys:
+        recorder.add(moment)
+    steps = recorder.draft().steps
+    assert steps[0]["paste"] == IME_TEXT and steps[0][FLAG] == "ime"
+    assert steps[1:] == [{"say": "enter を押す", "key": "enter"}]
+
+
+def test_backspaces_fix_the_text_instead_of_becoming_steps():
+    recorder = Recorder(SimpleNamespace(ocr=None))
+    for i, moment in enumerate([*"abx"] + ["BS"] + [*"c"]):
+        recorder.add(Moment("key", i * 0.1, key="backspace") if moment == "BS"
+                     else Moment("text", i * 0.1, text=moment))
+    assert recorder.draft().clean_steps() == [{"say": "「abc」と打つ", "type": "abc"}]
+
+
+def test_letters_and_digits_are_their_own_characters():
+    from r10.agent.record import plain_char
+
+    assert plain_char(0x54, False) == "t" and plain_char(0x54, True) == "T"
+    assert plain_char(0x30, False) == "0" and plain_char(0x62, False) == "2"
+    assert plain_char(0x0D, False) == ""
+
+
+def test_every_click_keeps_a_picture_of_where_it_was(tmp_path: Path):
+    """止まったとき「録ったときはここを押していました」と見せるため。"""
+    from r10.agent.record import shot_of
+
+    image = Image.new("RGB", (1000, 600), "white")
+    recorder = Recorder(Eyes(Scripted(lambda _n: [Box("保存", 480, 290, 40, 20)])))
+    recorder.add(Moment("click", 0.0, x=500, y=300, frame=Frame(image, (0, 0))))
+    draft = recorder.draft()
+    assert 0 in draft.shots
+    folder = tmp_path / "skill"
+    (folder).mkdir()
+    (folder / "element.yaml").write_text("name: a\n", encoding="utf-8")
+    draft.save_shots(folder)
+    assert shot_of(folder / "element.yaml", 1) == draft.shots[0]
+    assert shot_of(folder / "element.yaml", 2) is None

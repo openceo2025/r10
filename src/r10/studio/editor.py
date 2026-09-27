@@ -16,8 +16,10 @@ import subprocess
 import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import simpledialog, ttk
 from typing import Callable
+
+from r10.studio.answer import front_box as messagebox  # 前に出してから見せる（D-062）
 
 from r10.studio.check import check_file
 from r10.studio.model import (

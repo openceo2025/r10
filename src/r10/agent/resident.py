@@ -726,9 +726,13 @@ class Resident:
             self.log(f"look   画面を撮れませんでした: {exc}")
             return None
 
-    def ask(self, question: str, choices=(), note: str = ""):
+    def ask(self, question: str, choices=(), note: str = "",
+            picture: bytes | None = None):
+        """人に聞く。``picture`` があれば一緒に見せる（録ったときの絵など）。"""
         if self._ask is None:
             return None
+        if picture:
+            return self._ask(question, list(choices), note, picture=picture)
         return self._ask(question, list(choices), note)
 
     def tell(self, message: str) -> None:

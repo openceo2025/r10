@@ -34,6 +34,12 @@ NEAR = 28
 CROP_W, CROP_H = 132, 56
 # これ以上間が空いたら、打った文字はひとまとまりではないとみなす。
 GAP = 1.5
+# 日本語入力（IME）で打ったところの置き場。録れないので、見直しで人が書く。
+IME_TEXT = "（ここに打った日本語を書いてください）"
+# 押した場所を、あとで人に見せるための絵の大きさ（押した点を真ん中に）。
+SHOT_W, SHOT_H = 480, 270
+# 見直しの印。手順の dict に付けて、YAML に出す前に外す。
+FLAG = "_flag"
 
 SPECIAL = {
     "\t": "tab", "\n": "enter", "\r": "enter", "\x08": "backspace",
@@ -52,6 +58,8 @@ class Moment:
     key: str = ""  # key のとき: "ctrl+t" など
     text: str = ""  # text のとき: 打った文字 / window のとき: 題
     frame: Any = None  # click のとき: その瞬間の Frame
+    where: str = ""  # click のとき: "taskbar" ならタスクバーの上
+    ime: bool = False  # key / text のとき: 日本語入力が入っていたか
 
 
 @dataclass
@@ -61,6 +69,14 @@ class Draft:
     steps: list[dict[str, Any]] = field(default_factory=list)
     pictures: dict[str, bytes] = field(default_factory=dict)  # 部品名 → PNG
     unnamed: int = 0  # 文字で名前を付けられなかった数
+    # 手順の番号（0 から）→ 押した瞬間の、押した場所のまわりの絵（赤丸つき）。
+    # 止まったときに「録ったときはここを押していました」と見せるため（D-062）。
+    shots: dict[int, bytes] = field(default_factory=dict)
+    first_window: str = ""  # 録り始めて最初に前に出た窓（r10 以外）
+
+    def clean_steps(self) -> list[dict[str, Any]]:
+        """見直しの印（``_flag``）を外した手順。"""
+        return [{k: v for k, v in step.items() if k != FLAG} for step in self.steps]
 
     def yaml(self, name: str, title: str, *, ocr: str = "windows") -> str:
         import yaml as pyyaml
@@ -70,7 +86,7 @@ class Draft:
             "title": title,
             "outputs": {"状態": None},
             "options": {"ocr": ocr},
-            "steps": self.steps + [{
+            "steps": self.clean_steps() + [{
                 "say": "終わったことを確かめる",
                 "read": {"状態": {"text": "（ここに画面の文字を書いてください）",
                                   "expect": ["（候補を書いてください）"]}},
@@ -88,6 +104,42 @@ class Draft:
             path.write_bytes(png)
             written.append(path)
         return written
+
+    def save_shots(self, folder: Path | str) -> list[Path]:
+        """押した瞬間の絵を ``_rec/手順NN.png`` に置く（番号は 1 から、YAML の順）。
+
+        ``_`` で始まるフォルダは木にも部品の一覧にも出ない。前の録画の絵は
+        残すと番号がずれるので消してから置く。
+        """
+        import shutil
+
+        where = Path(folder) / SHOTS
+        if where.exists():
+            shutil.rmtree(where, ignore_errors=True)
+        written: list[Path] = []
+        for index, png in sorted(self.shots.items()):
+            where.mkdir(parents=True, exist_ok=True)
+            path = where / shot_name(index + 1)
+            path.write_bytes(png)
+            written.append(path)
+        return written
+
+
+SHOTS = "_rec"
+
+
+def shot_name(number: int) -> str:
+    """手順の番号（1 から）の絵の名前。"""
+    return f"手順{number:02d}.png"
+
+
+def shot_of(file: Path | str, number: int) -> bytes | None:
+    """``element.yaml`` の番号（1 から）の手順を録ったときの絵。無ければ None。"""
+    path = Path(file).parent / SHOTS / shot_name(number)
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
 
 
 class Recorder:
@@ -113,20 +165,46 @@ class Recorder:
         self.moments.append(moment)
 
     def draft(self) -> Draft:
+        """録った出来事を手順にする。**人が見直す前の下書き**（D-062）。
+
+        手順にしないもの:
+            r10 自身の窓にいる間の操作・丸の上のクリック（D-058）
+            タスクバーのクリック（窓の切り替えは、窓の手順として残る）
+            同じ窓への切り替えの繰り返し
+        まとめるもの:
+            日本語入力（IME）で打った一続き → 「日本語を打つ」1 手（中身は人が書く）
+            打ち間違いの backspace → 打った文字から消す（_merge）
+        """
         out = Draft()
         parts = 0
         ours = False  # いま前にいるのが r10 の窓か
+        last_window = ""
+        in_ime = False
         for moment in _merge(self.moments):
             if moment.kind == "window":
                 ours = self.own_window(moment.text)
-                if ours:
+                if ours or not moment.text or moment.text == last_window:
                     continue
-            elif ours or (moment.kind == "click" and self.own_point(moment.x, moment.y)):
-                continue
-            if moment.kind == "window" and moment.text:
+                last_window = moment.text
+                out.first_window = out.first_window or moment.text
                 out.steps.append({"say": f"{moment.text} を前面に出す",
                                   "window": {"title": moment.text}})
-            elif moment.kind == "click":
+                in_ime = False
+                continue
+            if ours:
+                continue
+            if moment.kind == "click" and (moment.where == "taskbar"
+                                           or self.own_point(moment.x, moment.y)):
+                continue
+            if moment.ime and moment.kind in ("key", "text"):
+                if not in_ime:
+                    out.steps.append({"say": "日本語を打つ", "paste": IME_TEXT,
+                                      FLAG: "ime"})
+                    in_ime = True
+                continue
+            in_ime = False
+            if moment.kind == "click":
+                shot = self._shot(moment)
                 name = self._name(moment)
                 if name:
                     out.steps.append({"say": f"「{name}」を押す", "click": name})
@@ -138,18 +216,44 @@ class Recorder:
                         out.steps.append({
                             "say": f"({moment.x}, {moment.y}) を押す",
                             "confirm": "ここを押していました。"
-                                       "押す場所を書き直してください"})
+                                       "押す場所を書き直してください", FLAG: "unnamed"})
                         out.unnamed += 1
-                        continue
-                    out.pictures[stem] = png
-                    out.steps.append({"say": f"{stem} を押す", "image": stem})
-                    out.unnamed += 1
+                    else:
+                        out.pictures[stem] = png
+                        out.steps.append({"say": f"{stem} を押す", "image": stem,
+                                          FLAG: "picture"})
+                        out.unnamed += 1
+                if shot is not None:
+                    out.shots[len(out.steps) - 1] = shot
             elif moment.kind == "text" and moment.text:
                 out.steps.append({"say": f"「{moment.text}」と打つ",
                                   "type": moment.text})
             elif moment.kind == "key" and moment.key:
-                out.steps.append({"say": f"{moment.key} を押す", "key": moment.key})
+                step = {"say": f"{moment.key} を押す", "key": moment.key}
+                if moment.key.startswith("vk"):
+                    step[FLAG] = "unknown_key"
+                out.steps.append(step)
         return out
+
+    def _shot(self, moment: Moment) -> bytes | None:
+        """押した点のまわり（赤丸つき）。あとで「ここを押していました」と見せる。"""
+        from PIL import ImageDraw
+
+        from r10.judge.marks import to_png
+
+        frame = moment.frame
+        if frame is None or frame.image is None:
+            return None
+        ox, oy = frame.origin
+        x, y = moment.x - ox, moment.y - oy
+        left = min(max(0, x - SHOT_W // 2), max(0, frame.width - SHOT_W))
+        top = min(max(0, y - SHOT_H // 2), max(0, frame.height - SHOT_H))
+        crop = frame.image.crop((left, top, min(frame.width, left + SHOT_W),
+                                 min(frame.height, top + SHOT_H))).convert("RGB")
+        draw = ImageDraw.Draw(crop)
+        cx, cy = x - left, y - top
+        draw.ellipse((cx - 14, cy - 14, cx + 14, cy + 14), outline="#e5484d", width=4)
+        return to_png(crop, limit=0)
 
     # -- 押した場所に名前を付ける ------------------------------------------
 
@@ -217,10 +321,15 @@ def _merge(moments: Sequence[Moment]) -> list[Moment]:
             buffer.clear()
 
     for moment in moments:
-        if moment.kind == "text":
+        if moment.kind == "text" and not moment.ime:
             if buffer and moment.at - last > GAP:
                 flush()
             buffer.append(moment.text)
+            last = moment.at
+            continue
+        if moment.kind == "key" and moment.key == "backspace" and buffer and not moment.ime:
+            # 打ち間違いの直し。手順に残すと「backspace を押す」が 6 行並んだ。
+            buffer.pop()
             last = moment.at
             continue
         flush()
@@ -282,18 +391,32 @@ class Watcher:
         import win32gui
 
         down: dict[int, bool] = {}
+        title = ""
+        ime, ime_checked = False, 0.0
         while self.running:
+            # **窓の切り替えを録る。** 録っていなかったので、タスクバーで
+            # ブラウザに切り替えた操作が「0 を押す」（アイコンの横の数字）に
+            # なった（利用者の報告、D-062）。
+            now_title = _foreground_title(win32gui)
+            if now_title and now_title != title:
+                title = now_title
+                self.on_moment(Moment("window", time.monotonic(), text=title))
+            if time.monotonic() - ime_checked > 0.25:
+                ime, ime_checked = _ime_on(win32gui), time.monotonic()
             for code in self.BUTTONS:
                 if self._went_down(win32api, down, code):
                     x, y = win32gui.GetCursorPos()
-                    frame = self._capture() if self._capture else None
+                    where = "taskbar" if _on_taskbar(win32gui, x, y) else ""
+                    frame = self._capture() if self._capture and not where else None
                     self.on_moment(Moment("click", time.monotonic(), x, y,
-                                          frame=frame))
+                                          frame=frame, where=where))
             held = [name for code, name in self.MODIFIERS.items()
                     if win32api.GetAsyncKeyState(code) & 0x8000]
             for code in self.WATCHED:
                 if self._went_down(win32api, down, code):
-                    self.on_moment(self._key(win32api, code, held))
+                    moment = self._key(win32api, code, held)
+                    moment.ime = ime and not [m for m in held if m != "shift"]
+                    self.on_moment(moment)
             time.sleep(self.INTERVAL)
 
     @staticmethod
@@ -327,6 +450,11 @@ class Watcher:
 
     @staticmethod
     def _char(win32api, code: int, shifted: bool) -> str:  # pragma: no cover
+        plain = plain_char(code, shifted)
+        if plain:
+            # 英字と数字はそのまま決まる。ToAsciiEx が使えない pywin32 では
+            # 「T」が「vk54」になり、手順が読めなかった（D-062）。
+            return plain
         state = [0] * 256
         if shifted:
             state[0x10] = 0x80
@@ -341,3 +469,59 @@ class Watcher:
         if isinstance(text, bytes):
             text = text.decode("mbcs", "ignore")
         return (text or "")[:1]
+
+
+def plain_char(code: int, shifted: bool) -> str:
+    """英字（A〜Z）と数字（0〜9）の仮想キーを、その文字にする。ほかは空。"""
+    if 0x41 <= code <= 0x5A:
+        letter = chr(code)
+        return letter if shifted else letter.lower()
+    if 0x30 <= code <= 0x39 and not shifted:
+        return chr(code)
+    if 0x60 <= code <= 0x69:  # テンキー
+        return chr(code - 0x60 + 0x30)
+    return ""
+
+
+def _foreground_title(win32gui) -> str:  # pragma: no cover - 実機
+    try:
+        return win32gui.GetWindowText(win32gui.GetForegroundWindow()).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+TASKBAR_CLASSES = ("Shell_TrayWnd", "Shell_SecondaryTrayWnd")
+
+
+def _on_taskbar(win32gui, x: int, y: int) -> bool:  # pragma: no cover - 実機
+    """その点がタスクバーの上か。"""
+    try:
+        hwnd = win32gui.WindowFromPoint((x, y))
+        root = win32gui.GetAncestor(hwnd, 2)  # GA_ROOT
+        return win32gui.GetClassName(root) in TASKBAR_CLASSES
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ime_on(win32gui) -> bool:  # pragma: no cover - 実機
+    """前にいる窓で、日本語入力（かな）が入っているか。
+
+    IME の窓に「開いているか」「かなか英数か」を聞く。IME で打つ文字は
+    キーの上げ下げでは録れないので、入っている間の打鍵は「日本語を打つ」
+    1 手にまとめ、中身は見直しで人に書いてもらう（D-062）。
+    """
+    import ctypes
+
+    try:
+        hwnd = win32gui.GetForegroundWindow()
+        ime = ctypes.windll.imm32.ImmGetDefaultIMEWnd(hwnd)
+        if not ime:
+            return False
+        send = ctypes.windll.user32.SendMessageW
+        opened = send(ime, 0x0283, 0x0005, 0)  # WM_IME_CONTROL, IMC_GETOPENSTATUS
+        if not opened:
+            return False
+        mode = send(ime, 0x0283, 0x0001, 0)  # IMC_GETCONVERSIONMODE
+        return bool(mode & 0x0001)  # IME_CMODE_NATIVE（かな）
+    except Exception:  # noqa: BLE001
+        return False

@@ -469,6 +469,11 @@ def test_a_recording_fills_the_skeleton_it_was_made_for(studio, monkeypatch):
         steps=[{"say": "「保存」を押す", "click": "保存"}]))
     studio._recording = ("骨組み", "保存して", folder)
     monkeypatch.setattr(studio, "select_tab", lambda _key: None)
+    # 見直しの窓は「そのまま提案にする」を押したことにする
+    import r10.studio.review as review_module
+
+    monkeypatch.setattr(review_module, "RecordingReview",
+                        lambda _app, draft, _n, _w, on_done: on_done(draft))
     studio.stop_recording()
     waiting = [p for p in Book(studio.workspace.root).pending() if "骨組み" in p.target]
     assert waiting and waiting[-1].kind == "edit"
@@ -556,22 +561,30 @@ def test_the_schedule_waits_while_an_errand_or_a_recording_is_open(studio, monke
     assert started == [["日次処理"]]
 
 
-def test_closing_while_running_asks_and_stops_the_run(tmp_path_factory, monkeypatch):
-    """閉じる手当て: 走っているなら聞いてから止める（D-060）。"""
-    import r10.studio.app as app_module
-    from r10.studio.app import Studio
+def test_closing_while_running_asks_and_stops_the_run(studio, monkeypatch):
+    """閉じる手当て: 走っているなら聞いてから止める（D-060）。
 
-    app = Studio(seeded(tmp_path_factory.mktemp("closing")))
-    app.withdraw()
+    Tk の根を 2 つ作ると数回に 1 度初期化に失敗するので、共有の管理画面を
+    使い、本当に壊すところ（destroy）だけ差し替える。
+    """
+    import r10.studio.app as app_module
+
     aborted: list = []
-    app.session = object()
-    app.control = SimpleNamespace(abort=lambda: aborted.append(1))
-    monkeypatch.setattr(app_module.messagebox, "askokcancel", lambda *_a, **_k: False)
-    app.close()  # 「やめる」なら閉じない
-    assert app.winfo_exists() and aborted == []
-    monkeypatch.setattr(app_module.messagebox, "askokcancel", lambda *_a, **_k: True)
-    app.close()
-    assert aborted == [1]
+    closed: list = []
+    monkeypatch.setattr(studio, "destroy", lambda: closed.append(1))
+    monkeypatch.setattr(studio.overlay, "hide", lambda: None)
+    studio.session = object()
+    studio.control = SimpleNamespace(abort=lambda: aborted.append(1))
+    try:
+        monkeypatch.setattr(app_module.messagebox, "askokcancel", lambda *_a, **_k: False)
+        studio.close()  # 「やめる」なら閉じない
+        assert closed == [] and aborted == []
+        monkeypatch.setattr(app_module.messagebox, "askokcancel", lambda *_a, **_k: True)
+        studio.close()
+        assert aborted == [1] and closed == [1]
+    finally:
+        studio.session = None
+        studio.control = None
 
 
 def test_a_judge_that_would_not_start_is_tried_again_later(studio, monkeypatch):
@@ -598,3 +611,45 @@ def test_a_judge_that_would_not_start_is_tried_again_later(studio, monkeypatch):
     clock[0] += app_module.RETRY_JUDGE + 1
     assert studio.judging() is None and len(tries) == 2  # 時間が経てば、また試す
     studio._judge_tried = False
+
+
+# --- D-062: 窓は真ん中に。前に出すのは一瞬だけ。メッセージも前に ----------------
+
+
+def test_a_question_opens_in_the_middle_of_the_screen(studio):
+    from r10.studio.answer import AnswerDialog
+
+    dialog = AnswerDialog(studio, "どちらですか？", ["あ", "い"], on_done=lambda _r: None)
+    studio.update()
+    x, y = dialog.winfo_x(), dialog.winfo_y()
+    middle_x = (studio.winfo_screenwidth() - dialog.winfo_width()) // 2
+    assert abs(x - middle_x) < 40 and y > 40  # 左上ではない
+    dialog.stop()
+
+
+def test_coming_forward_does_not_stay_on_top(studio, monkeypatch):
+    """最前面の印は一瞬だけ。付けたままだと、他のアプリに切り替えられなかった。"""
+    import r10.studio.answer as answer_module
+
+    window = tk.Toplevel(studio)
+    later: list = []
+    monkeypatch.setattr(window, "after", lambda _ms, work: later.append(work))
+    answer_module.come_forward(window, bell=False)
+    assert window.attributes("-topmost") in (1, True)
+    for work in later:
+        work()
+    assert window.attributes("-topmost") in (0, False)
+    window.destroy()
+
+
+def test_every_message_brings_its_window_forward(studio, monkeypatch):
+    import r10.studio.answer as answer_module
+    import tkinter.messagebox as real
+
+    brought: list = []
+    monkeypatch.setattr(answer_module, "come_forward",
+                        lambda window, bell=True: brought.append(window))
+    monkeypatch.setattr(real, "showinfo", lambda *a, **k: "ok")
+    assert answer_module.front_box.showinfo("r10", "何も録れませんでした",
+                                            parent=studio) == "ok"
+    assert brought == [studio]

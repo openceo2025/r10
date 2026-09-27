@@ -18,8 +18,10 @@ from __future__ import annotations
 import tkinter as tk
 from datetime import date
 from pathlib import Path
-from tkinter import messagebox, simpledialog
+from tkinter import simpledialog
 from typing import Any
+
+from r10.studio.answer import front_box as messagebox  # 前に出してから見せる（D-062）
 
 from r10.agent import knowledge
 from r10.agent.proposals import Book, Refused

@@ -66,22 +66,84 @@ class Reply:
         return "、".join(bits) or "（何も答えなかった）"
 
 
-def come_forward(window: Any) -> None:
-    """**いま使っている窓より前に出す。** 音も 1 回鳴らす。
+# 最前面の印を付けておく時間（ミリ秒）。出た瞬間だけ前に出し、すぐ外す。
+FORWARD_MS = 400
+
+
+def come_forward(window: Any, *, bell: bool = True) -> None:
+    """**いま使っている窓より前に出す。ただし一瞬だけ。** 音も 1 回鳴らす。
 
     実行中の r10 は、操作している業務の窓の裏にいる。問いの窓をただ出すと
     その裏に出て、人は気づかずに待ち、r10 も答を待ち続けた（利用者の報告）。
     Windows は別のアプリが前にいると ``lift`` だけでは前に出してくれないので、
     **最前面の印を付けてから**持ち上げる。
+
+    印は**すぐ外す**。付けたままにしていたころは、答えるまで r10 が全部の窓の
+    上に居座り、タスクバーで他のアプリに切り替えられなかった。押す場所を
+    教えてもらう場面でも、その業務の画面を r10 が覆い隠していた（D-062）。
     """
     try:
         window.deiconify()
         window.attributes("-topmost", True)
         window.lift()
         window.focus_force()
-        window.bell()
+        if bell:
+            window.bell()
+        window.after(FORWARD_MS, lambda: _let_go(window))
     except tk.TclError:
         pass
+
+
+def _let_go(window: Any) -> None:
+    try:
+        window.attributes("-topmost", False)
+    except tk.TclError:
+        pass
+
+
+def center(window: Any) -> None:
+    """窓をメインモニタの真ん中に置く。
+
+    置き場所を決めていなかったので、問いの窓は左上に出て、プログラムの木と
+    重なった。木と帯を見ながら答えられるよう、真ん中に出す（D-062）。
+    """
+    try:
+        window.update_idletasks()
+        width = max(window.winfo_width(), window.winfo_reqwidth())
+        height = max(window.winfo_height(), window.winfo_reqheight())
+        screen_w, screen_h = window.winfo_screenwidth(), window.winfo_screenheight()
+        x = max(0, (screen_w - width) // 2)
+        y = max(0, (screen_h - height) // 2 - 40)
+        window.geometry(f"+{x}+{y}")
+    except tk.TclError:
+        pass
+
+
+class FrontBox:
+    """``tkinter.messagebox`` の代わり。**出す前に、親の窓を前に出す。**
+
+    質問・確認・結果の窓だけ前に出していたので、ほかの約 20 か所の
+    メッセージ（「何も録れませんでした」「進められません」…）は業務の窓の
+    裏に出て、人は気づかなかった（D-062）。全部この入口を通す。
+    """
+
+    def __getattr__(self, name: str):
+        from tkinter import messagebox as boxes
+
+        real = getattr(boxes, name)
+        if not callable(real) or not name.startswith(("show", "ask")):
+            return real
+
+        def shown(*args, **kwargs):
+            parent = kwargs.get("parent")
+            if parent is not None:
+                come_forward(parent.winfo_toplevel(), bell=False)
+            return real(*args, **kwargs)
+
+        return shown
+
+
+front_box = FrontBox()
 
 
 class AnswerDialog(tk.Toplevel):
@@ -92,7 +154,8 @@ class AnswerDialog(tk.Toplevel):
     """
 
     def __init__(self, app: Any, question: str, choices: Sequence[str] = (),
-                 *, on_done: Callable[[Reply], None], note: str = ""):
+                 *, on_done: Callable[[Reply], None], note: str = "",
+                 picture: bytes | None = None):
         super().__init__(app)
         self.app = app
         self.on_done = on_done
@@ -107,7 +170,6 @@ class AnswerDialog(tk.Toplevel):
         # 下の「送る」「強制終了」が押し出されて見えなくなる。
         self.minsize(560, 0)
         self.transient(app)
-        self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", self.stop)
 
         tk.Label(self, text=question, bg=BG, fg=INK, font=("Meiryo UI", 12),
@@ -117,6 +179,20 @@ class AnswerDialog(tk.Toplevel):
             tk.Label(self, text=note, bg=BG, fg=SUB, font=UI_SMALL,
                      wraplength=510, justify="left", anchor="w").pack(
                 fill="x", padx=18, pady=(0, 6))
+        self._photo = None
+        if picture:
+            # 録ったときの絵。「どこの操作のことか分からない」を無くす（D-062）。
+            try:
+                import io
+
+                from PIL import Image, ImageTk
+
+                shown = Image.open(io.BytesIO(picture))
+                shown.thumbnail((520, 300))
+                self._photo = ImageTk.PhotoImage(shown)
+                tk.Label(self, image=self._photo, bg=BG).pack(padx=18, pady=(0, 6))
+            except Exception:  # noqa: BLE001 - 絵が出せなくても答えられる
+                self._photo = None
 
         from r10.studio.app import button
 
@@ -159,6 +235,7 @@ class AnswerDialog(tk.Toplevel):
                   padx=14, pady=7, cursor="hand2", highlightthickness=1,
                   highlightbackground=BAD, command=self.stop).pack(
             side="right", padx=3)
+        center(self)
         come_forward(self)
 
     # -- 答える ------------------------------------------------------------
@@ -256,6 +333,7 @@ class ApproveDialog(tk.Toplevel):
         text.pack(fill="both", expand=True, padx=18, pady=(8, 0))
         text.insert("1.0", detail)
         text.config(state="disabled")
+        center(self)
         come_forward(self)
 
     def _finish(self, yes: bool) -> None:
@@ -310,6 +388,7 @@ class SpotCheck(tk.Toplevel):
         tk.Button(row, text="違う", font=UI, bg=CARD, fg=BAD, bd=0, padx=14, pady=7,
                   cursor="hand2", highlightthickness=1, highlightbackground=BAD,
                   command=lambda: self._finish(False)).pack(side="right", padx=3)
+        center(self)
         come_forward(self)
 
     def _finish(self, yes: bool) -> None:

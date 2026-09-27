@@ -36,8 +36,10 @@ class Human:
         self.told: list = []
         self.approve_all = approve
 
-    def ask(self, question, choices, note):
+    def ask(self, question, choices, note, picture=None):
         self.asked.append((question, list(choices), note))
+        if question.startswith("このプロジェクトの説明"):
+            return Reply(choice=choices[0])  # 説明は案のまま受ける（台本を減らさない）
         if not self.answers:
             return Reply(stopped=True)
         answer = self.answers.pop(0)
@@ -139,7 +141,7 @@ def test_the_person_decides_when_the_judge_leaves_it_to_them(tmp_path: Path):
     act = creation.create(agent)
     assert act.kind == "record"
     assert Path(act.program) == tmp_path / "elements" / "締め入力"  # 骨組みを埋める
-    assert human.asked[-1][1] == [RECORD, CHATGPT, LOCAL]
+    assert [RECORD, CHATGPT, LOCAL] in [choices for _q, choices, _n in human.asked]
 
 
 def test_trying_the_new_project_runs_it(tmp_path: Path):
@@ -232,3 +234,29 @@ def test_the_project_description_is_what_it_does_not_the_request(tmp_path: Path)
     creation.create(agent)
     text = (tmp_path / "programs" / "勤怠管理" / "投稿" / PROGRAM_FILE).read_text(encoding="utf-8")
     assert "グループにさ" not in text
+
+
+def test_saying_that_is_fine_accepts_the_suggestion(tmp_path: Path):
+    """声の「それでいいよ」は名前ではなく、案を受けるという返事（D-062）。"""
+    human = Human([Reply(wav=b"RIFFok")])
+    agent = resident(tmp_path, human, words=["X自動投稿", "「それでいいよ」"])
+    assert creation.name(agent, "スキル") == "X自動投稿"
+    assert len(human.asked) == 1  # 「『それでいいよ』と聞こえました」と聞き返さない
+    assert creation.agrees("それでいいよ") and creation.agrees("OK")
+    assert not creation.agrees("それでいい感じの自動投稿の仕組み")
+
+
+def test_the_description_can_be_rewritten_before_the_project_is_made(tmp_path: Path):
+    human = Human([Reply(choice=AUTOMATION), Reply(choice=NO_SKILL), pick("勤怠管理"),
+                   Reply(text="投稿"), Reply(text="投稿する"), Reply(choice=FINISH)])
+
+    def ask(question, choices, note, picture=None):
+        if question.startswith("このプロジェクトの説明"):
+            return Reply(text="X に下書きを投稿する")
+        return Human.ask(human, question, choices, note)
+
+    agent = resident(tmp_path, human, answers={LOCAL: 5.0})
+    agent._ask = ask
+    creation.create(agent)
+    text = (tmp_path / "programs" / "勤怠管理" / "投稿" / PROGRAM_FILE).read_text(encoding="utf-8")
+    assert "X に下書きを投稿する" in text

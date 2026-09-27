@@ -26,8 +26,10 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
 from typing import Any
+
+from r10.studio.answer import front_box as messagebox  # 前に出してから見せる（D-062）
 
 BG = "#f4f5f7"
 CARD = "#ffffff"

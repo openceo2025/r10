@@ -26,8 +26,10 @@ from __future__ import annotations
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, simpledialog
+from tkinter import simpledialog
 from typing import Callable
+
+from r10.studio.answer import front_box as messagebox  # 前に出してから見せる（D-062）
 
 from r10.studio.model import check_name
 

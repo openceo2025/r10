@@ -50,7 +50,7 @@ def resident(tmp_path: Path, *, replies=(), answers=None, words=(), approve=True
     agent = Resident(
         space, judge=Judge(Scripted(answers=dict(answers or {}), words=list(words))),
         trail=Trail(tmp_path), look=lambda: b"PNG",
-        ask=lambda q, c, n: (agent.asked.append((q, list(c), n)),
+        ask=lambda q, c, n, picture=None: (agent.asked.append((q, list(c), n)),
                              queue.pop(0) if queue else Reply(stopped=True))[1],
         tell=lambda m: agent.told.append(m),
         approve=lambda title, detail: (agent.approvals.append((title, detail)), approve)[1],
@@ -340,3 +340,59 @@ def test_one_note_can_be_removed_and_is_kept_aside(tmp_path: Path):
     assert gone is not None and gone.text == "間違って覚えた"
     assert [n.text for n in knowledge.load(folder)] == ["正しい"]
     assert "間違って覚えた" in (folder / knowledge.ARCHIVE).read_text(encoding="utf-8")
+
+
+# --- D-062: どこの操作かを見せる。要らない手順は消せる --------------------------
+
+
+def test_the_failed_step_is_shown_with_its_picture_and_place(tmp_path: Path):
+    from r10.agent.record import SHOTS, shot_name
+
+    agent = resident(tmp_path, answers={NOT_DONE: 5.0, CANT_PRESS: 5.0})
+    failure = _press_failure(tmp_path)
+    shots = Path(failure["file"]).parent / SHOTS
+    shots.mkdir()
+    (shots / shot_name(2)).write_bytes(b"PNG-at-recording")
+    seen: dict = {}
+
+    def ask(question, choices, note, picture=None):
+        seen.update(choices=choices, note=note, picture=picture)
+        return Reply(choice=GIVE_UP)
+
+    agent._ask = ask
+    aftermath.settle(agent, result("failed", failure))
+    assert seen["picture"] == b"PNG-at-recording"
+    assert "全 2 手中 2 手目「ログインを押す」" in seen["note"]
+    assert "前:「窓を出す」" in seen["note"]
+    assert aftermath.DROP in seen["choices"]
+
+
+def test_a_step_that_was_never_needed_can_be_removed(tmp_path: Path):
+    """「0 を押す」はタスクバーのクリックだった。直すのではなく消す。"""
+    from r10.agent.record import SHOTS, shot_name
+
+    agent = resident(tmp_path, answers={NOT_DONE: 5.0, CANT_PRESS: 5.0},
+                     replies=[Reply(choice=aftermath.DROP), Reply(choice=END)])
+    failure = _press_failure(tmp_path)
+    failure["step"] = 1
+    file = Path(failure["file"])
+    shots = file.parent / SHOTS
+    shots.mkdir()
+    (shots / shot_name(1)).write_bytes(b"one")
+    (shots / shot_name(2)).write_bytes(b"two")
+    act = aftermath.settle(agent, result("failed", failure))
+    assert act.kind == "done" and agent.approvals[0][0] == "手順を消す"
+    body = yaml.safe_load(file.read_text(encoding="utf-8"))
+    assert [s["say"] for s in body["steps"]] == ["ログインを押す"]
+    assert (shots / shot_name(1)).read_bytes() == b"two"  # 絵の番号も詰めた
+    assert not (shots / shot_name(2)).exists()
+
+
+def test_nothing_is_removed_without_approval(tmp_path: Path):
+    agent = resident(tmp_path, answers={NOT_DONE: 5.0, CANT_PRESS: 5.0},
+                     replies=[Reply(choice=aftermath.DROP)], approve=False)
+    failure = _press_failure(tmp_path)
+    file = Path(failure["file"])
+    before = file.read_text(encoding="utf-8")
+    aftermath.settle(agent, result("failed", failure))
+    assert file.read_text(encoding="utf-8") == before

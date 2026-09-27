@@ -25,8 +25,10 @@ import time
 import tkinter as tk
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import simpledialog, ttk
 from typing import Any
+
+from r10.studio.answer import front_box as messagebox  # 前に出してから見せる（D-062）
 
 from r10.agent.trail import Trail
 from r10.control import Control
@@ -2086,7 +2088,8 @@ class Studio(tk.Tk):
 
     # -- 人に聞く -----------------------------------------------------------
 
-    def ask_human(self, question: str, choices=(), note: str = ""):
+    def ask_human(self, question: str, choices=(), note: str = "",
+                  picture: bytes | None = None):
         """別スレッドから人に聞く。答えが返るまで待つ。
 
         窓は 1 つだけ出す。**どの窓にも強制終了がある**ので、間違った依頼に
@@ -2095,7 +2098,7 @@ class Studio(tk.Tk):
         from r10.studio.answer import Reply
 
         reply = self._on_main(lambda: self._in_front(
-            lambda: self._open_answer(question, choices, note)))
+            lambda: self._open_answer(question, choices, note, picture)))
         if reply is None:
             reply = Reply(stopped=True)
         self.trail.add("ask", question)
@@ -2250,12 +2253,13 @@ class Studio(tk.Tk):
                 self.deiconify()
                 self.lift()
 
-    def _open_answer(self, question: str, choices, note: str):
+    def _open_answer(self, question: str, choices, note: str,
+                     picture: bytes | None = None):
         """本体側で窓を出し、閉じるまで Tk のループを回して待つ。"""
         from r10.studio.answer import AnswerDialog, Reply
 
         box: dict[str, Any] = {}
-        dialog = AnswerDialog(self, question, choices, note=note,
+        dialog = AnswerDialog(self, question, choices, note=note, picture=picture,
                               on_done=lambda reply: box.setdefault("reply", reply))
         self._asking = dialog  # 帯の強制終了で閉じるため
         try:
@@ -2559,8 +2563,7 @@ class Studio(tk.Tk):
         self._watcher.start()
 
     def stop_recording(self) -> None:
-        """録り終わる。絵を置いて、**提案として**積む。"""
-        from r10.studio.make import _propose
+        """録り終わる。人が見直してから、**提案として**積む。"""
         from r10.studio.overlay import IDLE
 
         if self._watcher is None:
@@ -2584,10 +2587,28 @@ class Studio(tk.Tk):
                                 parent=self)
             return
 
+        # **提案にする前に、人が見直す**（D-062）。録ったままの 23 手を承認の窓に
+        # 出していたころは、タスクバーのクリックや打ち直しが混ざったまま木に
+        # 入り、走らせると 1 手目で止まった。
+        from r10.studio.review import RecordingReview
+
+        RecordingReview(self, draft, name, want,
+                        on_done=lambda result: self._recorded(result, name, want, target))
+
+    def _recorded(self, draft, name: str, want: str, target) -> None:
+        """見直しが済んだ手順を、提案として積む。捨てられたら何もしない。"""
+        from r10.studio.make import _propose
+
+        if draft is None:
+            self.trail.add("note", f"{name} の記録は捨てました")
+            self._refresh_today()
+            return
         # 絵は先に置く。提案の中身（YAML）はその絵を名前で指すので、承認
-        # したときに揃っていないと走らない。
+        # したときに揃っていないと走らない。押した瞬間の絵（_rec/）も置く——
+        # 止まったときに「録ったときはここを押していました」と見せるため。
         folder = Path(target) if target else self.workspace.elements_root / name
         draft.save(folder)
+        draft.save_shots(folder)
         how = (f"記録　{len(draft.steps)} 手" +
                (f"　絵 {len(draft.pictures)} 枚" if draft.pictures else ""))
         if (folder / ELEMENT_FILE).exists():
@@ -2609,9 +2630,8 @@ class Studio(tk.Tk):
             body = draft.yaml(f"録画.{name}", name)
             _propose(self, name, want or name, body, how)
         self.trail.add("note",
-                       f"{name} を {len(draft.steps)} 手で録りました"
-                       + (f"（{draft.unnamed} か所は名前を付けられませんでした）"
-                          if draft.unnamed else ""))
+                       f"{name} を {len(draft.steps)} 手で録りました（見直し済み）"
+                       + (f"（{draft.unnamed} か所は絵で押します）" if draft.unnamed else ""))
         self._refresh_today()
 
     # -- 止める -------------------------------------------------------------

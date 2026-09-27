@@ -18,6 +18,7 @@ docs/AGENT_PLAN.md の 7。常駐が木を歩いて「この木には無い」�
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -386,29 +387,55 @@ def name(resident, what: str, *, default: str = "") -> str:
         except Exception as exc:  # noqa: BLE001 - 案が出なくても人が決められる
             resident.log(f"judge  名前の案を出せませんでした: {exc}")
     suggestion = suggestion or "新しいもの"
-    reply = resident.ask(f"{what}の名前はこれでよいですか？", [suggestion],
-                         note="違う名前にするなら、下の欄に書くか、押しながら"
-                              "話して「送る」を押してください。フォルダ名になります。")
+    return settle_text(resident, f"{what}の名前はこれでよいですか？", suggestion,
+                       note="違う名前にするなら、下の欄に書くか、押しながら話して"
+                            "「送る」を押してください。フォルダ名になります。",
+                       clean=_clean)
+
+
+# 「それでいい」の類。声で答えられたら、名前ではなく「案のままでよい」という返事。
+AGREE = re.compile(r"^(はい|うん|ええ|そう|それで|そのまま|いい|良い|よい|ok|OK|"
+                   r"オッケー|おっけー|大丈夫|だいじょうぶ|了解|問題ない)")
+
+
+def settle_text(resident, question: str, suggestion: str, *, note: str,
+                clean) -> str:
+    """案を見せて、そのまま使うか書き換えるかを決めてもらう。止められたら空。
+
+    書けば書いたもの、話せば話したもの（起こして「こう聞こえました」と確かめる）。
+    ただし声が「それでいいよ」の類なら、それは**案を受ける**という返事——
+    名前にしていたころは「『それでいいよ』と聞こえました。この名前で…」と
+    聞き返した（利用者の報告、D-062）。
+    """
+    reply = resident.ask(question, [suggestion], note=note)
     if _stopped(reply):
         return ""
     if getattr(reply, "choice", "") == suggestion:
         return suggestion
-    typed = _clean(getattr(reply, "text", "") or "")
+    typed = clean(getattr(reply, "text", "") or "")
     if typed:
-        return typed
-    # **声で答えられたら、その声が名前。** 声を捨てて案のほうを使っていた
+        return suggestion if agrees(typed) else typed
+    # **声で答えられたら、その声が答。** 声を捨てて案のほうを使っていた
     # ため、話した名前がどれも無視された（利用者の報告、D-058）。
-    spoken = _clean(_heard(resident, getattr(reply, "wav", None)))
-    if spoken:
-        confirm = resident.ask(f"「{spoken}」と聞こえました。この名前でよいですか？",
-                               [spoken, suggestion],
-                               note="違えば、下の欄に書いて「送る」を押してください。")
-        if _stopped(confirm):
-            return ""
-        if getattr(confirm, "choice", "") in (spoken, suggestion):
-            return confirm.choice
-        return _clean(getattr(confirm, "text", "") or "") or spoken
-    return suggestion
+    spoken = clean(_heard(resident, getattr(reply, "wav", None)))
+    if not spoken:
+        return suggestion
+    if agrees(spoken):
+        return suggestion
+    confirm = resident.ask(f"「{spoken}」と聞こえました。これでよいですか？",
+                           [spoken, suggestion],
+                           note="違えば、下の欄に書いて「送る」を押してください。")
+    if _stopped(confirm):
+        return ""
+    if getattr(confirm, "choice", "") in (spoken, suggestion):
+        return confirm.choice
+    return clean(getattr(confirm, "text", "") or "") or spoken
+
+
+def agrees(text: str) -> bool:
+    """「それでいいよ」「はい」「OK」の類か。短いものだけ（名前と取り違えない）。"""
+    text = text.strip().strip("。、！!　 ")
+    return len(text) <= 12 and bool(AGREE.match(text))
 
 
 def _heard(resident, wav) -> str:
@@ -507,7 +534,14 @@ def build(resident, plan: Plan) -> Act:
     project = _free(plan.project)
     plan.project_name = project.name
     call = plan.skill.name
-    program_text = project_body(project.name, call, purpose(resident))
+    does = settle_text(resident, "このプロジェクトの説明（すること）はこれでよいですか？",
+                       purpose(resident),
+                       note="説明は、次に依頼されたとき判定器が「このプログラムが"
+                            "すること」として読みます。違えば書き換えてください。",
+                       clean=lambda text: str(text).replace('"""', "").strip()[:60])
+    if not does:
+        return _stop(resident)
+    program_text = project_body(project.name, call, does)
     if not resident.approve(
             "プロジェクトを作る",
             f"{_shown(root, project)} を作ります。\n\n{PROGRAM_FILE}:\n{program_text}\n"

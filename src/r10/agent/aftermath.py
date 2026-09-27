@@ -58,6 +58,7 @@ NOWHERE = "この木には無い。新しく作る"
 POINT = "カーソルで教える（丸の中で 3・2・1 と数えたら、その位置を撮ります）"
 SEEK = "r10 に探させる（画面を 4 つに割って判定器に選ばせ、見つけた場所を見せます）"
 GIVE_UP = "もういい。直さずに終わる"
+DROP = "この手順は要らない（消す）"
 RERUN = "もう一度実行する"
 END = "ここで終わる"
 
@@ -363,17 +364,26 @@ def recover_press(resident, report: Report) -> Act:
                                 "どの手順かが分からないので直せません", kind="failed")
     failure = report.failure
     step_name = failure.get("say") or f"step {failure.get('step')}"
-    note = (f"止まったのは {failure.get('element', '')} の「{step_name}」です。\n"
-            "押すべきところにマウスを置けるようにしてから「カーソルで教える」を"
-            "押してください。先に声・画面・文字で補足してもかまいません。")
+    # **どこの操作のことか**を、録ったときの絵と前後の手順で見せる。手順の
+    # 言葉だけ（「「0」を押す」）では、人は自分のどの操作か分からなかった（D-062）。
+    from r10.agent.record import shot_of
+
+    file = Path(failure["file"])
+    number = int(failure["step"])
+    picture = shot_of(file, number)
+    note = (f"止まったのは {failure.get('element', '')} の{where_in(file, number)}。\n"
+            + ("赤丸が、録ったときに押していた場所です。\n" if picture else "")
+            + "押すべきところにマウスを置けるようにしてから「カーソルで教える」を"
+            "押してください。要らない手順なら「消す」を。先に声・画面・文字で"
+            "補足してもかまいません。")
     heard: list[str] = []
     draft = None
     while True:
-        offered = ([SEEK] if resident.can_seek else []) + [POINT, GIVE_UP]
+        offered = ([SEEK] if resident.can_seek else []) + [POINT, DROP, GIVE_UP]
         reply = resident.ask(f"「{step_name}」で押す場所が分かりませんでした。"
                              "押すべきところを教えてください", offered,
                              note=note + (f"\n受け取った補足: {'／'.join(heard)}"
-                                          if heard else ""))
+                                          if heard else ""), picture=picture)
         if _stopped_reply(reply):
             return _stopped(resident)
         choice = getattr(reply, "choice", "")
@@ -382,6 +392,8 @@ def recover_press(resident, report: Report) -> Act:
             errand.remember(_said(reply))
         if choice == GIVE_UP:
             return _close(resident, "押す場所は直さずに終えました", kind="note")
+        if choice == DROP:
+            return drop_step(resident, file, number, step_name)
         if choice == SEEK:
             draft = resident.seek(seek_target(failure, heard))
             if not resident.busy:
@@ -439,6 +451,80 @@ def recover_press(resident, report: Report) -> Act:
         return Act("run", resident.workspace.program(Path(errand.ran)),
                    why="押す場所を直したので、もう一度")
     return _close(resident, "押す場所を直して終えました", kind="done")
+
+
+def where_in(file: Path, number: int) -> str:
+    """「全 23 手中 1 手目（前: … ／ 次: …）」のような、手順の中の位置。"""
+    import yaml
+
+    try:
+        steps = (yaml.safe_load(Path(file).read_text(encoding="utf-8")) or {}).get("steps")
+    except Exception:  # noqa: BLE001
+        steps = None
+    if not isinstance(steps, list) or not (1 <= number <= len(steps)):
+        return f" {number} 手目"
+    def say(index: int) -> str:
+        step = steps[index]
+        return str(step.get("say") or "") if isinstance(step, dict) else ""
+    bits = [f"全 {len(steps)} 手中 {number} 手目「{say(number - 1)}」"]
+    if number > 1:
+        bits.append(f"前:「{say(number - 2)}」")
+    if number < len(steps):
+        bits.append(f"次:「{say(number)}」")
+    return "　".join(bits)
+
+
+def drop_step(resident, file: Path, number: int, step_name: str) -> Act:
+    """要らない手順を 1 つ消す。**承認してから。** 録ったときの絵の番号も詰める。
+
+    「0 を押す」は、タスクバーでブラウザに切り替えたときのクリックだった。
+    直すものではなく、消すものだった（D-062）。
+    """
+    import yaml
+
+    root = Path(resident.workspace.root)
+    shown = _shown(root, file)
+    data = yaml.safe_load(file.read_text(encoding="utf-8"))
+    steps = data.get("steps") if isinstance(data, dict) else None
+    if not isinstance(steps, list) or not (1 <= number <= len(steps)):
+        return _close(resident, "消す手順が見つかりませんでした", kind="failed")
+    gone = steps.pop(number - 1)
+    body = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    before = yaml.safe_dump([gone], allow_unicode=True, sort_keys=False).strip()
+    if not resident.approve("手順を消す",
+                            f"{shown} の {number} 手目を消します。\n\n{before}"):
+        return _close(resident, "手順は消しませんでした", kind="note")
+    from r10.agent.proposals import Proposal, Refused, apply
+
+    try:
+        apply(root, Proposal("edit", shown, f"{shown} の手順を消す", body=body, by="human"),
+              workspace=resident.workspace)
+    except Refused as exc:
+        return _close(resident, f"手順を消せませんでした: {exc}", kind="failed")
+    _renumber_shots(file, number)
+    resident.trail.add("approve", f"{shown} の {number} 手目「{step_name}」を消しました",
+                       before=before)
+    resident.workspace.reload()
+    reply = resident.ask("消しました。もう一度実行しますか？", [RERUN, END])
+    errand = resident.errand
+    if getattr(reply, "choice", "") == RERUN and errand is not None and errand.ran:
+        return Act("run", resident.workspace.program(Path(errand.ran)),
+                   why="要らない手順を消したので、もう一度")
+    return _close(resident, "要らない手順を消して終えました", kind="done")
+
+
+def _renumber_shots(file: Path, removed: int) -> None:
+    """消した手順の絵を消し、うしろの絵の番号を 1 つずつ詰める。"""
+    from r10.agent.record import SHOTS, shot_name
+
+    folder = Path(file).parent / SHOTS
+    if not folder.is_dir():
+        return
+    (folder / shot_name(removed)).unlink(missing_ok=True)
+    number = removed + 1
+    while (folder / shot_name(number)).exists():
+        (folder / shot_name(number)).rename(folder / shot_name(number - 1))
+        number += 1
 
 
 def seek_target(failure: dict[str, Any], heard: list[str]) -> str:
