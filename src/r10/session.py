@@ -69,9 +69,31 @@ class Journal:
         (root / "logs").mkdir(parents=True, exist_ok=True)
         self.master = root / "logs" / LOG_NAME
         self.name = name
+        # 書く前に伏せる文字（Publisher の依頼の本文など、D-064）。
+        self.redact: list[str] = []
+
+    def hide(self, text: str) -> None:
+        """``text`` をログに書かない。書くときは ``<本文 N 文字>`` にする。
+
+        そのままの形と、repr で改行が ``\\n`` になった形の両方を伏せる
+        （貼り付けの手順は repr で本文をログに書く）。
+        """
+        if not text:
+            return
+        for form in (text, repr(text)[1:-1]):
+            if form and form not in self.redact:
+                self.redact.append(form)
+        self.redact.sort(key=len, reverse=True)
+        self._mask = f"<本文 {len(text)} 文字>"
+
+    def _hidden(self, message: str) -> str:
+        for secret in self.redact:
+            message = message.replace(secret, getattr(self, "_mask", "<伏せました>"))
+        return message
 
     def write(self, message: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
+        message = self._hidden(message)
         line = f"{stamp} {message}"
         self.lines.append(line)
         try:
@@ -94,6 +116,16 @@ class Journal:
             self.write(f"shot   撮れませんでした: {exc}")
 
     def close(self, result: RunResult) -> None:
+        if self.redact:
+            # 結果の要約・止まった理由・返り値にも本文が入りうる（照合の失敗は
+            # 期待と実際を並べて書く）。記録とパンくずに渡る前に伏せる。
+            result.summary = self._hidden(result.summary)
+            if result.failure:
+                result.failure = {k: self._hidden(v) if isinstance(v, str) else v
+                                  for k, v in result.failure.items()}
+            result.outputs = {k: self._hidden(v) if isinstance(v, str) else v
+                              for k, v in result.outputs.items()}
+            result.variables = dict(result.outputs)
         try:
             (self.folder / "log.txt").write_text("\n".join(self.lines) + "\n",
                                                  encoding="utf-8")
@@ -109,6 +141,7 @@ def _marked(scenario) -> bool:
     return any(step.verb in ("judge", "point") for step in flatten(scenario))
 
 
+
 def _safe(text: str) -> str:
     keep = "".join(c for c in text if c.isalnum() or c in "ー_")
     return keep[:24] or "step"
@@ -122,7 +155,8 @@ class Session:
                  confirm: Callable[[str], bool] | None = None,
                  ocr: str | None = None, dry: bool = False,
                  assume_yes: bool = False, shots: bool = True,
-                 judge: Any | None = None, trail: "Trail | None" = None):
+                 judge: Any | None = None, trail: "Trail | None" = None,
+                 redact: tuple[str, ...] = ()):
         self.workspace = workspace
         self.control = control or Control()
         self.ask = ask
@@ -131,6 +165,7 @@ class Session:
         self.dry = dry
         self.assume_yes = assume_yes
         self.shots = shots
+        self.redact = tuple(redact)  # ログに書かない文字（D-064）
         self.steps_done = 0
         self.failure: dict[str, Any] = {}
         self.steps_total = 0
@@ -168,6 +203,8 @@ class Session:
         started = datetime.now()
         clock = time.monotonic()
         journal = Journal(self.workspace.root, program.address, started)
+        for secret in self.redact:
+            journal.hide(secret)
         self.journal = journal
         self.failure = {}
         journal.write(f"run    {program.address} 開始"

@@ -124,13 +124,39 @@ _OFFSET = re.compile(r"^(今日|昨日|明日)(?:\s*([+-])\s*(\d+)\s*(日|週|�
 _UNIT = {"日": "d", "週": "w", "月": "M", "年": "y"}
 
 
+@dataclass(frozen=True)
+class AskFor:
+    """既定値の代わりに「人に聞く」印。``@input 本文 = 聞く`` など（D-063）。
+
+    ``kind`` は聞き方:
+        text     文章を聞く（書くか話す）
+        account  登録したアカウントから選ぶ（``arg`` は x / youtube …）
+    渡されていれば聞かない——Publisher から届いた依頼は全部そろっている。
+    """
+
+    kind: str
+    arg: str = ""
+
+    def __str__(self) -> str:  # ログに出るとき
+        return f"（聞く: {self.kind}{' ' + self.arg if self.arg else ''}）"
+
+
+_ACCOUNT = re.compile(r"^アカウント\(\s*([a-z]+)\s*\)$")
+
+
 def default_value(text: str, now: datetime) -> Any:
     """``@input 対象日 = 今日`` の右側を値にする。
 
     日本語の日付語だけを特別扱いし、それ以外はそのまま文字列。上位層に式評価を
-    持ち込まないための割り切り。
+    持ち込まないための割り切り。``聞く`` と ``アカウント(x)`` は値ではなく
+    「走らせるときに人に聞く」印（:class:`AskFor`）。
     """
     text = text.strip()
+    if text == "聞く":
+        return AskFor("text")
+    account = _ACCOUNT.match(text)
+    if account:
+        return AskFor("account", account.group(1))
     if text.startswith(("'", '"')) and text[-1:] == text[:1]:
         return text[1:-1]
     if re.fullmatch(r"-?\d+", text):
@@ -234,12 +260,17 @@ class Interpreter:
         for spec in program.inputs:
             name, _sep, default = (part.strip() for part in
                                    spec.partition("="))
+            value = default_value(default, self.now) if default else None
             if name in given:
                 env[name] = given[name]
-            elif default:
-                env[name] = default_value(default, self.now)
+            elif default and not isinstance(value, AskFor):
+                env[name] = value
             elif self.ask is not None:
-                env[name] = self.ask(name, None)
+                answer = self.ask(name, value)
+                if answer is None or answer == "":
+                    raise ProgramError(f"入力「{name}」が決まりませんでした",
+                                       where=program.address)
+                env[name] = answer
             else:
                 raise ProgramError(
                     f"入力「{name}」が渡されていません", where=program.address)

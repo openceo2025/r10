@@ -105,6 +105,9 @@ steps:
   confirm: "人に確認してもらう文"
   judge: {名前: {question: "決めたいこと", choices: ["案1", "案2"]}}
   point: "「保存」ボタン"                 判定器に場所を探させて押す（最後の手段）
+  browser: {account: "${input.アカウント}", url: "https://…"}   登録したアカウントの Chrome で開く
+  copy: 入力欄の中身                     欄の中身を全部コピーして読む（verify で照合する）
+  verify_account: "${read.アカウント.handle}"   画面の @ID でアカウントを照合する
   sleep: 1                               なるべく使わない（wait を使う）
 
 修飾子（動詞と同じ並びに書く）:

@@ -1616,6 +1616,9 @@ class Studio(tk.Tk):
                 pass
         if self.resident is not None and self.resident.busy:
             self.resident.stop()
+        server = getattr(self, "publisher", None)
+        if server is not None:
+            server.stop()
         try:
             self.overlay.hide()
         finally:
@@ -1671,11 +1674,81 @@ class Studio(tk.Tk):
         busy = (self.session is not None or self._scan_panel is not None
                 or self._watcher is not None
                 or (self.resident is not None and self.resident.busy))
+        if not busy and self.publish_next():
+            return  # Publisher の依頼を 1 件走らせた。予定は次の点検で
         if run and not busy:
             # 依頼の途中（人が問いに答えている）や録画の最中には走らせない。
             # 走らせると、録っている画面を r10 が押し、その結果が依頼の答として
             # 判定器に渡っていた（D-060）。次の点検でまた拾う。
             self.start_run([run[0]])
+
+    # -- Publisher の受け口（D-064） -----------------------------------------
+
+    def start_publisher(self) -> None:
+        """Publisher からの依頼を 127.0.0.1 で受け付け始める。"""
+        from r10.publisher import server as publisher_server
+        from r10.publisher.executor import Desk
+
+        self.desk = Desk(self.workspace.root,
+                         wake=lambda: self.after(0, self._publish_soon),
+                         log=lambda message: self.after(0, lambda: self.trail.add(
+                             "note", message)))
+        self._publication = None
+        self.publisher_state = "Publisher の受け口: 止まっています"
+        for record in self.desk.store.recover():
+            self.trail.add("failed", f"Publisher の依頼 {record.request_id} は実行中に"
+                                     "止まっていました。outcome_unknown にしました"
+                                     "（自動で投稿し直しません）")
+        if not publisher_server.enabled():
+            self.publisher_state = "Publisher の受け口: 切ってあります（R10_PUBLISHER=off）"
+            return
+        intake = publisher_server.Intake(capabilities=self.desk.capabilities,
+                                         submit=self.desk.submit, status=self.desk.status)
+        self.publisher = publisher_server.Server(intake)
+        try:
+            bound = self.publisher.start()
+        except OSError as exc:
+            self.publisher = None
+            self.publisher_state = f"Publisher の受け口: 開けません（{exc}）"
+            self.trail.add("failed", self.publisher_state)
+            return
+        self.publisher_state = f"Publisher の受け口: http://127.0.0.1:{bound}/api/v1/publisher/"
+
+    def _publish_soon(self) -> None:
+        """依頼が届いた。空いていればすぐ走らせる（次の点検を待たない）。"""
+        busy = (self.session is not None or self._scan_panel is not None
+                or self._watcher is not None
+                or (self.resident is not None and self.resident.busy))
+        if not busy:
+            self.publish_next()
+
+    def publish_next(self) -> bool:
+        """受け付けた Publisher の依頼を 1 件走らせる。走らせたら True。"""
+        desk = getattr(self, "desk", None)
+        if desk is None or self.session is not None:
+            return False
+        record = desk.next()
+        if record is None:
+            return False
+        procedure = desk.begin(record)
+        if procedure is None:
+            return False
+        program = self.workspace.program(self.workspace.programs_root / procedure.program)
+        if program is None:
+            desk.store.finish(record, "manual_required", error={
+                "code": "no_procedure", "retryable": False,
+                "message": "投稿する手順（プログラム）が読めませんでした"})
+            return False
+        from r10.publisher.executor import inputs_for
+
+        inputs = inputs_for(record)
+        self._publication = (record, procedure)
+        self.trail.add("run", f"Publisher の依頼 {record.request_id} を走らせます"
+                              f"（{record.platform}・{record.account_ref}・"
+                              f"本文 {record.text_length} 文字）")
+        self.start_job(program.address, lambda session: session.run(program, inputs),
+                       assume_yes=True, redact=(record.text,))
+        return True
 
     def start_scan(self, folder: Path) -> None:
         """管理画面を退かせて、画面の上に操作盤だけを残す。
@@ -1732,7 +1805,8 @@ class Studio(tk.Tk):
         self.start_job(f"（試し）{Path(folder).name}",
                        lambda session: session.try_element(folder, inputs))
 
-    def start_job(self, label: str, work) -> None:
+    def start_job(self, label: str, work, *, assume_yes: bool = False,
+                  redact: tuple[str, ...] = ()) -> None:
         """1 回の実行。走らせるものが何であれ、周りの世話はここで同じにする。
 
         丸を出し、管理画面を引っ込め、別スレッドで走らせ、終わったら画面へ戻す。
@@ -1751,6 +1825,10 @@ class Studio(tk.Tk):
             # 判断も、同じ 1 日の記録に並ぶ（D-045）。
             judge=self.judging(wake=False),
             trail=self.trail,
+            # Publisher の依頼: 人は Publisher で最終承認している。本文はログに
+            # 書かない（D-064）。人が頼んだ実行ではどちらも既定のまま。
+            assume_yes=assume_yes,
+            redact=redact,
         )
         from r10.studio.overlay import RUN
 
@@ -1786,7 +1864,13 @@ class Studio(tk.Tk):
         # 消えると「もう話しかけられない」に見える（D-049）。
         self.overlay.set_level(0.0)
         self.overlay.set_mode(IDLE)
-        if self.resident is not None:
+        publication, self._publication = getattr(self, "_publication", None), None
+        if publication is not None:
+            record, procedure = publication
+            self.desk.end(record, result, procedure)
+            self.trail.add("note", f"Publisher の依頼 {record.request_id}: "
+                                   f"{self.desk.store.get(record.request_id).status}")
+        elif self.resident is not None:
             self._close_errand(result)
         show_editors(getattr(self, "_hidden_editors", []))
         self._hidden_editors = []
@@ -1880,12 +1964,79 @@ class Studio(tk.Tk):
             if was_hidden and self.control is not None:
                 self.iconify()
 
-    def _ask(self, name: str, _default: Any) -> Any:
-        value = self._on_main(lambda: self._in_front(lambda: simpledialog.askstring(
-            "入力", f"「{name}」を入れてください", parent=self)))
+    def _ask(self, name: str, hint: Any = None) -> Any:
+        """実行の途中で、入力を人に聞く。
+
+        ``@input アカウント = アカウント(x)`` なら**登録したアカウントから選ばせる**。
+        ``@input 本文 = 聞く`` なら文章を書くか話してもらう（D-063）。
+        """
+        from r10.program import AskFor
+
+        if isinstance(hint, AskFor) and hint.kind == "account":
+            work = lambda: self._ask_account(name, hint.arg)  # noqa: E731
+        elif isinstance(hint, AskFor) and hint.kind == "text":
+            work = lambda: self._ask_text(name)  # noqa: E731
+        else:
+            work = lambda: simpledialog.askstring(  # noqa: E731
+                "入力", f"「{name}」を入れてください", parent=self)
+        value = self._on_main(lambda: self._in_front(work))
         if value is None and self.control is not None:
             self.control.abort()
         return value
+
+    def _ask_account(self, name: str, platform: str) -> str | None:
+        """登録したアカウントから選ばせる。返すのは ref（名前ではない）。"""
+        from r10 import accounts
+
+        mine = accounts.for_platform(platform)
+        if not mine:
+            messagebox.showwarning(
+                "アカウントが登録されていません",
+                f"{platform} のアカウントが 1 つも登録されていません。\n"
+                "「つなぎ先」タブで、アカウントと Chrome のプロファイルを"
+                "登録してください。", parent=self)
+            return None
+        reply = self._open_answer(f"「{name}」はどれですか？", [a.choice for a in mine],
+                                  "登録してあるアカウントです。ここに無いものは"
+                                  "「つなぎ先」タブで登録してください。")
+        chosen = next((a for a in mine if a.choice == reply.choice), None)
+        return chosen.ref if chosen is not None else None
+
+    def _ask_text(self, name: str) -> str | None:
+        """文章を聞く。**書いたとおりに（1 文字も変えずに）使う。**
+
+        話して答えたら、聞き取った文字を欄に入れて見せ直す。声の書き起こしを
+        そのまま投稿に使うと、聞き違いがそのまま世に出る。
+        """
+        from r10.studio.answer import AnswerDialog, Reply
+
+        def ask(note: str, initial: str = "") -> Reply:
+            box: dict[str, Any] = {}
+            dialog = AnswerDialog(self, f"「{name}」を書いてください（話してもよい）", (),
+                                  note=note, multiline=True, initial=initial,
+                                  on_done=lambda reply: box.setdefault("reply", reply))
+            self._asking = dialog
+            try:
+                self.wait_window(dialog)
+            finally:
+                self._asking = None
+            return box.get("reply") or Reply(stopped=True)
+
+        reply = ask("書いたとおりに、1 文字も変えずに使います。")
+        if reply.stopped:
+            return None
+        if reply.text.strip():
+            return reply.text
+        if reply.wav:
+            from r10.judge.hearing import transcribe
+
+            heard = transcribe(self.judging(), reply.wav)
+            again = ask("聞き取った文字です。直してから「送る」を押してください。"
+                        "このとおりに使います。", initial=heard)
+            if again.stopped or not again.text.strip():
+                return None
+            return again.text
+        return None
 
     def _confirm(self, message: str) -> bool:
         return bool(self._on_main(lambda: self._in_front(lambda: messagebox.askokcancel(
@@ -2804,6 +2955,7 @@ def main(argv: list[str] | None = None) -> int:
         app.destroy()
         print("selftest ok")
         return 0
+    app.start_publisher()  # Publisher の受け口も、画面が開いている間だけ（D-064）
     app.start_timer()  # 予定の点検は、画面が開いている間だけ動く
     app.mainloop()
     return 0

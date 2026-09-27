@@ -80,6 +80,8 @@ class Hands:
         self.log = log or (lambda *_: None)
         self.guard: Callable[[], str | None] | None = guard
         self.actions: list[tuple[str, Any]] = []
+        # dry のとき copy_all が返す中身（テストで入力欄の中身を決めるため）
+        self.clipboard = ""
 
     def _check(self) -> None:
         if self.dry or self.guard is None:
@@ -152,6 +154,35 @@ class Hands:
         # clipboard synchronously and lose a value written microseconds earlier.
         time.sleep(0.05)
         _gui().hotkey("ctrl", "v")
+
+    def copy_all(self, *, after: str = "end") -> str:
+        """いま入力の入っている欄の中身を**全部**コピーして返す（ctrl+a → ctrl+c）。
+
+        投稿の前に「入れた本文が、そのまま欄に入っているか」を完全一致で確かめる
+        ため。OCR では 1 文字の違い（全角・半角、残っていたメンション）を見落とす。
+        先にクリップボードを目印で埋めておき、目印のまま戻ってきたら**コピーでき
+        なかった**と言う——前にコピーしてあった別の文字を、欄の中身と取り違え
+        ないように（D-063）。``after`` は選択を外すキー（既定 end）。
+        """
+        self._record("copy", after)
+        if self.dry:
+            return self.clipboard
+        import pyperclip
+
+        mark = f"<r10:{time.monotonic_ns()}>"
+        pyperclip.copy(mark)
+        time.sleep(0.05)
+        gui = _gui()
+        gui.hotkey("ctrl", "a")
+        gui.hotkey("ctrl", "c")
+        time.sleep(0.25)
+        text = pyperclip.paste()
+        if after:
+            gui.press(after)
+        if text == mark:
+            raise InputError("欄の中身をコピーできませんでした（入力欄にカーソルが"
+                             "ありません）")
+        return text
 
     def key(self, combo: str) -> None:
         self._record("key", combo)

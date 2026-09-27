@@ -1,0 +1,225 @@
+"""受け付けた依頼を走らせ、結果を状態に直す（D-064）。
+
+走らせるのは**人が使うのと同じプログラム**（``programs/X/投稿する``）。
+Publisher のために別の道を作らない——人が声で頼んで直してきた手順が、その
+まま Publisher の依頼にも効くように。
+
+違うのは 3 つだけ。
+
+* 人への確認（confirm:）は省く。**人は Publisher で最終承認している**
+* 本文をログに書かない（``<本文 N 文字>`` に伏せる）
+* 結果を状態に直すときに、**戻れない一手（Ctrl+Enter）**の前か後かを見る。
+  前で止まったなら何も送っていない（failed）。後なら送ったかもしれない
+  （outcome_unknown）——**自動で投稿し直さない**
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from r10.publisher import protocol
+from r10.publisher.protocol import Refusal
+from r10.publisher.store import Record, Store
+
+
+@dataclass(frozen=True)
+class Procedure:
+    """あるサービスに投稿する手順。"""
+
+    program: str  # programs/ からの場所（"X/投稿する"）
+    element: str  # 戻れない一手のある実行要素の name
+    element_file: str  # elements/ からの場所
+    commit_key: str = "ctrl+enter"  # 戻れない一手
+
+    def commit_step(self, root: Path) -> int:
+        """戻れない一手が、実行要素の何手目か（1 から）。見つからなければ 1。
+
+        見つからないときは**いちばん前**とみなす——どこで止まっても「送った
+        かもしれない」側に倒れる。
+        """
+        try:
+            data = yaml.safe_load((root / "elements" / self.element_file / "element.yaml")
+                                  .read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return 1
+        for index, step in enumerate((data or {}).get("steps") or [], start=1):
+            if isinstance(step, dict) and str(step.get("key", "")).strip() == self.commit_key:
+                return index
+        return 1
+
+
+PROCEDURES = {
+    "x": Procedure(program="X/投稿する", element="x.投稿する", element_file="x/投稿する"),
+}
+# 失敗の理由のうち、**何も送っていないなら**もう一度頼んでよいもの。
+RETRYABLE = ("wrong_window", "timeout", "not_found")
+
+
+def has_procedure(root: Path, platform: str) -> bool:
+    procedure = PROCEDURES.get(platform)
+    return bool(procedure) and (root / "programs" / procedure.program / "program.r10").exists()
+
+
+def inputs_for(record: Record) -> dict[str, Any]:
+    return {"アカウント": record.account_ref, "本文": record.text}
+
+
+def outcome(result, procedure: Procedure, root: Path) -> tuple[str, dict[str, Any] | None]:
+    """走らせた結果を、プロトコルの状態に直す。**分からないものを成功と言わない。**"""
+    status = getattr(result, "status", "")
+    if status == "ok":
+        return "succeeded", None
+    failure = dict(getattr(result, "failure", {}) or {})
+    reason = str(failure.get("reason") or "")
+    if status == "stopped":
+        return "outcome_unknown", {
+            "code": "stopped_by_operator", "retryable": False,
+            "message": "実行中に人が止めました。投稿されたかどうか、画面で確かめてください"}
+    sent = (failure.get("element") == procedure.element
+            and int(failure.get("step") or 0) >= procedure.commit_step(root))
+    if sent:
+        return "outcome_unknown", {
+            "code": "sent_but_unconfirmed", "retryable": False,
+            "message": "投稿の操作のあとで、送信できたことを確かめられませんでした。"
+                       "投稿されたかどうか、画面で確かめてください（自動で投稿し直しません）"}
+    if not failure:  # 何も走らせる前に止めた（足りないもの・読めないプログラム）
+        return "failed", {"code": "not_started", "retryable": False,
+                          "message": "R10 が走り出す前に止まりました（投稿はしていません）"}
+    return "failed", {
+        "code": {"wrong_account": "account_not_verified", "verify_failed": "content_not_verified",
+                 "no_account": "unknown_account_ref", "preflight": "not_started"}
+        .get(reason, reason or "failed_before_posting"),
+        "retryable": reason in RETRYABLE,
+        "message": {"wrong_account": "画面のアカウントが、依頼のアカウントと一致しませんでした"
+                                     "（投稿していません）",
+                    "verify_failed": "投稿欄の中身が本文と一致しなかったので止めました"
+                                     "（投稿していません）"}
+        .get(reason, "投稿の操作の手前で止まりました（投稿はしていません）")}
+
+
+class Desk:
+    """受け口と実行の間。管理画面が 1 つ持つ。"""
+
+    def __init__(self, root: Path, *, store: Store | None = None,
+                 accounts_get: Callable[[str], Any] | None = None,
+                 accounts_for: Callable[[str], list] | None = None,
+                 wake: Callable[[], None] | None = None,
+                 log: Callable[[str], None] | None = None):
+        from r10 import accounts
+
+        self.root = Path(root)
+        self.store = store or Store()
+        self.accounts_get = accounts_get or accounts.get
+        self.accounts_for = accounts_for or accounts.for_platform
+        self.wake = wake or (lambda: None)
+        self.log = log or (lambda _m: None)
+
+    # -- 受け口から --------------------------------------------------------
+
+    def submit(self, body: bytes) -> tuple[int, dict[str, Any]]:
+        raw = protocol.parse(body)
+        request_id = str(raw.get("request_id") or "")
+        # **同じ request_id の再送は、中身を確かめ直す前に見る。** 受け付けたあと
+        # でアカウントの登録が変わっても、再送に別の答を返さない。
+        if protocol.REQUEST_ID.match(request_id):
+            known = self.store.get(request_id)
+            if known is not None:
+                if known.request_hash != protocol.request_hash(raw):
+                    raise Refusal("request_id_conflict",
+                                  "同じ request_id で、中身の違う依頼がすでに届いています",
+                                  http=409)
+                return 200, known.public()
+        publication = protocol.check(raw, accounts_get=self.accounts_get)
+        try:
+            protocol.support(publication,
+                             has_procedure=lambda p: has_procedure(self.root, p))
+        except Refusal as refusal:
+            if refusal.status == "manual_required":
+                record = self.store.remember_refusal(publication, refusal)
+                self.log(f"publisher {publication.request_id}: manual_required（{refusal.code}）")
+                return 200, record.public()
+            raise
+        record, _fresh = self.store.admit(publication)
+        self.log(f"publisher {record.request_id}: 受け付けました（{record.platform}・"
+                 f"{record.account_ref}・本文 {record.text_length} 文字・"
+                 f"{record.content_fingerprint[:19]}…）")
+        self.wake()
+        return 202, record.public()
+
+    def status(self, request_id: str) -> dict[str, Any] | None:
+        record = self.store.get(request_id)
+        return record.public() if record is not None else None
+
+    def capabilities(self) -> dict[str, Any]:
+        platforms: dict[str, Any] = {}
+        for platform in protocol.PLATFORMS:
+            ready = has_procedure(self.root, platform)
+            registered = [{"account_ref": a.ref, "handle": a.handle or None,
+                           "status": "registered"} for a in self.accounts_for(platform)]
+            if platform == "x" and ready:
+                platforms[platform] = {
+                    "supported": True,
+                    "operations": ["post_text"],
+                    "required": ["destination.account_ref", "content.text",
+                                 "execution.content_fingerprint",
+                                 "execution.package_fingerprint", "execution.approved_at"],
+                    "media": {"supported": False,
+                              "reason": "メディア添付の手順を確かめるまで受け付けません"},
+                    "limits": {"text_weighted_length": protocol.X_LIMIT,
+                               "long_post_option": "platform_options.x_long_post"},
+                    "accounts": registered,
+                    "auth": {"method": "chrome_profile",
+                             "note": "R10 は資格情報を持たない。登録した Chrome の"
+                                     "プロファイルに人がログインしておく"},
+                }
+            else:
+                platforms[platform] = {
+                    "supported": False, "status": "manual_required",
+                    "reason": f"{platform} に投稿する手順が R10 にまだありません",
+                    "accounts": registered,
+                }
+        return {"protocol_version": protocol.VERSION, "platforms": platforms,
+                "execution": {"async": True,
+                              "runs_when": "R10 の管理画面が開いていて、ほかの実行・依頼・"
+                                           "録画が無いとき（画面を占有するので 1 件ずつ）"},
+                "states": list(protocol.STATES)}
+
+    # -- 走らせる側 ---------------------------------------------------------
+
+    def next(self) -> Record | None:
+        waiting = self.store.waiting()
+        return waiting[0] if waiting else None
+
+    def begin(self, record: Record) -> Procedure | None:
+        """走らせる直前にもう一度確かめる。だめなら記録を閉じて None。"""
+        self.store.move(record, "validating")
+        procedure = PROCEDURES.get(record.platform)
+        account = self.accounts_get(record.account_ref)
+        if procedure is None or not has_procedure(self.root, record.platform):
+            self.store.finish(record, "manual_required", error={
+                "code": "no_procedure", "retryable": False,
+                "message": f"{record.platform} に投稿する手順が R10 にありません"})
+            return None
+        if account is None:
+            self.store.finish(record, "failed", error={
+                "code": "unknown_account_ref", "retryable": False,
+                "message": "account_ref の登録がなくなっていました（投稿していません）"})
+            return None
+        record.verified_handle = ""
+        self.store.move(record, "publishing")
+        return procedure
+
+    def end(self, record: Record, result, procedure: Procedure) -> Record:
+        status, error = outcome(result, procedure, self.root)
+        handle = ""
+        if status == "succeeded":
+            account = self.accounts_get(record.account_ref)
+            handle = getattr(account, "handle", "") or ""
+        done = self.store.finish(record, status, error=error, verified_handle=handle)
+        self.log(f"publisher {record.request_id}: {status}"
+                 + (f"（{error['code']}）" if error else ""))
+        return done

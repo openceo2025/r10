@@ -146,6 +146,21 @@ class FrontBox:
 front_box = FrontBox()
 
 
+class _Lines(tk.Text):
+    """複数行の欄。``get()`` と ``insert(0, …)`` を 1 行の欄と同じ形で使える。
+
+    **前後の空白も改行も削らない**——投稿の本文は 1 文字も変えずに使う（D-063）。
+    """
+
+    def get(self, *args):  # noqa: D102
+        if args:
+            return super().get(*args)
+        return super().get("1.0", "end-1c")
+
+    def insert(self, index, chars, *args):  # noqa: D102
+        return super().insert("1.0" if index == 0 else index, chars, *args)
+
+
 class AnswerDialog(tk.Toplevel):
     """1 つの問いと、その答え方ぜんぶ。
 
@@ -155,7 +170,8 @@ class AnswerDialog(tk.Toplevel):
 
     def __init__(self, app: Any, question: str, choices: Sequence[str] = (),
                  *, on_done: Callable[[Reply], None], note: str = "",
-                 picture: bytes | None = None):
+                 picture: bytes | None = None, multiline: bool = False,
+                 initial: str = ""):
         super().__init__(app)
         self.app = app
         self.on_done = on_done
@@ -211,10 +227,19 @@ class AnswerDialog(tk.Toplevel):
         tk.Label(self, text="自由に書く / 話す / 画面を見せる（混ぜて使えます）",
                  bg=BG, fg=SUB, font=UI_SMALL, anchor="w").pack(
             fill="x", padx=18, pady=(6, 2))
-        self.entry = tk.Entry(self, font=UI, bg=CARD, fg=INK, bd=0,
-                              highlightthickness=1, highlightbackground=LINE)
-        self.entry.pack(fill="x", padx=18, ipady=6)
-        self.entry.bind("<Return>", lambda _e: self.send())
+        if multiline:
+            # 投稿の本文のように、改行ごと 1 文字も変えずに使う文章を聞くとき。
+            self.entry = _Lines(self, font=UI, bg=CARD, fg=INK, bd=0, height=6,
+                                wrap="word", highlightthickness=1,
+                                highlightbackground=LINE)
+            self.entry.pack(fill="x", padx=18)
+        else:
+            self.entry = tk.Entry(self, font=UI, bg=CARD, fg=INK, bd=0,
+                                  highlightthickness=1, highlightbackground=LINE)
+            self.entry.pack(fill="x", padx=18, ipady=6)
+            self.entry.bind("<Return>", lambda _e: self.send())
+        if initial:
+            self.entry.insert(0, initial)
         self.entry.focus_set()
 
         self.extra = tk.Label(self, text="", bg=BG, fg=GOOD, font=UI_SMALL,
@@ -240,14 +265,17 @@ class AnswerDialog(tk.Toplevel):
 
     # -- 答える ------------------------------------------------------------
 
+    def _text(self) -> str:
+        text = self.entry.get()
+        return text if isinstance(self.entry, _Lines) else text.strip()
+
     def pick(self, index: int) -> None:
-        self._finish(Reply(text=self.entry.get().strip(), wav=self.wav,
+        self._finish(Reply(text=self._text(), wav=self.wav,
                            png=self.png, choice=self.choices[index],
                            index=index))
 
     def send(self) -> None:
-        self._finish(Reply(text=self.entry.get().strip(), wav=self.wav,
-                           png=self.png))
+        self._finish(Reply(text=self._text(), wav=self.wav, png=self.png))
 
     def stop(self) -> None:
         self._finish(Reply(stopped=True))

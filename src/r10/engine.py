@@ -16,6 +16,7 @@ Two behaviours here are load-bearing rather than incidental:
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -32,7 +33,8 @@ from r10.variables import Context, VariableError, expand, expand_deep
 VERBS = (
     "launch", "window", "click", "click_near", "click_cell", "type", "paste",
     "key", "wait", "wait_gone", "scroll", "scroll_until", "read", "verify",
-    "confirm", "sleep", "uses", "image", "judge", "point",
+    "confirm", "sleep", "uses", "image", "judge", "point", "browser", "copy",
+    "verify_account",
 )
 MODIFIERS = (
     "say", "timeout", "retry", "optional", "in_section", "until",
@@ -61,9 +63,15 @@ JUDGE_KEYS = ("question", "choices", "rows", "in_section", "until", "look",
 ROWS_KEYS = ("in_table", "columns", "where", "in_section", "until")
 # `point` は**判定器に場所を探させて押す**（画面を 4 分割して選ばせる、D-059）。
 POINT_KEYS = ("what", "in_section", "unsure")
+# `browser` は**登録したアカウントのプロファイルで、URL を新しいタブに開く**（D-063）。
+BROWSER_KEYS = ("account", "url", "title", "as")
+# `copy` は**入力欄の中身を全部コピーして読む**（完全一致で確かめるため、D-063）。
+COPY_KEYS = ("name", "after")
 # 人が確かめられる数に抑える。これを超える表は where で絞ってもらう。
 MAX_MARKS = 20
 DEFAULT_TIMEOUT = 10.0
+# 見るだけの手順で、前面を外れた窓を取り返してよい回数（1 回の実行あたり）。
+RECLAIMS = 3
 POLL_INTERVAL = 0.4
 
 
@@ -559,6 +567,35 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
                     where))
             else:
                 _check_part(name, where, out, folder)
+        elif step.verb == "browser":
+            spec = step.argument
+            if not isinstance(spec, dict):
+                out.append(Diagnostic(
+                    "error", "browser は {account:, url:} です", where))
+            else:
+                unknown = set(spec) - set(BROWSER_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"browser の不明なキー: {', '.join(sorted(unknown))}", where))
+                for key in ("account", "url"):
+                    if not str(spec.get(key) or "").strip():
+                        out.append(Diagnostic("error", f"browser に {key} がありません", where))
+                url = str(spec.get("url") or "")
+                if url and not url.startswith(("https://", "${")):
+                    out.append(Diagnostic("error", "browser の url は https:// で始めます",
+                                          where))
+        elif step.verb == "copy":
+            spec = step.argument
+            name = spec.get("name") if isinstance(spec, dict) else spec
+            if isinstance(spec, dict):
+                unknown = set(spec) - set(COPY_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"copy の不明なキー: {', '.join(sorted(unknown))}", where))
+            if not isinstance(name, str) or not name.strip():
+                out.append(Diagnostic(
+                    "error", "copy は読んだ中身を入れる名前です（例: copy: 入力欄の中身）",
+                    where))
         elif step.verb == "point":
             spec = step.argument
             if isinstance(spec, dict):
@@ -602,6 +639,13 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
         if step.verb in ("read", "judge") and isinstance(step.argument, dict)
         for name in step.argument
     }
+    # copy: と browser: も値を作る（copy は名前、browser は as の名前）
+    for step in items:
+        if step.verb == "copy":
+            spec = step.argument
+            produced.add(str(spec.get("name") if isinstance(spec, dict) else spec))
+        elif step.verb == "browser" and isinstance(step.argument, dict):
+            produced.add(str(step.argument.get("as") or "アカウント"))
     for name in scenario.outputs:
         if name not in produced:
             out.append(
@@ -762,6 +806,9 @@ class Runner:
         self.situation = situation
         # 狙っている窓。手を出す前に毎回これが前面にあるか確かめる。
         self.window_handle: int | None = None
+        # 見るだけの手順で窓を取り返した回数。人が使っている PC で r10 が前面を
+        # 奪い合わないよう、1 回の実行で RECLAIMS 回まで（D-063）。
+        self._reclaims = 0
         self.window_title: str = ""
         self.capture_region: Region | None = None
         self.reads: dict[str, Any] = {}
@@ -776,7 +823,7 @@ class Runner:
         # 見るときも窓を確かめる。覆われた窓の矩形を撮ると、別のアプリの
         # ピクセルを読んで「文字が見つかりません」と報告してしまう。的外れな
         # 失敗を 30 秒待ってから出すより、その場で理由を言う方がいい。
-        problem = self._window_guard()
+        problem = self._guard_for_looking()
         if problem:
             raise StepFailure("✗ " + problem, reason="wrong_window")
         return self.eyes.look(self.capture_region, fresh=fresh)
@@ -1121,6 +1168,134 @@ class Runner:
         self.eyes.blink()
         return f"「{box.text}」 ({x}, {y})"
 
+    def _do_browser(self, step: Step) -> str:
+        """``browser: {account:, url:}`` — 登録したアカウントの窓で URL を開く（D-063）。
+
+        4 つの Chrome がそれぞれ X を開いていると、題名で窓を探すと**どれでも
+        当たる**。題名では探さない。そのアカウントのプロファイルに新しいタブを
+        開かせ、**そのとき前面に出た窓**を掴む。以後の手順はその窓だけに打つ
+        （窓の見張りが付く）。
+
+        アカウントは登録簿（:mod:`r10.accounts`）の ref の完全一致。見つから
+        なければ止まる。見つかったアカウントは ``as``（既定「アカウント」）に
+        入り、``${read.アカウント.handle}`` で照合に使える。
+        """
+        from r10 import accounts
+        from r10 import window as win
+
+        spec = expand_deep(step.argument, self.ctx)
+        ref = str(spec.get("account") or "").strip()
+        url = str(spec.get("url") or "").strip()
+        hint = str(spec.get("title") or "")
+        name = str(spec.get("as") or "アカウント")
+        account = accounts.get(ref)
+        if account is None:
+            known = "、".join(f"{a.ref}（{a.label}）" for a in accounts.load()) or "なし"
+            raise StepFailure(
+                f"✗ {step.label}: アカウント「{ref}」が登録されていません\n"
+                f"  登録されているもの: {known}\n"
+                "  対処: 管理画面の「つなぎ先」か `r10 accounts add` で登録してください",
+                reason="no_account")
+        self.reads[name] = account.as_read()
+        self.ctx.reads[name] = account.as_read()
+        if self.dry:
+            return f"（dry のため開きません: {account.choice} で {url}）"
+        before = _browser_windows(win)
+        try:
+            accounts.open_url(account, url)
+        except accounts.AccountError as exc:
+            raise StepFailure(f"✗ {step.label}: {exc}", reason="not_found") from exc
+        # **どの窓が開いたかは、題名が変わった窓で見分ける。** 実測: Chrome は
+        # そのプロファイルの窓に新しいタブを足すが、窓を前面には出さない
+        # （Windows が、裏のプロセスが前面を奪うのを止める）。そのタブの題名は
+        # 一瞬「x.com/compose/post」になり、読み込み後に元の「Home / X」に戻る
+        # ことがある。だから 0.1 秒ごとに見て、**最初に変わった窓**を掴む。
+        deadline = self.clock() + max(step.timeout, 15.0)
+        info = None
+        while self.clock() < deadline and info is None:
+            now = _browser_windows(win)
+            changed = [handle for handle, title in now.items()
+                       if before.get(handle) != title and (not hint or hint in title
+                                                           or "/" in title)]
+            if len(changed) == 1:
+                info = next((w for w in win.list_windows() if w.handle == changed[0]), None)
+            elif len(changed) > 1:
+                raise StepFailure(
+                    f"✗ {step.label}: 開いたのと同時に、ほかの Chrome の窓も変わりました。"
+                    "どれが開いた窓か決められないので止めます", reason="wrong_window")
+            else:
+                self.sleeper(0.1)
+        if info is None:
+            raise StepFailure(
+                f"✗ {step.label}: {account.choice} の Chrome に新しいタブが開きませんでした"
+                f"（{url}）\n"
+                "  対処: そのプロファイルでログインしているか、Chrome が開けるかを"
+                "確かめてください", reason="wrong_window")
+        if self.activate_windows:
+            info = win.activate(info)
+        self.window_handle = info.handle
+        self.window_title = info.title
+        self.hands.guard = self._window_guard
+        self.capture_region = info.region
+        self.eyes.blink()
+        return f"{account.choice} の窓: {info.title}"
+
+    def _do_verify_account(self, step: Step) -> str:
+        """``verify_account: "${read.アカウント.handle}"`` — 画面の @ID で照合する。
+
+        **違うアカウントで投稿しない**ための最後の関所（D-063）。
+
+        * 探すのは**アカウントの場所**（既定は窓の左下 = X の自分のアカウント
+          表示）。タイムラインに出てくる他人の @ID と取り違えない
+        * @ の後ろの**ひとかたまり全体**が一致すること。「@moru」は
+          「@moru_novel」に含まれるが、一致とはみなさない
+        * OCR が取り違えやすい字（0 と o、1 と l）だけは同じとみなす。実測で
+          「@openceo2025」が「@0PenCe02025」と読まれた
+        """
+        spec = expand_deep(step.argument, self.ctx)
+        handle = str(spec.get("handle") if isinstance(spec, dict) else spec).strip()
+        area = str(spec.get("area", "left_bottom")) if isinstance(spec, dict) else "left_bottom"
+        handle = handle.lstrip("@")
+        if not handle:
+            raise StepFailure(f"✗ {step.label}: 照合する @ID がありません", reason="parse")
+        screen = self._look()
+        region = self.capture_region
+        seen = handles_in(screen.boxes, region, area)
+        if _same_handle(handle, seen):
+            return f"@{handle} を確かめました"
+        if self.dry:
+            return f"（dry: @{handle} は画面に見えていません。見えたもの: {seen}）"
+        raise StepFailure(
+            f"✗ {step.label}: アカウントが @{handle} であることを確かめられません\n"
+            f"  画面（{AREAS.get(area, area)}）に見えた @ID: {'、'.join(seen) or 'なし'}\n"
+            "  違うアカウントで投稿しないよう、ここで止めました。\n"
+            "  対処: 窓を広げて左下にアカウントが出るようにするか、登録した"
+            "プロファイルと @ID の組み合わせを確かめてください",
+            reason="wrong_account")
+
+    def _do_copy(self, step: Step) -> str:
+        """``copy: 名前`` — いまの入力欄の中身を全部コピーして ``名前`` に入れる。
+
+        ``verify: {名前: "${input.本文}"}`` と組み合わせて、入れた文字が**その
+        まま**欄に入っているかを確かめる（残っていたメンションや、変換で変わった
+        文字を見つけるため、D-063）。改行は \\n にそろえ、末尾の改行は落とす。
+        """
+        from r10.input import InputError
+
+        spec = step.argument
+        name = str(spec.get("name") if isinstance(spec, dict) else spec).strip()
+        after = str(spec.get("after", "end")) if isinstance(spec, dict) else "end"
+        if self.dry:
+            return f"（dry のためコピーしません: {name}）"
+        try:
+            text = self.hands.copy_all(after=after if after != "none" else "")
+        except InputError as exc:
+            raise StepFailure(f"✗ {step.label}: {exc}", reason="not_found") from exc
+        text = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        self.reads[name] = text
+        self.ctx.reads[name] = text
+        return f"{name}: {len(text)} 文字"
+
     def _do_point(self, step: Step) -> str:
         """``point: "説明"`` — 判定器に場所を探させて押す（D-059）。
 
@@ -1252,7 +1427,7 @@ class Runner:
         0.4 秒ごとにここへ来るので、1 回 8 秒の OCR を挟むと待つこと自体が
         できなくなる。
         """
-        problem = self._window_guard()
+        problem = self._guard_for_looking()
         if problem:
             raise StepFailure("✗ " + problem, reason="wrong_window")
         heading = step.modifiers.get("in_section") or self._default_section
@@ -1796,17 +1971,40 @@ class Runner:
         return resolved
 
     def _reclaim_window(self) -> None:
-        """人に問いかけたあとなど、意図的に前面を渡した場面から戻る。"""
+        """人に問いかけたあとなど、意図的に前面を渡した場面から戻る。
+
+        **ハンドルで探す。** 題名で探していたころは、browser: で掴んだ窓（掴んだ
+        瞬間の題名は「x.com/compose/post」のような読み込み中のもの）を二度と
+        見つけられなかった（D-063）。
+        """
         if self.window_handle is None or self.dry:
             return
         from r10 import window as win
 
-        info = win.find_window(self.window_title)
-        if info is not None and info.handle == self.window_handle:
+        info = next((w for w in win.list_windows() if w.handle == self.window_handle), None)
+        if info is not None:
             try:
                 win.activate(info)
             except win.WindowError:
                 pass
+
+    def _guard_for_looking(self) -> str | None:
+        """見るだけの手順の前の見張り。前面を外れていたら**一度だけ取り返す**。
+
+        待っている間に人がほかの窓を触ることはある（実際に、別のアカウントの
+        Chrome の窓が前に出て、待つ手順がその場で止まった）。見るだけなら取り
+        返してよい。ただし 1 回の実行で RECLAIMS 回まで——人がその PC を使って
+        いるなら、r10 は前面を奪い合わずに止まる。押す・打つ手順は、これまで
+        どおり 1 回でも外れていれば止まる（Hands の見張り）。
+        """
+        problem = self._window_guard()
+        if not problem or self._reclaims >= RECLAIMS or self.dry:
+            return problem
+        self._reclaims += 1
+        self.log(f"  前面を外れていたので、窓を取り返しました（{self._reclaims}/{RECLAIMS}）")
+        self._reclaim_window()
+        self.sleeper(0.3)
+        return self._window_guard()
 
     def _window_guard(self) -> str | None:
         """手を出してよいか。狙った窓が前面にあるときだけ。
@@ -1897,6 +2095,12 @@ class Runner:
             return Status.OK, self._do_click(step)
         if verb == "point":
             return Status.OK, self._do_point(step)
+        if verb == "browser":
+            return Status.OK, self._do_browser(step)
+        if verb == "copy":
+            return Status.OK, self._do_copy(step)
+        if verb == "verify_account":
+            return Status.OK, self._do_verify_account(step)
         if verb == "click_near":
             return Status.OK, self._do_click_near(step)
         if verb == "click_cell":
@@ -1914,3 +2118,37 @@ class Runner:
         if verb == "scroll_until":
             return Status.OK, self._do_scroll_until(step)
         raise StepFailure(f"✗ {step.label}: 未実装の動詞です: {verb}", reason="internal")
+
+
+# ---------------------------------------------------------------------------
+# アカウントの照合（verify_account、D-063）
+# ---------------------------------------------------------------------------
+
+AREAS = {"left_bottom": "左下", "anywhere": "窓全体"}
+_HANDLE = re.compile(r"@([A-Za-z0-9_]{1,30})")
+# OCR が取り違える字だけを寄せる。これ以外の違いは違うアカウントとみなす。
+_LOOKALIKE = str.maketrans({"0": "o", "1": "l", "i": "l"})
+
+
+def handles_in(boxes, region, area: str = "left_bottom") -> list[str]:
+    """画面の文字から @ID を拾う。``area`` の中の箱だけ。"""
+    out: list[str] = []
+    for box in boxes:
+        if region is not None and area == "left_bottom":
+            if box.x > region.x + region.w * 0.35 or box.y < region.y + region.h * 0.6:
+                continue
+        for found in _HANDLE.findall(box.text.replace(" ", "")):
+            if found not in out:
+                out.append(found)
+    return out
+
+
+def _same_handle(expected: str, seen: list[str]) -> bool:
+    key = expected.lower().translate(_LOOKALIKE)
+    return any(token.lower().translate(_LOOKALIKE) == key for token in seen)
+
+
+def _browser_windows(win) -> dict[int, str]:
+    """いま開いている Chrome の窓（ハンドル → 題名）。"""
+    return {w.handle: w.title for w in win.list_windows()
+            if "chrome" in (w.process or "").lower()}
