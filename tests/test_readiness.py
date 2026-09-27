@@ -256,3 +256,19 @@ def test_the_heard_text_is_cleaned_of_what_the_model_adds():
     assert inputs.clean("本文：テスト", "本文") == "テスト"
     assert inputs.clean("なし", "本文") == ""
     assert inputs.clean("1行目\n2行目", "本文") == "1行目\n2行目"  # 改行はそのまま
+
+
+def test_a_program_that_cannot_start_is_not_run_and_says_why(tmp_path, monkeypatch):
+    """アカウントを選ぶ入力があるのに、1 つも登録されていなければ走らせない（D-067）。"""
+    monkeypatch.setenv("R10_ACCOUNTS", str(tmp_path / "空.json"))
+    agent = _resident(tmp_path)
+    agent.confirm_runs = False
+    told: list[str] = []
+    agent._tell = told.append
+    agent.begin(None, None, said="X に投稿して")
+    agent.judge.backend.answers = {agent.choices()[0][0]: 9.0}
+    agent.descend(agent.choices()[1][0].program)
+    agent.judge.backend.answers[agent.choices()[0][0]] = 9.0
+    act = agent.walk()
+    assert act.kind == "done" and not agent.busy
+    assert told and "始められません" in told[0] and "空.json" in told[0]

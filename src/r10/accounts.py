@@ -82,6 +82,25 @@ def path() -> Path:
     return Path(os.environ.get("R10_ACCOUNTS") or Path(base) / "r10" / "accounts.json")
 
 
+def described_path() -> str:
+    """登録簿をどこに見に行くか、人に見せる形で。
+
+    「登録されていません」と言うときは、**どこを見てそう言ったのか**を必ず
+    添える。登録してあるのに見つからないとき（環境変数 R10_ACCOUNTS が
+    別のファイルを指している、など）に、その場で原因が分かる（D-067）。
+    """
+    where = str(path())
+    if os.environ.get("R10_ACCOUNTS"):
+        return f"{where}（環境変数 R10_ACCOUNTS で指定されています）"
+    return where
+
+
+def missing_message(platform: str) -> str:
+    """そのサービスのアカウントが 1 つも無いときの、人に見せる 1 文。"""
+    return (f"{platform} のアカウントが 1 つも登録されていません（見た場所: "
+            f"{described_path()}）。「つなぎ先」タブで登録してください")
+
+
 def load(where: Path | None = None) -> list[Account]:
     where = where or path()
     try:

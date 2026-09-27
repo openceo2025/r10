@@ -173,6 +173,11 @@ class ConnectionsView(tk.Frame):
             child.destroy()
         tk.Label(self.listing, text="登録してあるアカウント", bg=BG, fg=INK, font=UI_BOLD,
                  anchor="w").pack(fill="x")
+        # 置き場所も出す。登録したのに「無い」と言われたとき、どこを見ているかが
+        # 分かる（D-067）。
+        tk.Label(self.listing, text=f"置き場所: {accounts.described_path()}", bg=BG,
+                 fg=SUB, font=UI_SMALL, anchor="w", wraplength=760,
+                 justify="left").pack(fill="x")
         mine = accounts.load()
         if not mine:
             tk.Label(self.listing, text="まだありません。上で登録してください。",

@@ -523,6 +523,10 @@ class Resident:
             # 道が残っていた（外部のレビューで再現、D-057）。
             if self.errand is not errand or not self.busy:
                 return Act("stop")
+            if act.kind == "run":
+                problems = self.setup_problems(act.program)
+                if problems:
+                    return self._cannot_start(act, problems)
             if act.kind == "run" and self.confirm_runs:
                 act = self.confirm_run(act)
                 if self.errand is not errand or not self.busy:
@@ -633,6 +637,33 @@ class Resident:
         self.trail.add("reject", f"{where} は違うと言われました")
         return aftermath.recover_way(self, aftermath.Report(where, "not_run"),
                                      before_run=True)
+
+    def setup_problems(self, program) -> list[str]:
+        """走らせる前に分かる「始められない理由」。無ければ空。
+
+        アカウントを選ぶ入力があるのに、そのサービスのアカウントが 1 つも
+        登録されていなければ、走らせても入力の窓で止まるだけ。走らせてから
+        止まり、「なぜ済んでいないか」を判定器に聞いて「相手側の問題」と
+        答えていた（利用者の報告、D-067）。
+        """
+        from r10 import accounts
+        from r10.agent import inputs
+
+        out: list[str] = []
+        for name, ask in inputs.wanted(program):
+            if ask.kind == "account" and not accounts.for_platform(ask.arg):
+                out.append(f"「{name}」: {accounts.missing_message(ask.arg)}")
+        return out
+
+    def _cannot_start(self, act: Act, problems: list[str]) -> Act:
+        """始められないことを言って、依頼を閉じる。判定器には聞かない。"""
+        node = self.node(Path(getattr(act.program, "folder", "")))
+        where = node.address(self.workspace.programs_root).replace("/", " / ")
+        why = f"{where} を走らせようとしましたが、始められません。\n" + "\n".join(problems)
+        self.trail.add("note", why.replace("\n", " "))
+        self.tell(why)
+        self.finish("始められませんでした", kind="failed")
+        return Act("done", why=why)
 
     def propose_inputs(self, program) -> dict:
         """依頼から入力の案を作る（:mod:`r10.agent.inputs`）。同じプログラムなら 1 回だけ。"""

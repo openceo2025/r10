@@ -2042,7 +2042,7 @@ class Studio(tk.Tk):
         ``@input アカウント = アカウント(x)`` なら**登録したアカウントから選ばせる**。
         ``@input 本文 = 聞く`` なら文章を書くか話してもらう（D-063）。
         """
-        from r10.program import AskFor
+        from r10.program import Aborted, AskFor, InputMissing
 
         # 依頼から走らせたものなら、依頼の言葉から作った案を最初から入れておく
         # （「本文はテスト 2 回目です」と言ったのに、空の欄で聞き直していた、D-066）。
@@ -2062,9 +2062,18 @@ class Studio(tk.Tk):
         else:
             work = lambda: simpledialog.askstring(  # noqa: E731
                 "入力", f"「{name}」を入れてください", parent=self)
+        self._ask_why = ""
         value = self._on_main(lambda: self._in_front(work))
-        if value is None and self.control is not None:
-            self.control.abort()
+        if value is None or value == "":
+            why, self._ask_why = self._ask_why, ""
+            if why:
+                # 聞く前から決まらないと分かっていた（登録が無い、など）。
+                # 窓は出さずに、理由を持って止まる。理由は結果と依頼の話で言う。
+                raise InputMissing(name, why)
+            # 人が窓を閉じた・強制終了した → 止めた（失敗ではない）
+            if self.control is not None:
+                self.control.abort()
+            raise Aborted()
         return value
 
     def _ask_account(self, name: str, platform: str, suggested: str = "") -> str | None:
@@ -2077,11 +2086,9 @@ class Studio(tk.Tk):
 
         mine = accounts.for_platform(platform)
         if not mine:
-            messagebox.showwarning(
-                "アカウントが登録されていません",
-                f"{platform} のアカウントが 1 つも登録されていません。\n"
-                "「つなぎ先」タブで、アカウントと Chrome のプロファイルを"
-                "登録してください。", parent=self)
+            # **どこを見て「無い」と言ったか**まで言う（D-067）。登録したのに
+            # 見つからないときも、その場で原因が分かる。
+            self._ask_why = accounts.missing_message(platform)
             return None
         first = next((a for a in mine if a.ref == suggested), None)
         ordered = ([first] if first else []) + [a for a in mine if a is not first]
@@ -2253,7 +2260,11 @@ class Studio(tk.Tk):
             # 依頼の話が終わった。止まった実行なら、ここで結果の窓を出す
             # （記録とレポートへの入り口）。済んだものは「済みました」で言ってある。
             waiting, self._result_after_talk = getattr(self, "_result_after_talk", None), None
-            if waiting is not None and waiting.status != "ok":
+            touched = waiting is not None and (
+                waiting.steps_done or (waiting.failure or {}).get("step"))
+            if waiting is not None and waiting.status != "ok" and touched:
+                # 画面に触ったものだけ（記録とレポートへの入り口）。始める前に
+                # 止めたものは、話の中で理由を言ってある（D-067）。
                 self.after(0, lambda: self._show_result(waiting))
             return
         where = self.resident.where() if self.resident else ""

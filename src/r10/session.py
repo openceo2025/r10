@@ -21,7 +21,7 @@ from r10.agent.trail import Trail, now_line
 from r10.control import Aborted, Control
 from r10.engine import Runner, flatten, load_scenario
 from r10.input import Hands
-from r10.program import Call, Interpreter, ProgramError
+from r10.program import Call, InputMissing, Interpreter, ProgramError
 from r10.screen import Eyes, capture
 from r10.studio.history import write_run
 from r10.studio.model import Program, Workspace
@@ -236,6 +236,10 @@ class Session:
         except ProgramError as exc:
             status, summary = "failed", str(exc)
             journal.write(f"error  {exc}")
+            if isinstance(exc, InputMissing):
+                # 始める前に止めた。実行のあとの話で、判定器に「なぜ」を聞かない（D-067）
+                self.failure = {"reason": "input_missing", "input": exc.name,
+                                "why": exc.why, "detail": str(exc)}
         except Exception as exc:  # 実行要素の失敗もここに来る
             status, summary = "failed", str(exc)
             journal.write(f"error  {type(exc).__name__}: {exc}")

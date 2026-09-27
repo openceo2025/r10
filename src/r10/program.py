@@ -85,6 +85,21 @@ class ProgramError(Exception):
         return (head + ": " if head else "") + super().__str__()
 
 
+class InputMissing(ProgramError):
+    """入力が決まらず、**始める前に**止めた（D-067）。
+
+    ``why`` は人に見せる理由（「x のアカウントが 1 つも登録されていません
+    （見た場所: …）」など）。実行のあとの「済んだか」「なぜ済んでいないか」は
+    判定器に聞かない——画面にはまだ何もしていない。
+    """
+
+    def __init__(self, name: str, why: str = "", where: str = ""):
+        super().__init__(f"入力「{name}」が決まりませんでした" + (f"。{why}" if why else ""),
+                         where=where)
+        self.name = name
+        self.why = why
+
+
 class Record:
     """実行要素やプログラムが返した値。``結果.状態`` と書くためのもの。"""
 
@@ -266,10 +281,13 @@ class Interpreter:
             elif default and not isinstance(value, AskFor):
                 env[name] = value
             elif self.ask is not None:
-                answer = self.ask(name, value)
+                try:
+                    answer = self.ask(name, value)
+                except InputMissing as exc:
+                    exc.where = exc.where or program.address
+                    raise
                 if answer is None or answer == "":
-                    raise ProgramError(f"入力「{name}」が決まりませんでした",
-                                       where=program.address)
+                    raise InputMissing(name, where=program.address)
                 env[name] = answer
             else:
                 raise ProgramError(
@@ -494,5 +512,5 @@ class Interpreter:
         return Record(outputs or {})
 
 
-__all__ = ["Aborted", "Call", "Interpreter", "ProgramError", "Record",
+__all__ = ["Aborted", "Call", "InputMissing", "Interpreter", "ProgramError", "Record",
            "default_value"]

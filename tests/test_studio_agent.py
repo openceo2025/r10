@@ -705,7 +705,9 @@ def test_the_result_window_waits_until_the_talk_about_it_is_over(studio, monkeyp
     studio.resident._tell = lambda _m: None
     studio.resident.begin(said="X に投稿して")
     studio._run_for_errand = True
-    studio._finished(RunResult("自動投稿.自動投稿", datetime.now(), 1.0, "failed", "x"))
+    studio._finished(RunResult("自動投稿.自動投稿", datetime.now(), 1.0, "failed", "x",
+                               failure={"element": "X自動投稿", "step": 1,
+                                        "reason": "multiple"}))
     studio.update()
     assert opened == []  # 話の最中には出さない
     assert studio.resident.busy and later
@@ -752,3 +754,56 @@ def test_the_input_windows_start_from_what_the_request_said(studio, monkeypatch)
     assert "依頼では「openceo（@openceo2025）」と聞き取りました" in note
     studio._run_for_errand = False
     studio.force_stop()
+
+
+def test_a_run_that_could_not_decide_an_input_is_explained_not_judged(studio, monkeypatch):
+    """始める前に止めたものに「なぜ済んでいないか」を判定器に聞かない（D-067）。
+
+    アカウントが見つからずに止まったのに、判定器が「相手側の問題」を選び、
+    「r10 では直せません」と言って閉じた（利用者の報告）。
+    """
+    from datetime import datetime
+
+    import r10.studio.app as app_module
+    from r10.judge import Judge, Scripted
+    from r10.session import RunResult
+
+    judge = Judge(Scripted())
+    told: list[str] = []
+    opened: list[Any] = []
+    monkeypatch.setattr(app_module, "Result",
+                        lambda *_a: opened.append(tk.Toplevel(studio)) or opened[-1])
+    monkeypatch.setattr(studio, "judging", lambda **_k: judge)
+    monkeypatch.setattr(studio, "_agent", lambda work: studio._errand_landed(work()))
+    studio.start_resident()
+    studio.resident.judge = judge
+    studio.resident._tell = told.append
+    studio.resident.begin(said="X に投稿して")
+    studio._run_for_errand = True
+    why = "x のアカウントが 1 つも登録されていません（見た場所: C:\a.json）"
+    studio._finished(RunResult("X.投稿する", datetime.now(), 1.0, "failed", "x", failure={
+        "reason": "input_missing", "input": "アカウント", "why": why}))
+    studio.update()
+    assert not studio.resident.busy
+    assert told and "始める前に止めました" in told[0] and "見た場所" in told[0]
+    assert judge.backend.asked == []  # 判定器には聞かない
+    assert opened == []  # 画面に触っていないので、結果の窓も出さない
+
+
+def test_asking_for_an_account_that_is_not_registered_says_where_it_looked(
+        studio, monkeypatch, tmp_path):
+    from r10.program import AskFor, InputMissing
+
+    monkeypatch.setenv("R10_ACCOUNTS", str(tmp_path / "無い.json"))
+    with pytest.raises(InputMissing) as caught:
+        studio._ask("アカウント", AskFor("account", "x"))
+    assert "無い.json" in caught.value.why and "R10_ACCOUNTS" in caught.value.why
+
+
+def test_closing_an_input_window_stops_the_run(studio, monkeypatch):
+    from r10.control import Aborted
+    from r10.program import AskFor
+
+    monkeypatch.setattr(studio, "_ask_text", lambda name, suggested="": None)
+    with pytest.raises(Aborted):
+        studio._ask("本文", AskFor("text"))

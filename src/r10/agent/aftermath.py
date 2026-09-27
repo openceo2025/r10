@@ -163,6 +163,14 @@ def settle(resident, result) -> Act:
     report = Report.of(result)
     if report.status == "stopped":
         return _close(resident, "人が実行を止めました", kind="note", tell=False)
+    if report.failure.get("reason") == "input_missing":
+        # **画面にはまだ何もしていない。** 「済んだか」「なぜ」を判定器に聞くと、
+        # 3 つの理由のどれでもないのに「相手側の問題」と答えた（D-067）。
+        name = report.failure.get("input", "")
+        why = report.failure.get("why") or "入力の窓が閉じられました"
+        return _close(resident, f"{report.program} は始める前に止めました。"
+                                f"入力「{name}」が決まりませんでした。\n{why}",
+                      kind="failed")
 
     verdict = judge_outcome(resident, report)
     if not resident.busy:
