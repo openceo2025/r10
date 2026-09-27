@@ -287,6 +287,66 @@ def cmd_senses(args: argparse.Namespace) -> int:
     return 0 if all(r.ok or r.skipped for r in results) else 1
 
 
+def cmd_accounts(args: argparse.Namespace) -> int:
+    """つなぎ先（アカウント ↔ Chrome のプロファイル）を見る・足す・消す（D-063）。"""
+    from r10 import accounts
+
+    if args.action == "profiles":
+        for profile in accounts.chrome_profiles():
+            print(f"  {profile.folder:<12} {profile.name}")
+        return 0
+    if args.action == "add":
+        account = accounts.Account(ref=args.ref, platform=args.platform, label=args.label,
+                                   handle=(args.handle or "").lstrip("@"),
+                                   profile=args.profile)
+        try:
+            accounts.add(account)
+        except accounts.AccountError as exc:
+            print(f"登録できません:\n{exc}")
+            return 1
+        print(f"登録しました: {account.choice}（{account.ref}）")
+        return 0
+    if args.action == "remove":
+        if not accounts.remove(args.ref):
+            print(f"{args.ref} は登録されていません")
+            return 1
+        print(f"消しました: {args.ref}")
+        return 0
+    mine = accounts.load()
+    print(f"つなぎ先（{accounts.path()}）:")
+    for account in mine:
+        print(f"  {account.ref:<22} {account.platform:<8} {account.choice}  "
+              f"Chrome: {account.profile}")
+    if not mine:
+        print("  まだありません。r10 accounts add … か、管理画面の「つなぎ先」タブで")
+    return 0
+
+
+def cmd_publisher(args: argparse.Namespace) -> int:
+    """Publisher の受け口を確かめる。指紋の計算と、最近の依頼（D-064）。"""
+    import json as json_module
+
+    from r10.publisher import protocol
+    from r10.publisher.store import Store
+
+    if args.action == "fingerprint":
+        raw = json_module.loads(Path(args.file).read_text(encoding="utf-8"))
+        computed = protocol.content_fingerprint(raw.get("content") or {},
+                                                raw.get("media") or [])
+        given = str((raw.get("execution") or {}).get("content_fingerprint") or "")
+        print(f"R10 が計算した指紋: {computed}")
+        if given:
+            same = given.strip().lower() in (computed, computed.removeprefix("sha256:"))
+            print(f"依頼に書いてある指紋: {given}  → {'一致' if same else '不一致'}")
+            return 0 if same else 1
+        return 0
+    for record in Store().recent(args.limit):
+        error = f"  {record.error.get('code')}" if record.error else ""
+        print(f"  {record.updated_at}  {record.status:<16} {record.platform}  "
+              f"{record.account_ref}  {record.request_id}{error}")
+    return 0
+
+
 def cmd_locate(args: argparse.Namespace) -> int:
     """押す場所を、画面を 4 つに割って判定器に選ばせて探す（D-059）。
 
@@ -487,6 +547,24 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument("--image", help="画面の代わりに使う画像ファイル")
     where.add_argument("--save", help="道筋を描いた絵を保存する場所（.png）")
     where.set_defaults(func=cmd_locate)
+
+    connect = sub.add_parser("accounts", help="つなぎ先（アカウントと Chrome）")
+    connect.add_argument("action", nargs="?", default="list",
+                         choices=("list", "add", "remove", "profiles"))
+    connect.add_argument("--ref", default="", help="登録の ID（例: x-openceo）")
+    connect.add_argument("--platform", default="x", help="x / youtube / tiktok / note")
+    connect.add_argument("--label", default="", help="呼び名（例: openceo）")
+    connect.add_argument("--handle", default="", help="@ID（@ は付けなくてよい）")
+    connect.add_argument("--profile", default="",
+                         help='Chrome のプロファイルのフォルダ名（例: "Profile 5"）')
+    connect.set_defaults(func=cmd_accounts)
+
+    publish = sub.add_parser("publisher", help="Publisher の受け口を確かめる")
+    publish.add_argument("action", nargs="?", default="status",
+                         choices=("status", "fingerprint"))
+    publish.add_argument("file", nargs="?", help="指紋を確かめる依頼の JSON")
+    publish.add_argument("--limit", type=int, default=20)
+    publish.set_defaults(func=cmd_publisher)
 
     studio = sub.add_parser("studio", help="管理画面を開く")
     studio.add_argument("workspace", nargs="?", default=".",

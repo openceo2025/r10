@@ -1200,37 +1200,14 @@ class Runner:
         self.ctx.reads[name] = account.as_read()
         if self.dry:
             return f"（dry のため開きません: {account.choice} で {url}）"
-        before = _browser_windows(win)
         try:
-            accounts.open_url(account, url)
+            info = accounts.open_window(account, url, hint=hint,
+                                        timeout=max(step.timeout, 15.0),
+                                        clock=self.clock, sleep=self.sleeper)
+        except accounts.WindowMixUp as exc:
+            raise StepFailure(f"✗ {step.label}: {exc}", reason="wrong_window") from exc
         except accounts.AccountError as exc:
-            raise StepFailure(f"✗ {step.label}: {exc}", reason="not_found") from exc
-        # **どの窓が開いたかは、題名が変わった窓で見分ける。** 実測: Chrome は
-        # そのプロファイルの窓に新しいタブを足すが、窓を前面には出さない
-        # （Windows が、裏のプロセスが前面を奪うのを止める）。そのタブの題名は
-        # 一瞬「x.com/compose/post」になり、読み込み後に元の「Home / X」に戻る
-        # ことがある。だから 0.1 秒ごとに見て、**最初に変わった窓**を掴む。
-        deadline = self.clock() + max(step.timeout, 15.0)
-        info = None
-        while self.clock() < deadline and info is None:
-            now = _browser_windows(win)
-            changed = [handle for handle, title in now.items()
-                       if before.get(handle) != title and (not hint or hint in title
-                                                           or "/" in title)]
-            if len(changed) == 1:
-                info = next((w for w in win.list_windows() if w.handle == changed[0]), None)
-            elif len(changed) > 1:
-                raise StepFailure(
-                    f"✗ {step.label}: 開いたのと同時に、ほかの Chrome の窓も変わりました。"
-                    "どれが開いた窓か決められないので止めます", reason="wrong_window")
-            else:
-                self.sleeper(0.1)
-        if info is None:
-            raise StepFailure(
-                f"✗ {step.label}: {account.choice} の Chrome に新しいタブが開きませんでした"
-                f"（{url}）\n"
-                "  対処: そのプロファイルでログインしているか、Chrome が開けるかを"
-                "確かめてください", reason="wrong_window")
+            raise StepFailure(f"✗ {step.label}: {exc}", reason="wrong_window") from exc
         if self.activate_windows:
             info = win.activate(info)
         self.window_handle = info.handle
@@ -2146,9 +2123,3 @@ def handles_in(boxes, region, area: str = "left_bottom") -> list[str]:
 def _same_handle(expected: str, seen: list[str]) -> bool:
     key = expected.lower().translate(_LOOKALIKE)
     return any(token.lower().translate(_LOOKALIKE) == key for token in seen)
-
-
-def _browser_windows(win) -> dict[int, str]:
-    """いま開いている Chrome の窓（ハンドル → 題名）。"""
-    return {w.handle: w.title for w in win.list_windows()
-            if "chrome" in (w.process or "").lower()}

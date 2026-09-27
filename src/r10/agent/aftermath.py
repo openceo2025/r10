@@ -59,6 +59,7 @@ POINT = "カーソルで教える（丸の中で 3・2・1 と数えたら、そ
 SEEK = "r10 に探させる（画面を 4 つに割って判定器に選ばせ、見つけた場所を見せます）"
 GIVE_UP = "もういい。直さずに終わる"
 DROP = "この手順は要らない（消す）"
+FIX_BY_CHATGPT = "ChatGPT に直してもらう（止まった記録とスキルをクリップボードへ）"
 RERUN = "もう一度実行する"
 END = "ここで終わる"
 
@@ -90,13 +91,16 @@ class Report:
     summary: str = ""
     outputs: dict[str, Any] = field(default_factory=dict)
     failure: dict[str, Any] = field(default_factory=dict)
+    folder: Path | None = None  # 実行の記録（止まったときの画面が入っている）
 
     @classmethod
     def of(cls, result) -> "Report":
+        folder = getattr(result, "folder", None)
         return cls(str(getattr(result, "program", "")), str(getattr(result, "status", "")),
                    str(getattr(result, "summary", "") or ""),
                    dict(getattr(result, "outputs", {}) or {}),
-                   dict(getattr(result, "failure", {}) or {}))
+                   dict(getattr(result, "failure", {}) or {}),
+                   Path(folder) if folder else None)
 
     def lines(self) -> str:
         out = [f"実行したプログラム: {self.program}",
@@ -379,7 +383,8 @@ def recover_press(resident, report: Report) -> Act:
     heard: list[str] = []
     draft = None
     while True:
-        offered = ([SEEK] if resident.can_seek else []) + [POINT, DROP, GIVE_UP]
+        offered = (([SEEK] if resident.can_seek else []) + [POINT, DROP]
+                   + ([FIX_BY_CHATGPT] if resident.can_hand_over else []) + [GIVE_UP])
         reply = resident.ask(f"「{step_name}」で押す場所が分かりませんでした。"
                              "押すべきところを教えてください", offered,
                              note=note + (f"\n受け取った補足: {'／'.join(heard)}"
@@ -394,6 +399,12 @@ def recover_press(resident, report: Report) -> Act:
             return _close(resident, "押す場所は直さずに終えました", kind="note")
         if choice == DROP:
             return drop_step(resident, file, number, step_name)
+        if choice == FIX_BY_CHATGPT:
+            resident.hand_over(file, repair_request(resident, report, file, number, heard))
+            return _close(resident, "ChatGPT に直してもらう準備をしました。クリップボードの"
+                                    "中身を ChatGPT に貼り、返ってきた element.yaml を"
+                                    "エディタの「ChatGPT の返事を貼る」で入れてください",
+                          kind="note")
         if choice == SEEK:
             draft = resident.seek(seek_target(failure, heard))
             if not resident.busy:
@@ -525,6 +536,46 @@ def _renumber_shots(file: Path, removed: int) -> None:
     while (folder / shot_name(number)).exists():
         (folder / shot_name(number)).rename(folder / shot_name(number - 1))
         number += 1
+
+
+def repair_request(resident, report: Report, file: Path, number: int,
+                   heard: list[str]) -> str:
+    """ChatGPT に貼る「直してください」の 1 通（指示書 §9 の形）。
+
+    止まった場所・理由・r10 の記録・いまの element.yaml・絵の場所を全部入れる。
+    **ChatGPT が作ったスキルは、ChatGPT に直してもらうのがいちばん速い**——
+    使うたびに直していけば、使い物になるところまで行く（利用者の方針）。
+    """
+    from r10.agent.record import SHOTS, shot_name
+
+    failure = report.failure
+    try:
+        body = Path(file).read_text(encoding="utf-8")
+    except OSError:
+        body = "（読めませんでした）"
+    lines = ["r10 で次のスキルを走らせたら止まりました。直した element.yaml を、"
+             "丸ごと 1 つ返してください（指示書 §9）。", "",
+             "## 止まったところ",
+             f"{where_in(Path(file), number)}",
+             f"理由（r10 の見立て）: {REASONS.get(str(failure.get('reason', '')), failure.get('reason', ''))}",
+             "", "## r10 の記録", "```", str(failure.get("detail", "")).strip(), "```"]
+    if heard:
+        lines += ["", "## 利用者が足したこと", *[f"- {h}" for h in heard]]
+    request = resident.errand.said if resident.errand is not None else ""
+    if request:
+        lines += ["", "## そもそもの依頼", f"「{request}」"]
+    lines += ["", "## いまの element.yaml", "```yaml", body.rstrip(), "```"]
+    pictures = []
+    shot = Path(file).parent / SHOTS / shot_name(number)
+    if shot.exists():
+        pictures.append(f"- 録ったときに押していた場所: {shot}")
+    if report.folder is not None and report.folder.exists():
+        shots = sorted(report.folder.glob("*.jpg")) + sorted(report.folder.glob("*.png"))
+        if shots:
+            pictures.append(f"- 止まったときの画面: {shots[-1]}")
+    if pictures:
+        lines += ["", "## 画像（ChatGPT に一緒に貼ってください）", *pictures]
+    return "\n".join(lines)
 
 
 def seek_target(failure: dict[str, Any], heard: list[str]) -> str:

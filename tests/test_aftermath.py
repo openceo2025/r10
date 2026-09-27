@@ -396,3 +396,27 @@ def test_nothing_is_removed_without_approval(tmp_path: Path):
     before = file.read_text(encoding="utf-8")
     aftermath.settle(agent, result("failed", failure))
     assert file.read_text(encoding="utf-8") == before
+
+
+def test_a_stuck_skill_can_be_handed_to_chatgpt_with_everything_it_needs(tmp_path: Path):
+    """ChatGPT が作ったスキルは ChatGPT に直してもらう。記録とスキルを 1 通にする。"""
+    from r10.agent.record import SHOTS, shot_name
+
+    agent = resident(tmp_path, answers={NOT_DONE: 5.0, CANT_PRESS: 5.0},
+                     replies=[Reply(text="右上の青いボタンです"),
+                              Reply(choice=aftermath.FIX_BY_CHATGPT)])
+    handed: list = []
+    agent._hand_over = lambda file, text: handed.append((file, text))
+    failure = _press_failure(tmp_path)
+    shots = Path(failure["file"]).parent / SHOTS
+    shots.mkdir()
+    (shots / shot_name(2)).write_bytes(b"png")
+    act = aftermath.settle(agent, result("failed", failure))
+    assert act.kind == "done" and not agent.busy
+    file, text = handed[0]
+    assert file == Path(failure["file"])
+    assert "全 2 手中 2 手目「ログインを押す」" in text
+    assert "name: socia.ログイン" in text  # いまの element.yaml を丸ごと
+    assert "右上の青いボタンです" in text  # 人が足したこと
+    assert str(shots / shot_name(2)) in text  # 録ったときの絵の場所
+    assert "勤怠を締めて" in text  # そもそもの依頼

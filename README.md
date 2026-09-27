@@ -51,6 +51,8 @@ run    完了                     16 秒 / 14 ステップ / スクショ 14 枚
 | 常駐・押しボタン・教える・提案の承認 | 済 |
 | 実行のあとの判定と直し（道を間違えた／押せなかった）・作成モード | 済（D-056） |
 | 押す場所を 4 分割で探す（`point:`・実験室・直しの道） | 済（D-059） |
+| X に投稿する（登録したアカウントで、照合してから）・つなぎ先 | 済（D-063） |
+| Publisher からの投稿依頼の受け口（127.0.0.1） | 済（D-064） |
 | 操作を記録してスキルにする | 済（日本語入力は未） |
 | corpport 連携 | 未（意図的に後回し） |
 
@@ -233,6 +235,8 @@ python -m r10.cli judge "いま見えているのは何ですか" "勤務表" "�
 | [docs/MOVE.md](docs/MOVE.md) | 別の PC に移す（zip と conda と判定器） |
 | [docs/AGENT.md](docs/AGENT.md) | 判定器と常駐（SLM を使う層）の作り |
 | [docs/AGENT_PLAN.md](docs/AGENT_PLAN.md) | 常駐の作り直しの手順（1〜7、すべて済） |
+| [docs/X_POSTING.md](docs/X_POSTING.md) | X に投稿する設計（想定・照合・止まったとき） |
+| [docs/PUBLISHER.md](docs/PUBLISHER.md) | Publisher → R10 投稿実行プロトコル（R10 側の仕様） |
 
 ## 練習用のモック業務システム
 

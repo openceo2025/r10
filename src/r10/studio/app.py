@@ -53,6 +53,7 @@ from r10.studio.overlay import Overlay
 from r10.studio.scan import ScanPanel
 from r10.studio.timer import INTERVAL_MS, describe_late, due_now
 from r10.studio.lab import LabView
+from r10.studio.connections import ConnectionsView
 from r10.studio.today import TodayView
 
 BG = "#f4f5f7"
@@ -1291,7 +1292,8 @@ class ReportWindow(tk.Toplevel):
 
 
 TABS = [("プログラム", "work"), ("予定", "agenda"), ("きょう", "today"),
-        ("要対応", "issues"), ("履歴", "history"), ("実験室", "lab")]
+        ("要対応", "issues"), ("履歴", "history"), ("実験室", "lab"),
+        ("つなぎ先", "connections")]
 
 
 def _front_title() -> str:
@@ -1505,6 +1507,7 @@ class Studio(tk.Tk):
             "issues": IssuesView(self.body, self),
             "history": HistoryView(self.body, self),
             "lab": LabView(self.body, self),
+            "connections": ConnectionsView(self.body, self),
         }
         self.current: str | None = None
         self.select_tab("work")
@@ -2057,7 +2060,8 @@ class Studio(tk.Tk):
             self.workspace, trail=self.trail, log=lambda _m: None,
             look=self.look, ask=self.ask_human, show=self.show_errand,
             tell=self.tell_human, approve=self.approve_human,
-            point=self.point_human, seek=self.seek_spot)
+            point=self.point_human, seek=self.seek_spot,
+            hand_over=self.hand_to_chatgpt)
         self.overlay.set_mode(IDLE)
         self.overlay.show()
         self.trail.add("start", "管理画面を開きました")
@@ -2379,6 +2383,20 @@ class Studio(tk.Tk):
             return None
         recorder.add(Moment("click", time.time(), x, y, frame=frame))
         return recorder.draft()
+
+    def hand_to_chatgpt(self, file: Path, text: str) -> None:
+        """直してもらう 1 通をクリップボードに入れ、そのスキルをエディタで開く。"""
+        def show() -> None:
+            from r10.studio.editor import open_editor
+
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update()
+            open_editor(self, Path(file), self.workspace)
+
+        self._on_main(show)
+        self.trail.add("note", f"{Path(file).parent.name} を ChatGPT に直してもらう準備"
+                               "をしました（記録とスキルをクリップボードに入れました）")
 
     def _talk_back_mode(self) -> str:
         from r10.studio.overlay import IDLE, WAITING

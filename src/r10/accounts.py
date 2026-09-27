@@ -222,3 +222,85 @@ def open_url(account: Account, url: str) -> list[str]:
     subprocess.Popen(command, close_fds=True,
                      creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
     return command
+
+
+class WindowMixUp(AccountError):
+    """開いたのと同時にほかの窓も変わり、どれが開いた窓か決められない。"""
+
+
+def browser_windows() -> dict[int, str]:
+    """いま開いている Chrome の窓（ハンドル → 題名）。"""
+    from r10 import window as win
+
+    return {w.handle: w.title for w in win.list_windows()
+            if "chrome" in (w.process or "").lower()}
+
+
+def open_window(account: Account, url: str, *, hint: str = "", timeout: float = 15.0,
+                clock=None, sleep=None):
+    """そのアカウントのプロファイルで ``url`` を新しいタブに開き、**その窓**を返す。
+
+    どの窓が開いたかは、**題名が変わった窓**で見分ける（D-063）。実測: Chrome は
+    そのプロファイルの窓に新しいタブを足すが、窓を前面には出さない（Windows が、
+    裏のプロセスが前面を奪うのを止める）。4 つのプロファイルがどれも X を開いて
+    いると、題名で探せばどれでも当たる。タブの題名は一瞬「x.com/compose/post」に
+    なり、読み込み後に元の「Home / X」へ戻ることもあるので、0.1 秒ごとに見て
+    **最初に変わった窓**を掴む。同時に 2 つ変わったら決めずに止める。
+    """
+    import time
+
+    from r10 import window as win
+
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    before = browser_windows()
+    open_url(account, url)
+    deadline = clock() + timeout
+    while clock() < deadline:
+        now = browser_windows()
+        changed = [handle for handle, title in now.items()
+                   if before.get(handle) != title and (not hint or hint in title or "/" in title)]
+        if len(changed) > 1:
+            raise WindowMixUp("開いたのと同時に、ほかの Chrome の窓も変わりました。"
+                              "どれが開いた窓か決められないので止めます")
+        if changed:
+            found = next((w for w in win.list_windows() if w.handle == changed[0]), None)
+            if found is not None:
+                return found
+        sleep(0.1)
+    raise AccountError(f"{account.choice} の Chrome に新しいタブが開きませんでした（{url}）\n"
+                       "  対処: そのプロファイルでログインしているか、Chrome が開けるかを"
+                       "確かめてください")
+
+
+def read_handles(profile: str, *, url: str = "https://x.com/home",
+                 wait: float = 6.0) -> list[str]:
+    """そのプロファイルで X を開き、**左下に出ている @ID** を読む。開いたタブは閉じる。
+
+    登録のときに、人が @ID を打ち間違えないように使う（「つなぎ先」タブ）。
+    返すのは読めた @ID（OCR のまま）。読めなければ空。
+    """
+    import time
+
+    from r10 import ocr as ocr_module
+    from r10 import window as win
+    from r10.engine import handles_in
+    from r10.screen import capture
+
+    probe = Account(ref="probe", platform="x", label="確かめ", profile=profile)
+    info = win.activate(open_window(probe, url, hint="X"))
+    time.sleep(wait)
+    if win.foreground_handle() != info.handle:
+        return []
+    frame = capture(info.region)
+    try:
+        engine = ocr_module.select("windows")
+    except ocr_module.OcrUnavailable:
+        engine = ocr_module.select(None)
+    boxes = [b.shifted(*frame.origin) for b in engine.read(frame.image)]
+    seen = handles_in(boxes, info.region, "left_bottom")
+    if win.foreground_handle() == info.handle:
+        import pyautogui
+
+        pyautogui.hotkey("ctrl", "w")  # 開いたタブだけ閉じる
+    return seen

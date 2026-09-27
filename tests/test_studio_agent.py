@@ -653,3 +653,27 @@ def test_every_message_brings_its_window_forward(studio, monkeypatch):
     assert answer_module.front_box.showinfo("r10", "何も録れませんでした",
                                             parent=studio) == "ok"
     assert brought == [studio]
+
+
+# --- つなぎ先（D-063） ----------------------------------------------------------
+
+
+def test_an_account_can_be_registered_from_the_connections_tab(studio, monkeypatch, tmp_path):
+    from r10 import accounts
+    from r10.studio.connections import make_ref
+
+    monkeypatch.setenv("R10_ACCOUNTS", str(tmp_path / "accounts.json"))
+    monkeypatch.setattr(accounts, "chrome_profiles", lambda data=None: [
+        accounts.ChromeProfile("Profile 5", "openceo")])
+    view = studio.views["connections"]
+    view.refresh()
+    view.platform.set("x")
+    view.label.insert(0, "openceo")
+    view.profile.set("openceo（Profile 5）")
+    view.handle.insert(0, "@openceo2025")
+    view._add()
+    saved = accounts.load()
+    assert [(a.ref, a.handle, a.profile) for a in saved] == [
+        ("x-openceo2025", "openceo2025", "Profile 5")]
+    assert make_ref("x", "moru_novel") == "x-moru_novel"
+    assert make_ref("x", "会社の公式") == "x-account"  # 英数字が無ければ仮の名前

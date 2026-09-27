@@ -248,6 +248,7 @@ class Resident:
                  approve: Callable[[str, str], bool] | None = None,
                  point: Callable[[str], Any] | None = None,
                  seek: Callable[[str], Any] | None = None,
+                 hand_over: Callable[[Path, str], None] | None = None,
                  confirm_runs: bool = True,
                  ask_intent: bool = True,
                  clock: Callable[[], datetime] = datetime.now):
@@ -265,6 +266,8 @@ class Resident:
         self._point = point
         # 判定器に場所を探させ、人に「ここですか」と確かめる（D-059）。
         self._seek = seek
+        # 止まったスキルを ChatGPT に直してもらう（クリップボードとエディタ、D-063）。
+        self._hand_over = hand_over
         # 走らせる前に、何を走らせるかを人に見せて承認をもらう（D-057）。
         self.confirm_runs = confirm_runs
         # 木を歩く前に「走らせたいのか、作りたいのか」を決める（D-061）。
@@ -759,6 +762,14 @@ class Resident:
     @property
     def can_seek(self) -> bool:
         return self._seek is not None
+
+    @property
+    def can_hand_over(self) -> bool:
+        return self._hand_over is not None
+
+    def hand_over(self, file: Path, text: str) -> None:
+        if self._hand_over is not None:
+            self._hand_over(Path(file), text)
 
     def voices(self, reply=None) -> list[bytes]:
         """判定器に渡す声。依頼が声なら依頼の声、返事が声なら返事の声も。"""
