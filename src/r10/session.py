@@ -207,6 +207,7 @@ class Session:
             journal.hide(secret)
         self.journal = journal
         self.failure = {}
+        self._confirmed = ""  # 通った確認の手順（D-069）
         journal.write(f"run    {program.address} 開始"
                       + ("  （dry）" if self.dry else ""))
         if not self.dry:
@@ -281,6 +282,7 @@ class Session:
         started = datetime.now()
         clock = time.monotonic()
         self.failure = {}
+        self._confirmed = ""  # 通った確認の手順（D-069）
         name = folder.name
         journal = Journal(self.workspace.root, f"試し_{name}", started)
         self.journal = journal
@@ -490,6 +492,10 @@ class Session:
 
         def on_step(outcome) -> None:
             self.steps_done += 1
+            if outcome.step.verb == "confirm" and getattr(outcome.status, "name", "") == "OK":
+                # 人が（Publisher なら承認済みとして）取り返しのつかない一手を許した。
+                # これより後で止まったら、やり直すと同じ一手をもう一度打つ（D-069）。
+                self._confirmed = outcome.step.say or f"step {outcome.step.index}"
             self.control.advance(outcome.step.index)
             if self.shots and not self.dry:
                 self.journal.shot(self.steps_done,
@@ -527,6 +533,7 @@ class Session:
                     "step": step.index, "verb": step.verb,
                     "argument": step.argument, "say": step.say,
                     "reason": failed[0].reason, "detail": detail,
+                    "after_confirm": getattr(self, "_confirmed", ""),
                 }
             raise ProgramError(detail, where=call.name)
         if not self.dry:

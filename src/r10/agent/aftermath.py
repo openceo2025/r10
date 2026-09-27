@@ -124,9 +124,18 @@ class Report:
 
     @property
     def pressable(self) -> bool:
-        """B（押す場所を教わる）で直せる場所が分かっているか。"""
-        return bool(self.failure.get("file") and self.failure.get("step"))
+        """B（押す場所を教わる）で直せる場所が分かっているか。
 
+        **押す手順だけ。** 確かめる・待つ手順（verify_posted など）で止まったのに
+        「押す場所を教える」を出し、教わった場所で手順を click に書き換えた
+        （投稿を確かめる手順が「Buildingfora を押す」になった、D-069）。
+        """
+        return bool(self.failure.get("file") and self.failure.get("step")
+                    and self.failure.get("verb", "") in PRESS_VERBS)
+
+
+# 押す場所を教わって直せる手順（ほかの手順は、押す場所の話ではない）。
+PRESS_VERBS = ("click", "image", "point", "click_near", "click_cell")
 
 STATUS = {"ok": "最後まで動いた", "failed": "途中で止まった",
           "stopped": "人が止めた"}
@@ -163,6 +172,8 @@ def settle(resident, result) -> Act:
     report = Report.of(result)
     if report.status == "stopped":
         return _close(resident, "人が実行を止めました", kind="note", tell=False)
+    if report.failure.get("after_confirm"):
+        return after_commit(resident, report)
     if report.failure.get("reason") == "input_missing":
         # **画面にはまだ何もしていない。** 「済んだか」「なぜ」を判定器に聞くと、
         # 3 つの理由のどれでもないのに「相手側の問題」と答えた（D-067）。
@@ -196,6 +207,43 @@ def settle(resident, result) -> Act:
 # ---------------------------------------------------------------------------
 # 4. 済んだか
 # ---------------------------------------------------------------------------
+
+
+def after_commit(resident, report: Report) -> Act:
+    """人が確認した「取り返しのつかない一手」のあとで止まった（D-069）。
+
+    X への投稿で、Ctrl+Enter（投稿）のあとの確かめで止まった。r10 は判定器に
+    「なぜ」を聞いて「押す場所」の話にし、確かめる手順を click に書き換え、
+    「もう一度実行」で**投稿の手順をもう一度通した**。やり直せば同じ一手を
+    もう一度打つ。だからここでは:
+
+    * 判定器に聞かない。やり直さない。手順を書き換えない
+    * 何のあとで止まったかを言い、**画面で結果を確かめてもらう**
+    * 直すなら ChatGPT に（止まった記録を持たせて）
+    """
+    failure = report.failure
+    passed = failure.get("after_confirm", "")
+    where = failure.get("say") or f"step {failure.get('step')}"
+    reason = REASONS.get(str(failure.get("reason", "")), failure.get("reason", ""))
+    message = (f"{report.program} は、確認して進めた手順（{passed}）のあとの"
+               f"「{where}」で止まりました（{reason}）。\n"
+               "取り返しのつかない操作（投稿・送信・確定など）は、もう済んでいるかも"
+               "しれません。**もう一度走らせると、同じ操作をもう一度します**。"
+               "r10 からはやり直しません。画面で結果を確かめてください。")
+    resident.trail.add("note", message.replace("\n", " "))
+    if not resident.can_hand_over or failure.get("file") is None:
+        return _close(resident, message, kind="failed")
+    reply = resident.ask("確認して進めたあとで止まりました。画面で結果を確かめてください",
+                         [FIX_BY_CHATGPT, END], note=message)
+    if getattr(reply, "choice", "") == FIX_BY_CHATGPT:
+        file = Path(failure["file"])
+        resident.hand_over(file, repair_request(resident, report, file,
+                                                int(failure.get("step") or 0), []))
+        return _close(resident, "ChatGPT に直してもらう準備をしました。直すまでは、"
+                                "投稿が済んだかを画面で確かめてから使ってください",
+                      kind="note")
+    return _close(resident, "やり直さずに終えました。画面で結果を確かめてください",
+                  kind="failed", tell=False)
 
 
 def judge_outcome(resident, report: Report) -> str | None:

@@ -376,3 +376,23 @@ def test_a_written_or_spoken_name_picks_one_account_or_none(registry):
     assert accounts.pick(mine, "moru").ref == "x-moru"
     assert accounts.pick(mine, "だれか") is None
     assert accounts.pick(mine, "") is None
+
+
+def test_a_key_is_not_refused_when_r10s_own_window_took_the_front(tmp_path, monkeypatch):
+    """問いに答えたあと r10 の管理画面が前に残り、投稿のあとの Ctrl+L が止められた。
+    r10 自身の窓なら取り返す。ほかのアプリなら止まる（D-069）。"""
+    import r10.window as win
+    from tests.test_judge_steps import build
+
+    runner, _hands = build(lambda _n: [])
+    runner.window_handle, runner.window_title = 7, "X - Google Chrome"
+    front = {"handle": 99}
+    monkeypatch.setattr(win, "foreground_handle", lambda: front["handle"])
+    monkeypatch.setattr(runner, "_reclaim_window", lambda: front.update(handle=7))
+
+    monkeypatch.setattr(win, "ours", lambda handle: True)
+    assert runner._guard_for_pressing() is None  # r10 の窓 → 取り返した
+
+    front["handle"] = 99
+    monkeypatch.setattr(win, "ours", lambda handle: False)
+    assert "前面にありません" in runner._guard_for_pressing()  # 人のほかのアプリ → 止まる

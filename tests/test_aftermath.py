@@ -430,3 +430,64 @@ def test_a_stuck_skill_can_be_handed_to_chatgpt_with_everything_it_needs(tmp_pat
     assert "右上の青いボタンです" in text  # 人が足したこと
     assert str(shots / shot_name(2)) in text  # 録ったときの絵の場所
     assert "勤怠を締めて" in text  # そもそもの依頼
+
+
+# --- 確認のあとで止まったもの（D-069） -----------------------------------------
+
+
+def test_a_stop_after_the_confirmed_step_is_never_rerun_or_rewritten(tmp_path: Path):
+    """投稿（確認のあと）の後の確かめで止まったのを「押す場所」にし、手順を click に
+    書き換えて「もう一度実行」で投稿の手順をもう一度通した。やり直さない。"""
+    from r10.agent.aftermath import FIX_BY_CHATGPT
+
+    agent = resident(tmp_path, answers={NOT_DONE: 5.0, CANT_PRESS: 5.0},
+                     replies=[Reply(choice=END)])
+    agent._hand_over = lambda *_a: None
+    skill = tmp_path / "elements" / "socia" / "ログイン" / ELEMENT_FILE
+    before = skill.read_text(encoding="utf-8")
+    act = aftermath.settle(agent, result("failed", failure={
+        "element": "socia.ログイン", "file": str(skill), "step": 2, "verb": "verify_posted",
+        "say": "載ったか確かめる", "reason": "wrong_window",
+        "after_confirm": "投稿する前に人に確かめる"}))
+    assert act.kind == "done" and not agent.busy
+    question, choices, note = agent.asked[-1]
+    assert choices == [FIX_BY_CHATGPT, END]  # もう一度実行・押す場所は出さない
+    assert "もう一度走らせると、同じ操作をもう一度します" in note
+    assert agent.judge.backend.asked == []  # 判定器に「なぜ」を聞かない
+    assert skill.read_text(encoding="utf-8") == before  # 手順を書き換えない
+
+
+def test_only_pressing_steps_are_fixed_by_teaching_where_to_press():
+    from r10.agent.aftermath import Report
+
+    base = {"file": "a/element.yaml", "step": 3}
+    assert Report("p", "failed", failure={**base, "verb": "click"}).pressable
+    assert Report("p", "failed", failure={**base, "verb": "image"}).pressable
+    assert not Report("p", "failed", failure={**base, "verb": "verify_posted"}).pressable
+    assert not Report("p", "failed", failure={**base, "verb": "wait_gone"}).pressable
+
+
+def test_the_run_remembers_that_it_passed_the_confirmation(tmp_path: Path):
+    from PIL import Image
+
+    from r10.input import Hands
+    from r10.ocr.replay import Scripted as Ocr
+    from r10.screen import Eyes, Frame
+    from r10.session import Session
+
+    folder = tmp_path / "elements" / "送る"
+    folder.mkdir(parents=True)
+    (folder / ELEMENT_FILE).write_text(
+        "name: 送る\ntitle: 送る\nsteps:\n"
+        "  - say: 送る前に確かめる\n    confirm: 送りますか\n"
+        "  - say: 送る\n    key: ctrl+enter\n"
+        "  - say: 送れたか見る\n    wait: 送信しました\n    timeout: 0\n",
+        encoding="utf-8")
+    session = Session(Workspace.load(tmp_path), shots=False, confirm=lambda _m: True)
+    session._eyes_by_engine[None] = Eyes(Ocr(lambda _n: []), capturer=lambda region=None:
+                                         Frame(Image.new("RGB", (100, 60), "white"), (0, 0)))
+    session._hands = Hands(dry=True)
+    result = session.try_element(folder, {})
+    assert result.status == "failed"
+    assert result.failure["after_confirm"] == "送る前に確かめる"
+    assert result.failure["step"] == 3

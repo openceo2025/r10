@@ -74,6 +74,20 @@ def process_of(handle: int) -> str:
         return ""
 
 
+def ours(handle: int) -> bool:
+    """その窓が**この r10 のプロセス**のものか（管理画面・問いの窓・丸）。"""
+    if sys.platform != "win32" or not handle:
+        return False
+    try:
+        import os
+
+        import win32process
+
+        return win32process.GetWindowThreadProcessId(handle)[1] == os.getpid()
+    except Exception:
+        return False
+
+
 def list_windows() -> list[WindowInfo]:
     """Every visible, titled top-level window."""
     if sys.platform != "win32":

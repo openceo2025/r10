@@ -1157,7 +1157,7 @@ class Runner:
             info = win.activate(info)
             self.window_handle = info.handle
             self.window_title = info.title
-            self.hands.guard = self._window_guard
+            self.hands.guard = self._guard_for_pressing
         self.capture_region = info.region
         self.eyes.blink()
         return f"{info.title}  {info.region}"
@@ -1242,7 +1242,7 @@ class Runner:
             info = win.activate(info)
         self.window_handle = info.handle
         self.window_title = info.title
-        self.hands.guard = self._window_guard
+        self.hands.guard = self._guard_for_pressing
         self.capture_region = info.region
         self.eyes.blink()
         return f"{account.choice} の窓: {info.title}"
@@ -2080,6 +2080,28 @@ class Runner:
             return problem
         self._reclaims += 1
         self.log(f"  前面を外れていたので、窓を取り返しました（{self._reclaims}/{RECLAIMS}）")
+        self._reclaim_window()
+        self.sleeper(0.3)
+        return self._window_guard()
+
+    def _guard_for_pressing(self) -> str | None:
+        """押す・打つ手順の前の見張り。前面が **r10 自身の窓**なら取り返す（D-069）。
+
+        人に問いかけて答をもらったあと（入力・確認の窓）、r10 の管理画面が前面に
+        残り、投稿のあとの Ctrl+L が「r10 が前面にあります」で止められた。r10
+        自身の窓が前にいるのは r10 のせいで、人がほかの仕事をしているのではない
+        ので、取り返してよい。**ほかのアプリの窓なら、これまでどおり止まる。**
+        取り返すのは、見るだけの手順と合わせて 1 回の実行で RECLAIMS 回まで。
+        """
+        problem = self._window_guard()
+        if not problem or self.dry or self._reclaims >= RECLAIMS:
+            return problem
+        from r10 import window as win
+
+        if not win.ours(win.foreground_handle()):
+            return problem
+        self._reclaims += 1
+        self.log(f"  r10 の窓が前面にあったので、窓を取り返しました（{self._reclaims}/{RECLAIMS}）")
         self._reclaim_window()
         self.sleeper(0.3)
         return self._window_guard()
