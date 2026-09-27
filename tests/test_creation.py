@@ -220,3 +220,15 @@ def test_the_name_prompt_names_the_content_not_the_voice(tmp_path: Path):
     creation.name(agent, "フォルダ")
     sent = agent.judge.backend.asked[-1].text
     assert "「音声」「声」「依頼」「自動化」という言葉は名前に入れない" in sent
+
+
+def test_the_project_description_is_what_it_does_not_the_request(tmp_path: Path):
+    """依頼の文を説明欄に書き込まない（聞き違いが次の依頼を引き寄せた、D-061）。"""
+    human = Human([Reply(choice=AUTOMATION), Reply(choice=NO_SKILL), pick("勤怠管理"),
+                   Reply(text="投稿"), Reply(text="投稿する"), Reply(choice=FINISH)])
+    agent = resident(tmp_path, human, answers={LOCAL: 5.0},
+                     words=["", "", "X に文章を投稿する。", ""],
+                     said="プログラムの中のグループにさ、Xの自動投稿を作って")
+    creation.create(agent)
+    text = (tmp_path / "programs" / "勤怠管理" / "投稿" / PROGRAM_FILE).read_text(encoding="utf-8")
+    assert "グループにさ" not in text

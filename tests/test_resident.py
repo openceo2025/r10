@@ -26,7 +26,7 @@ from r10.studio.model import PROGRAM_FILE, Workspace
 
 
 # 判定器に並ぶ経費精算の札。**何を呼ぶかも札に出る**（呼ぶスキルの題つき）。
-KEIHI = "経費精算 — する操作: 精算する"
+KEIHI = "経費精算 — 説明なし — する操作: 精算する"
 
 
 def workspace(tmp_path: Path) -> Workspace:
@@ -72,7 +72,7 @@ def resident_of(tmp_path: Path, answers: dict | None = None, words=(),
     agent = Resident(space, judge=Judge(Scripted(answers=dict(answers or {}),
                                                  words=list(words))),
                      trail=Trail(tmp_path), look=eyes, ask=ask,
-                     show=shown.append, **{"confirm_runs": False, **kw})
+                     show=shown.append, **{"confirm_runs": False, "ask_intent": False, **kw})
     agent.asked = asked  # type: ignore[attr-defined]
     agent.shown = shown  # type: ignore[attr-defined]
     agent.eyes = eyes  # type: ignore[attr-defined]
@@ -655,7 +655,7 @@ def test_walking_reaches_a_program_three_folders_down(tmp_path: Path):
     space = deep(tmp_path)
     backend = Scripted()
     agent = Resident(space, judge=Judge(backend), trail=Trail(tmp_path),
-                     confirm_runs=False)
+                     confirm_runs=False, ask_intent=False)
     agent.begin(said="毎日のレポートをやって")
     prefer(agent, "codex", "mind-atlas", "毎日のレポート")
     act = agent.walk()
@@ -694,7 +694,7 @@ def _socia(tmp_path: Path) -> Resident:
         (skill / ELEMENT_FILE).write_text(f"name: socia.{call}\ntitle: {title}\nsteps: []\n",
                                           encoding="utf-8")
     return Resident(Workspace.load(root), judge=Judge(Scripted()), trail=Trail(root),
-                    look=lambda: b"PNG")
+                    look=lambda: b"PNG", ask_intent=False)
 
 
 def test_a_candidate_says_which_skills_it_calls(tmp_path: Path):
@@ -702,7 +702,7 @@ def test_a_candidate_says_which_skills_it_calls(tmp_path: Path):
     agent = _socia(tmp_path)
     labels = {node.name: node.describe() for node in
               agent.children_of(agent.node(tmp_path / "w" / "programs" / "Socia"))}
-    assert labels["ログイン"] == "ログイン — する操作: ログイン（Socia にログインする）"
+    assert labels["ログイン"] == "ログイン — 説明なし — する操作: ログイン（Socia にログインする）"
     assert "ログイン（Socia にログインする） → 日次処理（当日分を日次処理する）" in labels["日次処理"]
 
 
@@ -772,3 +772,61 @@ def test_a_stopped_errand_never_runs_even_if_the_judge_answers_late(tmp_path: Pa
 
     agent.judge.choose = slow
     assert agent.walk().kind == "stop"
+
+
+# --- D-061: 「作りたい」を「走らせたい」にしない ------------------------------
+
+
+def _intent_agent(tmp_path: Path, answers, replies=()):
+    from r10.agent.resident import WANT_MAKE, WANT_RUN  # noqa: F401
+
+    agent = resident_of(tmp_path, answers=answers, replies=replies, ask_intent=True)
+    agent.begin(None, None, said="Xの自動投稿機能を作りたい")
+    return agent
+
+
+def test_a_request_to_make_goes_straight_to_making(tmp_path: Path):
+    from r10.agent.resident import WANT_MAKE
+
+    agent = _intent_agent(tmp_path, {WANT_MAKE: 5.0})
+    act = agent.walk()
+    assert act.kind == "make"
+    assert not any("で次を選ぶ" in (a.text or "") for a in agent.judge.backend.asked)
+
+
+def test_an_unsure_kind_of_request_is_asked_once(tmp_path: Path):
+    from r10.agent.resident import WANT_MAKE, WANT_RUN
+
+    agent = _intent_agent(tmp_path, {WANT_MAKE: 1.0, WANT_RUN: 0.8},
+                          replies=[Reply(choice=WANT_MAKE)])
+    assert agent.walk().kind == "make"
+    assert agent.asked and "どちらですか" in agent.asked[0]
+
+
+def test_a_project_that_only_calls_skeletons_is_not_offered(tmp_path: Path):
+    """中身の無いプロジェクト（前の依頼の作りかけ）は、走らせる候補にしない。"""
+    from r10.agent.creation import project_body, skeleton
+    from r10.studio.model import ELEMENT_FILE, write_ref
+
+    agent = resident_of(tmp_path)
+    skill = tmp_path / "elements" / "作りかけ"
+    skill.mkdir(parents=True)
+    (skill / ELEMENT_FILE).write_text(skeleton("作りかけ", "作りかけ"), encoding="utf-8")
+    project = tmp_path / "programs" / "音声依頼の自動化" / "音声依頼自動化"
+    project.mkdir(parents=True)
+    (project / PROGRAM_FILE).write_text(project_body("音声依頼自動化", "作りかけ", ""),
+                                        encoding="utf-8")
+    write_ref(project, "作りかけ", skill, tmp_path)
+    agent.workspace.reload()
+    begin(agent)
+    assert not any(label.startswith("音声依頼の自動化") for label in labels_of(agent))
+
+
+def test_saying_make_new_at_the_confirmation_turns_into_making(tmp_path: Path):
+    from r10.agent.resident import MAKE_NEW
+
+    agent = _socia(tmp_path)
+    _walk_to_daily(agent, [Reply(choice=MAKE_NEW)])
+    agent.judge.backend.answers.update({
+        agent.node(tmp_path / "w" / "programs" / "Socia" / "日次処理").describe(): 9.0})
+    assert agent.walk().kind == "make"

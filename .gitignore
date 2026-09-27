@@ -14,3 +14,6 @@ logs/
 # 画面から読んだ中身を含む。runs/ や logs/ と同じ扱いにする。
 sessions/
 proposals/
+
+# 管理画面のゴミ箱。消さずに退けた、その PC のもの。
+_trash/

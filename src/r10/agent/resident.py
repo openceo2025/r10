@@ -42,6 +42,17 @@ ELSE = "ちがう。新しく作りたい"
 # 実行の前の確かめ（D-057）。判定器の点数差は正しさの保証ではない。
 RUN_IT = "これを実行する"
 NOT_IT = "違う。選び直す"
+MAKE_NEW = "違う。新しく作りたい"
+# 作成モードが作る骨組みのスキルに入っている印（creation.skeleton）。これしか
+# 呼ばないプロジェクトは**中身が無い**ので、走らせる候補にしない（D-061）。
+SKELETON_MARK = "中身をまだ書いていません"
+# 依頼の種類（D-061）。「作りたい」を「走らせたい」として木を歩いていた。
+WANT_RUN = "いまある仕事（プログラム）を実行してほしい"
+WANT_MAKE = "新しい自動化やフォルダを作ってほしい"
+# 依頼の種類を判定器だけで決めてよい差。実測（E4B、声だけ、8 件）で、外した
+# 2 件は差 0.2 と 0.5、当てたものはほぼ 1.2 以上だった。1.0 に届かなければ
+# 人に聞く（8 件中 3 件で聞き、自信を持って外すものは無かった）。
+INTENT_MARGIN = 1.0
 # 1 位が MAKE をこれだけ上回らなければ、根では進まずに人に確かめる。
 #
 # 実測（gemma-4-E4B、木に codex / 勤怠管理 / 経費精算 がある状態）:
@@ -115,10 +126,27 @@ class Node:
         # 問いと取り違えて、プログラムとは何かを人に聞き返した。
         if note and note[0].strip() != PLACEHOLDER:
             bits.append(note[0])
+        elif self.runnable:
+            # 説明の無いものは、そうと書く。名前の言葉だけで選ばれないように
+            # （「音声依頼の自動化」が、声で頼まれた自動化の話に選ばれた、D-061）。
+            bits.append("説明なし")
         steps = self.steps()
         if steps:
             bits.append("する操作: " + " → ".join(steps))
         return " — ".join(bits)
+
+    def purpose(self) -> str:
+        """説明欄の 1 行。雛形のままなら空。"""
+        from r10.studio.model import PLACEHOLDER
+
+        note = (getattr(self.program, "description", "") or "").strip().splitlines()
+        text = note[0].strip() if note else ""
+        return "" if text == PLACEHOLDER else text
+
+    @property
+    def hollow(self) -> bool:
+        """走らせても何もしないプロジェクトか。**呼ぶスキルがどれも骨組み。**"""
+        return self.runnable and _hollow_program(self.program)
 
     def steps(self, limit: int = 4) -> list[str]:
         """このプログラムが呼ぶスキルを、順番に、その題つきで。
@@ -185,6 +213,7 @@ class Errand:
     excluded: set[str] = field(default_factory=set)  # この依頼の間だけ外す枝
     notes: list[str] = field(default_factory=list)  # 人から聞き足したこと
     ran: Path | None = None  # 走らせたプログラムのフォルダ（実行のあとで使う）
+    intent: str = ""  # WANT_RUN / WANT_MAKE。最初の 1 回だけ決める
     started: datetime = field(default_factory=datetime.now)
     finished: str = ""  # 空なら生きている
 
@@ -220,6 +249,7 @@ class Resident:
                  point: Callable[[str], Any] | None = None,
                  seek: Callable[[str], Any] | None = None,
                  confirm_runs: bool = True,
+                 ask_intent: bool = True,
                  clock: Callable[[], datetime] = datetime.now):
         self.workspace = workspace
         self.judge = judge
@@ -237,6 +267,8 @@ class Resident:
         self._seek = seek
         # 走らせる前に、何を走らせるかを人に見せて承認をもらう（D-057）。
         self.confirm_runs = confirm_runs
+        # 木を歩く前に「走らせたいのか、作りたいのか」を決める（D-061）。
+        self.ask_intent = ask_intent
         self.clock = clock
         self.errand: Errand | None = None
 
@@ -343,9 +375,12 @@ class Resident:
             if not sub.is_dir() or sub.name.startswith((".", "_")):
                 continue
             program = self.workspace.program(sub)
-            if program is None and not _holds_programs(sub):
+            if program is None and not _holds_programs(sub, self.workspace):
                 continue
-            out.append(Node(sub, program))
+            node = Node(sub, program)
+            if node.hollow:
+                continue  # 中身の無いプロジェクトは、走らせる候補にしない（D-061）
+            out.append(node)
         return out
 
     def choices(self, errand: Errand | None = None) -> tuple[list[str], list[Act]]:
@@ -377,6 +412,14 @@ class Resident:
         if self.errand is None:
             return Act("give_up", why="依頼がありません")
         errand = self.errand
+        if self.ask_intent and not errand.intent and self.judge is not None:
+            errand.intent = self.intent()
+            if self.errand is not errand or not self.busy or not errand.intent:
+                return Act("stop")
+            if errand.intent == WANT_MAKE:
+                # **作りたいなら、木を歩かない。** 作成モードが最初に、使える
+                # ものが既にあるかを探す（creation.find_skill）。
+                return Act("make", why="新しく作ってほしいという依頼です")
         for _ in range(MAX_STEPS):
             act = self.advance()
             # **止められた依頼は、どの手も返さない。** 判定の途中で強制終了
@@ -391,6 +434,39 @@ class Resident:
             if act.terminal:
                 return act
         return Act("give_up", why="降りすぎました。木が深すぎます")
+
+    def intent(self) -> str:
+        """依頼の種類。**走らせたいのか、作りたいのか。** 止められたら空。
+
+        「X の自動投稿機能を作りたい」を、木の中から走らせるものを探す話と
+        して扱い、名前に「音声」「自動化」の入った無関係なプロジェクトを
+        選んで走らせかけた（D-061）。歩き出す前に分ける。判定器の差が
+        :data:`INTENT_MARGIN` に届かなければ、人に 1 回聞く。
+        """
+        errand = self.errand
+        if errand is None:
+            return ""
+        if self.judge is not None:
+            decision = self.judge.choose(
+                f"{self.request_line()}\n利用者は r10 に何をしてほしいと言っていますか。",
+                [WANT_RUN, WANT_MAKE], context=self.context(errand),
+                audio=self.voices(), margin=INTENT_MARGIN, kind="依頼の種類")
+            if self.errand is not errand:
+                return ""
+            if not decision.ask and decision.choice in (WANT_RUN, WANT_MAKE):
+                self.trail.add("note", f"依頼の種類: {decision.choice}（{decision.reason}）")
+                return decision.choice
+        reply = self.ask(f"「{errand.said}」は、どちらですか？", [WANT_RUN, WANT_MAKE],
+                         note="聞き取った依頼が違っていたら、強制終了してもう一度話して"
+                              "ください。")
+        if reply is None or getattr(reply, "stopped", False):
+            self.stop()
+            return ""
+        choice = getattr(reply, "choice", "")
+        if choice in (WANT_RUN, WANT_MAKE):
+            return choice
+        errand.remember(_said(reply))
+        return WANT_RUN
 
     def confirm_run(self, act: Act) -> Act:
         """**選んだものを見せて、承認されるまで走らせない**（D-057）。
@@ -411,29 +487,58 @@ class Resident:
         where = node.address(self.workspace.programs_root).replace("/", " / ")
         steps = node.steps(limit=8)
         inputs = [str(item) for item in getattr(act.program, "inputs", None) or []]
-        lines = [f"聞き取った依頼: 「{errand.said}」"]
+        # 窓に出すのは**人が判断できるもの**だけ。候補の札をそのまま「理由」と
+        # して貼っていたころは、何を根拠に選んだのかが読めなかった（D-061）。
+        lines = [f"r10 が受け取った依頼: 「{errand.said}」"]
+        does = node.purpose()
+        lines.append(f"このプログラムがすること: {does or '（説明がありません）'}")
         if steps:
-            lines.append("する操作: " + " → ".join(steps))
+            lines.append("呼ぶスキル: " + " → ".join(steps))
         if inputs:
             lines.append("入力: " + "、".join(inputs))
-        if act.why:
-            lines.append(f"判定器の選んだ理由: {act.why}")
-        lines.append("違うときは「違う。選び直す」を押すか、下の欄で教えてください。"
+        why = self._why(node)
+        if why:
+            lines.append(f"選んだ理由（判定器）: {why}")
+        rivals = _rivals(getattr(act, "decision", None))
+        if rivals:
+            lines.append("比べた候補と点数: " + "　".join(rivals))
+        lines.append("違うものなら「違う。選び直す」、木に無いなら「新しく作りたい」。"
                      "教わったことは、この階層に覚えます。")
         self._show(errand)
-        reply = self.ask(f"{where} を実行します。よいですか？", [RUN_IT, NOT_IT],
-                         note="\n".join(lines))
+        reply = self.ask(f"{where} を実行します。よいですか？",
+                         [RUN_IT, NOT_IT, MAKE_NEW], note="\n".join(lines))
         if reply is None or getattr(reply, "stopped", False):
             self.stop()
             return Act("stop")
         if getattr(reply, "choice", "") == RUN_IT:
             self.trail.add("approve", f"{where} を実行することにしました")
             return act
+        if getattr(reply, "choice", "") == MAKE_NEW:
+            self.trail.add("reject", f"{where} ではなく、新しく作ることにしました")
+            errand.ran = None
+            return Act("make", why="人が「新しく作りたい」を選びました")
         if _anything(reply):
             errand.remember(_said(reply))
         self.trail.add("reject", f"{where} は違うと言われました")
         return aftermath.recover_way(self, aftermath.Report(where, "not_run"),
                                      before_run=True)
+
+    def _why(self, node) -> str:
+        """判定器に、これを選んだ理由を 1 文で言わせる。書けなければ空。"""
+        if self.judge is None or self.errand is None:
+            return ""
+        try:
+            got = self.judge.write(
+                f"{self.request_line()}\nこの依頼のために「{node.describe()}」を"
+                "選びました。依頼のどこと、このプログラムのどこが合うと考えたかを"
+                "1 文で書いてください。合わないと思うなら「合わない」と書いてください。"
+                "条件: 50 文字以内。前置きを書かない。",
+                audio=self.voices(), limit=80)
+        except Exception as exc:  # noqa: BLE001 - 理由が書けなくても聞ける
+            self.log(f"judge  理由を書けませんでした: {exc}")
+            return ""
+        lines = (got or "").strip().splitlines()
+        return lines[0].strip("「」\"' 　")[:80] if lines else ""
 
     def advance(self) -> Act:
         """1 階層ぶん。**降りるたびに画面を見て、人に見せる。**"""
@@ -715,14 +820,54 @@ class Resident:
         return due_now(self.workspace.programs, load_records(self.workspace.root), now)
 
 
-def _holds_programs(folder: Path) -> bool:
-    """この下のどこかにプログラムがあるか。無いフォルダには降りない。"""
+def _rivals(decision, limit: int = 3) -> list[str]:
+    """判定器が比べた候補と点数（上から ``limit`` 件）。名前だけを短く。"""
+    scores = dict(getattr(decision, "scores", None) or {})
+    if not scores:
+        return []
+    ranked = sorted(scores.items(), key=lambda kv: -kv[1])[:limit]
+    return [f"{name.split(' — ')[0][:16]} {value:+.1f}" for name, value in ranked]
+
+
+def _holds_programs(folder: Path, workspace=None) -> bool:
+    """この下のどこかに**中身のある**プログラムがあるか。無いフォルダには降りない。
+
+    中身の無いプロジェクト（骨組みのスキルしか呼ばない）しか無いフォルダは、
+    降りても走らせるものが無い。前の依頼で作られかけたフォルダが次の依頼を
+    引き寄せた（D-061）。
+    """
     from r10.studio.model import PROGRAM_FILE
 
     try:
-        return any(folder.rglob(PROGRAM_FILE))
+        files = list(folder.rglob(PROGRAM_FILE))
     except OSError:
         return False
+    if workspace is None:
+        return bool(files)
+    for file in files:
+        program = workspace.program(file.parent)
+        if program is None or not _hollow_program(program):
+            return True
+    return False
+
+
+def _hollow_program(program) -> bool:
+    """呼ぶスキルが**どれも**骨組み（中身を書く前）か。呼ぶものが無ければ False。"""
+    calls = list(getattr(program, "calls", None) or [])
+    if not calls:
+        return False
+    refs = {getattr(ref, "name", ""): ref for ref in getattr(program, "refs", None) or []}
+    for call in calls:
+        target = getattr(refs.get(call), "target", None)
+        if target is None:
+            return False  # 分からないものは中身があるとみなす（隠さない）
+        try:
+            text = (Path(target) / "element.yaml").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        if SKELETON_MARK not in text:
+            return False
+    return True
 
 
 def _voices(errand: Errand, reply) -> list[bytes]:

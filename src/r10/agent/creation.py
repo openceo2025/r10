@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from r10.agent.resident import Act, _anything, _said, _shown
+from r10.agent.resident import SKELETON_MARK, Act, _anything, _said, _shown
 
 # ⓪ 何を作るか
 FOLDER_ONLY = "フォルダ（業務やアプリのまとまり）を作るだけ"
@@ -507,7 +507,7 @@ def build(resident, plan: Plan) -> Act:
     project = _free(plan.project)
     plan.project_name = project.name
     call = plan.skill.name
-    program_text = project_body(project.name, call, _request(resident))
+    program_text = project_body(project.name, call, purpose(resident))
     if not resident.approve(
             "プロジェクトを作る",
             f"{_shown(root, project)} を作ります。\n\n{PROGRAM_FILE}:\n{program_text}\n"
@@ -577,6 +577,37 @@ def _make_skill(resident, plan: Plan) -> Act | None:
     return None
 
 
+PURPOSE = """{request}
+
+この依頼のために、画面操作を自動でするプログラムを作ります。そのプログラムが
+**何をするのか**を、説明欄に書く 1 文にしてください。
+条件: 40 文字以内。「〜する。」の形。依頼の言い回しをそのまま写さない。
+「音声」「依頼」という言葉を使わない。前置きを書かない。"""
+
+
+def purpose(resident) -> str:
+    """プロジェクトの説明欄に書く 1 文。**依頼の文をそのまま書き込まない。**
+
+    依頼の文（声なら書き起こし）をそのまま説明にしていたため、聞き違いの
+    「コーデックスってあるけど、クロードを作って」が説明欄に残り、次の依頼
+    で判定器が「このプログラムがすること」として読んだ（D-061）。判定器が
+    中身から 1 文にし、承認の窓で人が見てから入る。書けなければ雛形のまま。
+    """
+    from r10.studio.model import PLACEHOLDER
+
+    if resident.judge is None:
+        return PLACEHOLDER
+    try:
+        got = resident.judge.write(PURPOSE.format(request=resident.request_line()),
+                                   audio=resident.voices(), limit=80)
+    except Exception as exc:  # noqa: BLE001 - 書けなければ雛形
+        resident.log(f"judge  説明を書けませんでした: {exc}")
+        return PLACEHOLDER
+    lines = (got or "").strip().splitlines()
+    text = lines[0].strip("「」\"' 　") if lines else ""
+    return text[:60] if text else PLACEHOLDER
+
+
 def project_body(title: str, call: str, request: str) -> str:
     """スキルを 1 つ呼ぶだけのプロジェクト。人が管理画面で作るものと同じ形。"""
     line = request.replace('"""', "").strip() or "（何をするプログラムか、1 行で）"
@@ -589,7 +620,7 @@ def skeleton(address: str, title: str) -> str:
             f"name: {address}\n"
             f"title: {title}\n"
             "steps:\n"
-            "  - say: 中身をまだ書いていません\n"
+            f"  - say: {SKELETON_MARK}\n"
             "    confirm: このスキルの中身はまだありません。書いてから使ってください\n")
 
 
