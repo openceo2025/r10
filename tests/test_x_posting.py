@@ -22,6 +22,10 @@ from r10.engine import handles_in, load_scenario, validate
 from r10.types import Box, Region
 
 X_SKILL = Path(__file__).resolve().parents[1] / "elements" / "x" / "投稿する" / "element.yaml"
+# X のスキルは elements/ にある。別の PC へは本体と別の zip で運ぶ（tools/pack.py は
+# elements/ を運ばない）ので、入れていない PC では、そのスキルを読むテストを飛ばす。
+needs_x_skill = pytest.mark.skipif(not X_SKILL.exists(),
+                                   reason="X のスキル（elements/x/投稿する）が入っていません")
 
 
 @pytest.fixture
@@ -211,6 +215,7 @@ def test_a_copy_that_did_not_happen_is_not_read_as_the_box(monkeypatch):
 # --- 作った X のスキル ----------------------------------------------------------
 
 
+@needs_x_skill
 def test_the_x_skill_is_written_so_the_checks_pass():
     scenario = load_scenario(X_SKILL)
     assert not [d for d in validate(scenario) if d.severity == "error"]
@@ -340,6 +345,7 @@ def test_gone_means_not_seen_twice_in_a_row(tmp_path):
     assert looks[-1] >= 5  # 1 見える / 2 落とし / 3 見える / 4, 5 見えない
 
 
+@needs_x_skill
 def test_the_x_skill_checks_the_result_not_the_notice():
     scenario = load_scenario(X_SKILL)
     verbs = [step.verb for step in scenario.steps]
@@ -352,6 +358,7 @@ def test_the_x_skill_checks_the_result_not_the_notice():
                    for step in scenario.steps)
 
 
+@needs_x_skill
 def test_a_post_that_could_not_be_confirmed_is_outcome_unknown():
     from r10.publisher.executor import PROCEDURES, outcome
 
