@@ -367,6 +367,12 @@ class Editor(tk.Toplevel):
                 + NEWLINE + "（取り消しは Ctrl+Z）",
                 parent=self):
             return
+        if self.path.name == "element.yaml":
+            # 骨組み（下書き）を ChatGPT の返事で置き換えただけで「使える」に
+            # ならないよう、前の状態を引き継ぐ。一度通したら使えるになる（D-066）。
+            from r10.readiness import carry_status
+
+            body = carry_status(self.text.get("1.0", "end-1c"), body)
         self.text.delete("1.0", "end")
         self.text.insert("1.0", body)
         self.dirty = True

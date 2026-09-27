@@ -13,6 +13,15 @@
 1. 押した点に**文字があれば**その文字（``click: "日次計算"``）
 2. 無ければ**その周りを切り取って絵にする**（``image: "部品1"``）
 
+どちらも、**押したその画面で 1 か所に決まるときだけ**使う（D-066）。押した点
+の文字が「0」で、同じ画面に「0」が 5 つあった録画は、走らせると 1 手目で
+「どの 0 か決められない」で止まった。録った画面で決まらない名前は、走らせても
+決まらない。文字で決まらなければ絵に、絵が何か所にも当たれば広く切り直し、
+それでも決まらなければ「押す場所を書き直す」手順にして人に渡す。
+
+できあがるスキルは**下書き**（``status: 下書き``）で生まれる。最後まで通ったら
+「使える」になる。それまでは、頼まれて走らせる候補にしない（:mod:`r10.readiness`）。
+
 2 の絵は人が撮り直せる。r10 の画像照合はもともと人が撮った絵を前提にして
 いるので、ここで作る絵もまったく同じ扱いになる（D-032）。
 
@@ -32,10 +41,13 @@ NEAR = 28
 # 文字が無いときに切り取る絵の大きさ。狭すぎると模様が足りず、広すぎると
 # 隣のボタンまで入る（template.has_detail が前者を弾く）。
 CROP_W, CROP_H = 132, 56
+# 絵が画面の何か所にも当たるとき、この倍率で切り直す（1 か所に決まるまで）。
+CROP_SCALES = (1.0, 2.0, 3.0)
 # これ以上間が空いたら、打った文字はひとまとまりではないとみなす。
 GAP = 1.5
 # 日本語入力（IME）で打ったところの置き場。録れないので、見直しで人が書く。
-IME_TEXT = "（ここに打った日本語を書いてください）"
+# 「ここは人が書く」印は r10.readiness に 1 か所（書きかけの見分けに使う）。
+from r10.readiness import DRAFT, IME_TEXT, STATUS_KEY, UNNAMED_CLICK  # noqa: E402
 # 押した場所を、あとで人に見せるための絵の大きさ（押した点を真ん中に）。
 SHOT_W, SHOT_H = 480, 270
 # 見直しの印。手順の dict に付けて、YAML に出す前に外す。
@@ -73,25 +85,35 @@ class Draft:
     # 止まったときに「録ったときはここを押していました」と見せるため（D-062）。
     shots: dict[int, bytes] = field(default_factory=dict)
     first_window: str = ""  # 録り始めて最初に前に出た窓（r10 以外）
+    # 終わったとき画面に出る文字（見直しで人が書く）。書けば最後に待って確かめる。
+    done: str = ""
 
     def clean_steps(self) -> list[dict[str, Any]]:
         """見直しの印（``_flag``）を外した手順。"""
         return [{k: v for k, v in step.items() if k != FLAG} for step in self.steps]
 
     def yaml(self, name: str, title: str, *, ocr: str = "windows") -> str:
+        """element.yaml の下書き。**下書き（status: 下書き）で生まれる。**
+
+        前は最後に「（ここに画面の文字を書いてください）」を読む手順を必ず
+        足していた。見直しの窓にはそれを書く場所が無く、録ったスキルは
+        どれも**最後の手順で必ず止まる**形のまま木に入った（D-066）。いまは
+        見直しで「終わったとき出る文字」を書いたときだけ、それを待つ。
+        """
         import yaml as pyyaml
 
-        body = {
-            "name": name,
-            "title": title,
-            "outputs": {"状態": None},
-            "options": {"ocr": ocr},
-            "steps": self.clean_steps() + [{
-                "say": "終わったことを確かめる",
-                "read": {"状態": {"text": "（ここに画面の文字を書いてください）",
-                                  "expect": ["（候補を書いてください）"]}},
-            }],
-        }
+        steps = self.clean_steps()
+        done = self.done.strip()
+        body: dict[str, Any] = {"name": name, "title": title, STATUS_KEY: DRAFT}
+        if done:
+            # 何も返さない自動化は Capability になれない（SPEC.md §1）。終わった
+            # しるしを待ち、それを「状態」として返す。
+            body["outputs"] = {"状態": None}
+            steps += [{"say": "終わったことを確かめる", "wait": done},
+                      {"say": "終わったしるしを読む",
+                       "read": {"状態": {"text": done, "expect": [done]}}}]
+        body["options"] = {"ocr": ocr}
+        body["steps"] = steps
         return pyyaml.safe_dump(body, allow_unicode=True, sort_keys=False)
 
     def save(self, folder: Path | str) -> list[Path]:
@@ -160,6 +182,8 @@ class Recorder:
         # になった（利用者の報告、D-058）。
         self.own_window = own_window or (lambda _title: False)
         self.own_point = own_point or (lambda _x, _y: False)
+        # 最後に切り取った絵の、真ん中から押した点までのずれ（_crop が書く）
+        self._offset: tuple[int, int] = (0, 0)
 
     def add(self, moment: Moment) -> None:
         self.moments.append(moment)
@@ -213,14 +237,18 @@ class Recorder:
                     stem = f"部品{parts}"
                     png = self._crop(moment)
                     if png is None:
+                        parts -= 1
                         out.steps.append({
                             "say": f"({moment.x}, {moment.y}) を押す",
-                            "confirm": "ここを押していました。"
-                                       "押す場所を書き直してください", FLAG: "unnamed"})
+                            "confirm": UNNAMED_CLICK, FLAG: "unnamed"})
                         out.unnamed += 1
                     else:
                         out.pictures[stem] = png
-                        out.steps.append({"say": f"{stem} を押す", "image": stem,
+                        dx, dy = self._offset
+                        # 押した点が絵の真ん中なら名前だけ。ずれていれば offset（D-040）
+                        image: Any = stem if (dx, dy) == (0, 0) else {
+                            "name": stem, "offset": [dx, dy]}
+                        out.steps.append({"say": f"{stem} を押す", "image": image,
                                           FLAG: "picture"})
                         out.unnamed += 1
                 if shot is not None:
@@ -258,18 +286,33 @@ class Recorder:
     # -- 押した場所に名前を付ける ------------------------------------------
 
     def _name(self, moment: Moment) -> str:
-        """押した点の文字。無ければ空。
+        """押した点の文字。**その画面で 1 か所に決まらなければ**空。
 
         近いものを探すのではなく、**点を含む箱**を先に見る。近さで選ぶと、
         空欄を押したときに隣のラベルの名前が付いてしまい、走らせると
         ラベルのほうを押す。
+
+        見つけた文字は、走るときと同じ探し方（:func:`r10.matching.find`）で
+        同じ画面から探し直し、**押した点の箱に 1 つで当たる**ときだけ名前に
+        する。当たらない（ほかにもある・読み違いで別の箱に寄る）なら、
+        走らせても押せない。
         """
+        from r10.matching import find
+
         screen = self._screen(moment)
         if screen is None:
             return ""
         for box in screen.boxes:
             if box.x <= moment.x < box.x1 and box.y <= moment.y < box.y1:
-                return box.text.strip()
+                text = box.text.strip()
+                if not text:
+                    return ""
+                again = find(screen, text)
+                hit = again.box
+                if (not again.ok or hit is None
+                        or not (hit.x <= moment.x < hit.x1 and hit.y <= moment.y < hit.y1)):
+                    return ""
+                return text
         return ""
 
     def _screen(self, moment: Moment):
@@ -285,7 +328,13 @@ class Recorder:
                          height=moment.frame.height)
 
     def _crop(self, moment: Moment) -> bytes | None:
-        """押した点のまわりを切り取る。模様が無ければ絵にしない。"""
+        """押した点のまわりを切り取る。**その画面で 1 か所に決まる絵**だけ。
+
+        模様が無い絵は画面じゅうと一致する（D-030）。同じアイコンが並んで
+        いれば、その絵も何か所にも当たる。広く切り直して（まわりの文字や
+        罫線を含めて）1 か所に決まればそれを使い、決まらなければ絵にしない
+        （D-066）。
+        """
         from r10 import template
         from r10.judge.marks import to_png
 
@@ -294,15 +343,30 @@ class Recorder:
             return None
         ox, oy = frame.origin
         x, y = moment.x - ox, moment.y - oy
-        box = (max(0, x - CROP_W // 2), max(0, y - CROP_H // 2),
-               min(frame.width, x + CROP_W // 2), min(frame.height, y + CROP_H // 2))
-        if box[2] - box[0] < 8 or box[3] - box[1] < 8:
-            return None
-        crop = frame.image.crop(box)
-        if not template.has_detail(crop):
-            # 模様の無い絵は画面じゅうと一致する。撮っても押せない（D-030）。
-            return None
-        return to_png(crop, limit=0)
+        for scale in CROP_SCALES:
+            half_w, half_h = int(CROP_W * scale) // 2, int(CROP_H * scale) // 2
+            box = (max(0, x - half_w), max(0, y - half_h),
+                   min(frame.width, x + half_w), min(frame.height, y + half_h))
+            if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+                return None
+            crop = frame.image.crop(box)
+            if not template.has_detail(crop):
+                continue  # 模様が無い。広げれば何か入るかもしれない
+            try:
+                found = template.find_image(frame.image, crop)
+            except Exception:  # noqa: BLE001 - 照らせない環境では、決まるとみなさない
+                return None
+            # 1 つに決まっても、**切り取ったその場所**でなければ決まったとは
+            # 言わない。同じ絵が絵の幅より近くに並ぶと、照合は 2 つを 1 つに
+            # まとめて、もう一方の場所を返す。
+            peak = found.peak
+            if found.ok and peak is not None and abs(peak.box[0] - box[0]) <= 2 \
+                    and abs(peak.box[1] - box[1]) <= 2:
+                # 画面の端で切り取りが寄ると、押した点は絵の真ん中ではなくなる。
+                # 走るときは絵の真ん中を押すので、その差を offset で持たせる。
+                self._offset = (x - (box[0] + box[2]) // 2, y - (box[1] + box[3]) // 2)
+                return to_png(crop, limit=0)
+        return None
 
 
 def _merge(moments: Sequence[Moment]) -> list[Moment]:

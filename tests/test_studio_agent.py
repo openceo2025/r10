@@ -677,3 +677,78 @@ def test_an_account_can_be_registered_from_the_connections_tab(studio, monkeypat
         ("x-openceo2025", "openceo2025", "Profile 5")]
     assert make_ref("x", "moru_novel") == "x-moru_novel"
     assert make_ref("x", "会社の公式") == "x-account"  # 英数字が無ければ仮の名前
+
+
+def test_the_result_window_waits_until_the_talk_about_it_is_over(studio, monkeypatch):
+    """問いの窓と実行結果の窓を同時に出さない（D-066）。
+
+    同時に出していたころは、問いを前に出すたびに結果の窓が裏に回り、1 秒ほど
+    見えて消え、あとで急に出てきた（利用者の報告）。話が終わってから 1 回出す。
+    """
+    from datetime import datetime
+
+    import r10.studio.app as app_module
+    from r10.agent import aftermath
+    from r10.judge import Judge, Scripted
+    from r10.session import RunResult
+
+    judge = Judge(Scripted(answers={aftermath.NOT_DONE: 5.0, aftermath.THEIRS: 5.0}))
+    opened: list[Any] = []
+    later: list[Any] = []
+    monkeypatch.setattr(app_module, "Result",
+                        lambda *_a: opened.append(tk.Toplevel(studio)) or opened[-1])
+    monkeypatch.setattr(studio, "judging", lambda **_k: judge)
+    monkeypatch.setattr(studio, "look", lambda: b"PNG")
+    monkeypatch.setattr(studio, "_agent", later.append)  # 話はあとで進める
+    studio.start_resident()
+    studio.resident.judge = judge
+    studio.resident._tell = lambda _m: None
+    studio.resident.begin(said="X に投稿して")
+    studio._run_for_errand = True
+    studio._finished(RunResult("自動投稿.自動投稿", datetime.now(), 1.0, "failed", "x"))
+    studio.update()
+    assert opened == []  # 話の最中には出さない
+    assert studio.resident.busy and later
+
+    studio._errand_landed(later[0]())  # 判定器と話して、依頼を閉じる
+    studio.update()
+    assert not studio.resident.busy
+    assert len(opened) == 1  # 話が終わってから 1 回だけ
+    for window in opened:
+        window.destroy()
+
+
+def test_the_input_windows_start_from_what_the_request_said(studio, monkeypatch):
+    """「本文はテスト 2 回目です」と言ったのに、空の欄で聞き直さない（D-066）。"""
+    from r10 import accounts
+    from r10.agent.inputs import Proposal
+    from r10.program import AskFor
+    from r10.studio.answer import Reply
+
+    monkeypatch.setenv("R10_ACCOUNTS", str(Path(studio.workspace.root) / "accounts.json"))
+    for ref, label, handle in (("x-moru", "moru", "moru"), ("x-openceo", "openceo",
+                                                            "openceo2025")):
+        accounts.add(accounts.Account(ref=ref, platform="x", label=label, handle=handle,
+                                      profile="Default"))
+    studio.start_resident()
+    studio.resident.begin(said="OpenCEO で X に投稿して。本文はテスト 2 回目です")
+    studio._run_for_errand = True
+    heard = {"本文": Proposal("本文", "text", "テスト2回目です", "「テスト2回目です」"),
+             "アカウント": Proposal("アカウント", "account", "x-openceo",
+                                    "openceo（@openceo2025）")}
+    monkeypatch.setattr(studio.resident, "proposal", heard.get)
+    texts: list[str] = []
+    monkeypatch.setattr(studio, "_ask_text",
+                        lambda name, suggested="": texts.append(suggested) or suggested)
+    shown: list[Any] = []
+    monkeypatch.setattr(studio, "_open_answer", lambda q, choices, note: (
+        shown.append((list(choices), note)), Reply(choice=choices[0]))[1])
+
+    assert studio._ask("本文", AskFor("text")) == "テスト2回目です"
+    assert texts == ["テスト2回目です"]
+    assert studio._ask("アカウント", AskFor("account", "x")) == "x-openceo"
+    choices, note = shown[-1]
+    assert choices[0] == "openceo（@openceo2025）"  # 聞き取ったものがいちばん上
+    assert "依頼では「openceo（@openceo2025）」と聞き取りました" in note
+    studio._run_for_errand = False
+    studio.force_stop()

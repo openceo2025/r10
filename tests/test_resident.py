@@ -42,8 +42,22 @@ def workspace(tmp_path: Path) -> Workspace:
     other.mkdir()
     (other / PROGRAM_FILE).write_text('"""経費精算"""\n\n精算する()\n',
                                       encoding="utf-8")
-    (tmp_path / "elements").mkdir()
+    # 呼ぶスキルと参照も置く。**呼ぶものが揃っていないプログラムは、頼まれて
+    # 走らせる候補にならない**（D-066）。
+    skill(tmp_path, daily, "ログイン", "kintai/ログイン")
+    skill(tmp_path, other, "精算する", "keihi/精算する")
     return Workspace.load(tmp_path)
+
+
+def skill(tmp_path: Path, program: Path, name: str, where: str) -> Path:
+    """中身のある（検査に通る）スキルを置き、プログラムから呼べるようにする。"""
+    folder = tmp_path / "elements" / where
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "element.yaml").write_text(
+        f"name: {where.replace('/', '.')}\ntitle: {name}\nsteps:\n"
+        f"  - say: {name}を押す\n    click: {name}\n", encoding="utf-8")
+    (program / f"{name}.ref").write_text(f"elements/{where}\n", encoding="utf-8")
+    return folder
 
 
 class Eyes:
@@ -346,6 +360,8 @@ def test_an_unfilled_description_is_not_shown_to_the_judge(tmp_path: Path):
     folder.mkdir()
     (folder / PROGRAM_FILE).write_text(
         f'"""Socia起動\n\n{PLACEHOLDER}\n"""\n\nログイン()\n', encoding="utf-8")
+    (folder / "ログイン.ref").write_text("elements/kintai/ログイン\n", encoding="utf-8")
+    agent.workspace.reload()
     begin(agent)
     assert not any(PLACEHOLDER in label for label in labels_of(agent))
     assert any(label.startswith("Socia起動") for label in labels_of(agent))
@@ -629,7 +645,7 @@ def deep(tmp_path: Path) -> Workspace:
     leaf.mkdir(parents=True)
     (leaf / PROGRAM_FILE).write_text('"""毎日のレポート"""\n\n書く()\n',
                                      encoding="utf-8")
-    (tmp_path / "elements").mkdir()
+    skill(tmp_path, leaf, "書く", "codex/書く")
     return Workspace.load(tmp_path)
 
 
@@ -691,8 +707,9 @@ def _socia(tmp_path: Path) -> Resident:
     for call, title in (("ログイン", "Socia にログインする"), ("日次処理", "当日分を日次処理する")):
         skill = root / "elements" / "socia" / call
         skill.mkdir(parents=True, exist_ok=True)
-        (skill / ELEMENT_FILE).write_text(f"name: socia.{call}\ntitle: {title}\nsteps: []\n",
-                                          encoding="utf-8")
+        (skill / ELEMENT_FILE).write_text(
+            f"name: socia.{call}\ntitle: {title}\nsteps:\n  - click: {call}\n",
+            encoding="utf-8")
     return Resident(Workspace.load(root), judge=Judge(Scripted()), trail=Trail(root),
                     look=lambda: b"PNG", ask_intent=False)
 

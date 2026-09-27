@@ -20,6 +20,12 @@
 * **始める前の状態**を書ける。「X に仕事用のアカウントで入っていること」の
   ように書くと、最初の手順で確かめる——人に聞くか、判定器に画面を見て
   確かめさせて違えば止めるか
+* **終わったとき画面に出る文字**を書ける。書けば最後にそれを待って確かめる
+  （前は書く場所が無いのに「ここに画面の文字を書いてください」を足していた
+  ので、録ったスキルは必ず最後で止まった、D-066）
+
+見直したものも**下書き**のまま木に入る。一度最後まで通したら「使える」になり、
+頼まれて走らせる候補になる（:mod:`r10.readiness`）。
 """
 
 from __future__ import annotations
@@ -46,20 +52,32 @@ HINTS = {
            "（空のままなら、走らせるときに人に打ってもらいます）",
     "unknown_key": "何のキーか分かりませんでした。要らなければ外してください",
     "picture": "文字の無い場所です。押した場所の周りを絵にして押します",
-    "unnamed": "押した場所に文字も模様もありません。走らせるときに人に確かめます",
+    "unnamed": "押した場所を、文字でも絵でも 1 か所に決められませんでした"
+               "（同じ文字・同じ絵が画面にいくつもある、など）。このままでは下書きの"
+               "ままです。要らなければ外してください",
 }
 CHECK_BY_JUDGE = "判定器に画面を見て確かめさせる（違えば止まる）"
 CHECK_BY_PERSON = "走らせるたびに人に聞く"
 
 
+def _picture_name(step: dict[str, Any]) -> str:
+    """``image: 部品1`` と ``image: {name: 部品1, offset: …}`` のどちらでも名前を。"""
+    image = step.get("image")
+    if isinstance(image, dict):
+        image = image.get("name")
+    return str(image) if isinstance(image, str) else ""
+
+
 def reviewed(draft: Draft, keep: list[bool], typed: dict[int, str],
-             before: str = "", by_judge: bool = False) -> Draft:
+             before: str = "", by_judge: bool = False, done: str = "") -> Draft:
     """見直しの結果を Draft にする（画面なしで試せるよう、窓から分けてある）。
 
     ``keep`` は手順ごとに残すか。``typed`` は手順の番号 → 日本語で打った文字。
     ``before`` は始める前に確かめること（空なら何もしない）。
+    ``done`` は終わったとき画面に出る文字（空なら最後に待たない）。
     """
-    out = Draft(pictures={}, unnamed=0, first_window=draft.first_window)
+    out = Draft(pictures={}, unnamed=0, first_window=draft.first_window,
+                done=done.strip())
     if before.strip():
         what = before.strip().rstrip("。")
         if by_judge:
@@ -82,8 +100,8 @@ def reviewed(draft: Draft, keep: list[bool], typed: dict[int, str],
             step = ({"say": f"「{text}」と打つ", "paste": text} if text else
                     {"say": "日本語を打つ", "confirm": "ここで日本語を打ってください。"
                                                       "打ち終わったら OK を押してください"})
-        image = step.get("image")
-        if isinstance(image, str) and image in draft.pictures:
+        image = _picture_name(step)
+        if image and image in draft.pictures:
             out.pictures[image] = draft.pictures[image]
             out.unnamed += 1
         if index in draft.shots:
@@ -152,6 +170,20 @@ class RecordingReview(tk.Toplevel):
                            selectcolor=BG).pack(fill="x", padx=12)
         tk.Frame(box, bg=CARD, height=8).pack()
 
+        # -- 終わったとき --
+        end = tk.Frame(body, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        end.pack(fill="x", padx=6, pady=(0, 10))
+        tk.Label(end, text="終わったとき画面に出る文字（あれば）", bg=CARD, fg=INK,
+                 font=("Meiryo UI", 11, "bold"), anchor="w").pack(
+            fill="x", padx=12, pady=(8, 0))
+        tk.Label(end, text="「送信しました」「保存しました」など。書くと、最後にそれが出るまで"
+                           "待って確かめます。空なら確かめません。",
+                 bg=CARD, fg=SUB, font=UI_SMALL, justify="left", anchor="w").pack(
+            fill="x", padx=12)
+        self.done = tk.Entry(end, font=UI, bg=BG, bd=0, highlightthickness=1,
+                             highlightbackground=LINE)
+        self.done.pack(fill="x", padx=12, pady=(4, 10), ipady=4)
+
         # -- 手順 --
         self.keep: list[tk.BooleanVar] = []
         self.typed: dict[int, tk.Entry] = {}
@@ -181,7 +213,7 @@ class RecordingReview(tk.Toplevel):
                              highlightbackground=LINE)
             entry.pack(fill="x", padx=24, pady=(2, 2), ipady=3)
             self.typed[index] = entry
-        png = self.draft.shots.get(index) or self.draft.pictures.get(str(step.get("image")))
+        png = self.draft.shots.get(index) or self.draft.pictures.get(_picture_name(step))
         if png:
             self._thumb(card, png)
 
@@ -201,7 +233,8 @@ class RecordingReview(tk.Toplevel):
         keep = [var.get() for var in self.keep]
         typed = {index: entry.get() for index, entry in self.typed.items()}
         result = reviewed(self.draft, keep, typed, self.before.get(),
-                          by_judge=self.check.get() == CHECK_BY_JUDGE)
+                          by_judge=self.check.get() == CHECK_BY_JUDGE,
+                          done=self.done.get())
         if not result.steps:
             return
         self._finish(result)

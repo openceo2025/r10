@@ -327,8 +327,12 @@ class TreeView(tk.Frame):
             if entry.is_dir():
                 if (entry / PROGRAM_FILE).exists():
                     label, expand = f"  ▸ {entry.name}", str(entry) in opened
+                    if not self._usable_program(entry):
+                        label += "（下書き）"
                 elif (entry / ELEMENT_FILE).exists():
                     label, expand = f"  ◆ {entry.name}", False
+                    if not _usable_skill(entry):
+                        label += "（下書き）"
                 else:
                     label, expand = f"  {entry.name}", True
                 node = self.tree.insert(parent, "end", text=label, open=expand)
@@ -339,6 +343,12 @@ class TreeView(tk.Frame):
                 node = self.tree.insert(parent, "end",
                                         text=f"  ⇢ {entry.stem}")
                 self.paths[node] = entry
+
+    def _usable_program(self, folder: Path) -> bool:
+        """頼まれて走らせる候補になるプログラムか（木に「下書き」と出すため）。"""
+        workspace = self.app.workspace
+        program = workspace.program(folder)
+        return program is None or readiness_of_program(workspace, program).ready
 
     def _reselect(self, path: Path) -> None:
         for node, candidate in self.paths.items():
@@ -747,6 +757,8 @@ class TreeView(tk.Frame):
                      wraplength=470, justify="left", anchor="w").pack(
                 fill="x", pady=(0, 12))
 
+        self._readiness_line(box, readiness_of_program(self.app.workspace, program))
+
         if program.inputs:
             tk.Label(box, text="入力", bg=CARD, fg=INK, font=UI_BOLD,
                      anchor="w").pack(fill="x")
@@ -799,6 +811,34 @@ class TreeView(tk.Frame):
             ("エクスプローラーで開く", lambda: reveal(folder), False),
         )
 
+    def _readiness_line(self, box, state) -> None:
+        """「使える / 下書き」と、下書きならその理由。"""
+        from r10 import readiness
+
+        if state.ready:
+            text, colour = f"状態: {readiness.READY}（頼まれたら走らせる候補になります）", OKC
+        else:
+            text = (f"状態: {readiness.DRAFT}　頼まれても走らせません。"
+                    f"理由: {state.why()}")
+            colour = WARN
+        tk.Label(box, text=text, bg=CARD, fg=colour, font=UI_SMALL, wraplength=470,
+                 justify="left", anchor="w").pack(fill="x", pady=(0, 6))
+
+    def _set_status(self, folder: Path, status: str) -> None:
+        from r10 import readiness
+
+        problems = readiness.of_skill(folder).problems
+        if status == readiness.READY and problems:
+            messagebox.showwarning(
+                "まだ使えません",
+                "次のところを直すまで「使える」にはなりません。\n\n" + "、".join(problems),
+                parent=self)
+            return
+        readiness.mark(folder, status)
+        self.app.trail.add("note", f"{folder.name} を「{status}」にしました（人が切り替え）")
+        self.app.refresh_all()
+        self._show_element(folder)
+
     def _open_target(self, target: Path) -> None:
         for name in (PROGRAM_FILE, ELEMENT_FILE):
             if (target / name).exists():
@@ -814,6 +854,18 @@ class TreeView(tk.Frame):
             self._header(box, folder.name, str(folder))
             return
         self._header(box, element.title, element.address)
+        from r10 import readiness
+
+        state = readiness.of_skill(folder)
+        self._readiness_line(box, state)
+        # 人が状態を切り替えられる。試せないもの（実際に投稿してしまう、など）は
+        # 見て確かめたうえで「使える」にする（D-066）。
+        flip = ((f"「{readiness.READY}」にする", readiness.READY) if not state.ready else
+                (f"「{readiness.DRAFT}」に戻す", readiness.DRAFT))
+        tk.Button(box, text=flip[0], font=UI_SMALL, bg=CARD, fg=ACCENT, bd=0,
+                  cursor="hand2", anchor="w",
+                  command=lambda: self._set_status(folder, flip[1])).pack(
+            anchor="w", pady=(0, 10))
         if element.description:
             tk.Label(box, text=element.description, bg=CARD, fg=INK, font=UI,
                      wraplength=470, justify="left", anchor="w").pack(
@@ -1444,6 +1496,8 @@ class Studio(tk.Tk):
         self._recording: tuple[str, str, Path | None] = ("", "", None)
         self._talk_back = ""  # 話し終わったら戻る顔
         self._band_out = False  # 帯を出しているか
+        # 依頼の話が終わってから出す実行結果（D-066）
+        self._result_after_talk: RunResult | None = None
         self._shown_png: bytes | None = None  # 📷 で見せてもらった画面
 
         self.overlay = Overlay(self, on_click=self.pause_run,
@@ -1868,6 +1922,13 @@ class Studio(tk.Tk):
         self.overlay.set_level(0.0)
         self.overlay.set_mode(IDLE)
         publication, self._publication = getattr(self, "_publication", None), None
+        # 依頼から走らせたもので、このあと判定器と人が「済んだか」を話すなら、
+        # 結果の窓はその話が終わってから出す。同時に出すと、問いの窓を前に
+        # 出すたびに結果の窓が裏に回り、1 秒ほど見えて消え、あとで急に出て
+        # きた（利用者の報告、D-066）。
+        talk_follows = (publication is None and self.resident is not None
+                        and getattr(self, "_run_for_errand", False)
+                        and self.resident.busy and self.judging(wake=False) is not None)
         if publication is not None:
             record, procedure = publication
             self.desk.end(record, result, procedure)
@@ -1888,9 +1949,17 @@ class Studio(tk.Tk):
         # 終わったことも**前に出して**知らせる。業務の窓の裏に出ると、人は
         # まだ走っていると思って待ち続ける。前に出すのは一瞬だけで、ずっと
         # 最前面に居座らせはしない。
-        from r10.studio.answer import come_forward
+        if talk_follows:
+            self._result_after_talk = result
+            return
+        self._show_result(result)
+
+    def _show_result(self, result: RunResult) -> None:
+        """実行結果の窓。真ん中に出し、一瞬だけ前に出して知らせる。"""
+        from r10.studio.answer import center, come_forward
 
         shown = Result(self, result)
+        center(shown)
         come_forward(shown)
         shown.after(1500, lambda: _let_go(shown))
 
@@ -1975,10 +2044,21 @@ class Studio(tk.Tk):
         """
         from r10.program import AskFor
 
+        # 依頼から走らせたものなら、依頼の言葉から作った案を最初から入れておく
+        # （「本文はテスト 2 回目です」と言ったのに、空の欄で聞き直していた、D-066）。
+        # 案は人が確かめてから使う。ここは実行のスレッドなので判定器を呼べる。
+        proposal = None
+        if (isinstance(hint, AskFor) and getattr(self, "_run_for_errand", False)
+                and self.resident is not None and self.resident.busy):
+            try:
+                proposal = self.resident.proposal(name)
+            except Exception as exc:  # noqa: BLE001 - 案が無くても聞ける
+                self.trail.add("note", f"入力「{name}」の案を作れませんでした: {exc}")
+        suggested = getattr(proposal, "value", "") or ""
         if isinstance(hint, AskFor) and hint.kind == "account":
-            work = lambda: self._ask_account(name, hint.arg)  # noqa: E731
+            work = lambda: self._ask_account(name, hint.arg, suggested)  # noqa: E731
         elif isinstance(hint, AskFor) and hint.kind == "text":
-            work = lambda: self._ask_text(name)  # noqa: E731
+            work = lambda: self._ask_text(name, suggested)  # noqa: E731
         else:
             work = lambda: simpledialog.askstring(  # noqa: E731
                 "入力", f"「{name}」を入れてください", parent=self)
@@ -1987,8 +2067,12 @@ class Studio(tk.Tk):
             self.control.abort()
         return value
 
-    def _ask_account(self, name: str, platform: str) -> str | None:
-        """登録したアカウントから選ばせる。返すのは ref（名前ではない）。"""
+    def _ask_account(self, name: str, platform: str, suggested: str = "") -> str | None:
+        """登録したアカウントから選ばせる。返すのは ref（名前ではない）。
+
+        ``suggested`` は依頼から聞き取った案（ref）。いちばん上に置いて、そうと
+        書く。**選ぶのは人**——案のまま黙って進めない。
+        """
         from r10 import accounts
 
         mine = accounts.for_platform(platform)
@@ -1999,13 +2083,19 @@ class Studio(tk.Tk):
                 "「つなぎ先」タブで、アカウントと Chrome のプロファイルを"
                 "登録してください。", parent=self)
             return None
-        reply = self._open_answer(f"「{name}」はどれですか？", [a.choice for a in mine],
-                                  "登録してあるアカウントです。ここに無いものは"
-                                  "「つなぎ先」タブで登録してください。")
+        first = next((a for a in mine if a.ref == suggested), None)
+        ordered = ([first] if first else []) + [a for a in mine if a is not first]
+        note = ("登録してあるアカウントです。ここに無いものは「つなぎ先」タブで"
+                "登録してください。")
+        if first is not None:
+            note = (f"依頼では「{first.choice}」と聞き取りました（いちばん上）。"
+                    "違っていたら選び直してください。\n" + note)
+        reply = self._open_answer(f"「{name}」はどれですか？", [a.choice for a in ordered],
+                                  note)
         chosen = next((a for a in mine if a.choice == reply.choice), None)
         return chosen.ref if chosen is not None else None
 
-    def _ask_text(self, name: str) -> str | None:
+    def _ask_text(self, name: str, suggested: str = "") -> str | None:
         """文章を聞く。**書いたとおりに（1 文字も変えずに）使う。**
 
         話して答えたら、聞き取った文字を欄に入れて見せ直す。声の書き起こしを
@@ -2025,7 +2115,12 @@ class Studio(tk.Tk):
                 self._asking = None
             return box.get("reply") or Reply(stopped=True)
 
-        reply = ask("書いたとおりに、1 文字も変えずに使います。")
+        if suggested:
+            reply = ask("依頼から聞き取った言葉を入れてあります。聞き違いがあれば直して"
+                        "から「送る」を押してください。このとおりに、1 文字も変えずに"
+                        "使います。", initial=suggested)
+        else:
+            reply = ask("書いたとおりに、1 文字も変えずに使います。")
         if reply.stopped:
             return None
         if reply.text.strip():
@@ -2155,6 +2250,11 @@ class Studio(tk.Tk):
                 self.band.pack_forget()
                 self._band_out = False
             self._idle_if_free()
+            # 依頼の話が終わった。止まった実行なら、ここで結果の窓を出す
+            # （記録とレポートへの入り口）。済んだものは「済みました」で言ってある。
+            waiting, self._result_after_talk = getattr(self, "_result_after_talk", None), None
+            if waiting is not None and waiting.status != "ok":
+                self.after(0, lambda: self._show_result(waiting))
             return
         where = self.resident.where() if self.resident else ""
         self.band_said.config(text=f"依頼: {errand.said}")
@@ -2889,6 +2989,20 @@ def _cursor() -> tuple[int, int] | None:
             return int(point[0]), int(point[1])
         except Exception:
             return None
+
+
+def _usable_skill(folder: Path) -> bool:
+    """頼まれて走らせる候補になるスキルか（木に「下書き」と出すため、D-066）。"""
+    from r10 import readiness
+
+    return readiness.of_skill(folder).ready
+
+
+def readiness_of_program(workspace, program):
+    """プログラムが使えるか（呼ぶスキルが全部使えるか）。"""
+    from r10 import readiness
+
+    return readiness.of_program(program, load=workspace.program)
 
 
 def _let_go(window: Any) -> None:

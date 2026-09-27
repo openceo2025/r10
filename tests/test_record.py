@@ -151,14 +151,72 @@ def test_the_draft_is_a_real_element_that_the_engine_accepts(tmp_path: Path):
     assert problems == [], problems
 
 
-def test_the_draft_leaves_a_place_for_the_result():
+def test_a_recording_is_born_as_a_draft_with_nothing_left_to_fill_in():
+    """録ったものは**下書き**で生まれる。「ここに書いてください」を残さない（D-066）。
+
+    前は最後に「（ここに画面の文字を書いてください）」を読む手順を必ず足して
+    いた。見直しの窓にはそこを書く場所が無く、録ったスキルは最後の手順で
+    必ず止まる形のまま木に入った。
+    """
+    import yaml
+
+    from r10 import readiness
+
+    text = Draft(steps=[{"say": "押す", "click": "保存"}]).yaml("a.b", "題")
+    data = yaml.safe_load(text)
+    assert data["status"] == readiness.DRAFT
+    assert not readiness.unfilled_in(text)
+    assert [step.get("click") for step in data["steps"]] == ["保存"]
+
+
+def test_the_finished_text_is_waited_for_and_returned(tmp_path: Path):
     """**何も返さない自動化は Capability になれない**（SPEC.md §1）。
 
-    下書きにも読み取りの枠を置いておく。人はそこを埋めるだけで済む。
+    見直しで「終わったとき出る文字」を書けば、それを待って「状態」として返す。
     """
-    text = Draft().yaml("a.b", "題")
-    assert "outputs" in text and "状態" in text
-    assert "read" in text
+    import yaml
+
+    from r10.engine import load_scenario, validate
+
+    text = Draft(steps=[{"say": "押す", "click": "保存"}], done="保存しました").yaml("a.b", "題")
+    data = yaml.safe_load(text)
+    assert "状態" in data["outputs"]
+    assert data["steps"][-2] == {"say": "終わったことを確かめる", "wait": "保存しました"}
+    assert "read" in data["steps"][-1]
+    file = tmp_path / "element.yaml"
+    file.write_text(text, encoding="utf-8")
+    assert not [d for d in validate(load_scenario(file)) if d.severity == "error"]
+
+
+def test_a_name_that_is_not_unique_on_that_screen_is_not_used(tmp_path: Path):
+    """押した点の「0」が画面に 5 つあった。走らせると「どの 0 か」で止まる（D-066）。
+
+    録ったその画面で 1 か所に決まらない文字は名前にしない。絵にする。
+    """
+    screen = [Box("0", 360, 270, 12, 16)] + [Box("0", 20, 100 + 60 * i, 12, 16)
+                                             for i in range(4)]
+    rec = recorder(screen)
+    rec.add(Moment("click", 1.0, 365, 278, frame=painted()))
+    draft = rec.draft()
+    assert "click" not in draft.steps[0]
+    assert draft.clean_steps()[0].get("image") == "部品1"
+
+
+def test_a_picture_that_matches_many_places_is_cut_wider_or_handed_back(tmp_path: Path):
+    """同じアイコンが並んでいると、切り取った絵も何か所にも当たる。"""
+    image = Image.new("RGB", (800, 600), "white")
+    draw = ImageDraw.Draw(image)
+    for left in (100, 400):  # まったく同じ模様を 2 つ、まわりも同じ
+        draw.rectangle((left, 260, left + 60, 300), outline="black", width=2)
+        draw.line((left + 10, 270, left + 50, 290), fill="black", width=3)
+    rec = recorder([])
+    rec.add(Moment("click", 1.0, 130, 280, frame=Frame(image, (0, 0))))
+    draft = rec.draft()
+    from r10 import readiness
+
+    # 広げても 2 つとも同じなので決まらない → 人に返す（下書きのまま）
+    assert draft.steps[0].get("confirm") == readiness.UNNAMED_CLICK
+    assert draft.pictures == {}
 
 
 def test_the_draft_names_the_ocr_it_was_recorded_with():
@@ -249,3 +307,18 @@ def test_every_click_keeps_a_picture_of_where_it_was(tmp_path: Path):
     draft.save_shots(folder)
     assert shot_of(folder / "element.yaml", 1) == draft.shots[0]
     assert shot_of(folder / "element.yaml", 2) is None
+
+
+def test_a_picture_cut_at_the_screen_edge_keeps_where_the_click_was(tmp_path: Path):
+    """端で切り取りが寄ると、押した点は絵の真ん中ではない。走るときは真ん中を
+    押すので、ずれを offset で持たせる（D-040、D-066）。"""
+    image = Image.new("RGB", (800, 600), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((2, 262, 40, 298), outline="black", width=2)
+    draw.line((6, 270, 36, 292), fill="black", width=3)
+    rec = recorder([])
+    rec.add(Moment("click", 1.0, 20, 280, frame=Frame(image, (0, 0))))
+    step = rec.draft().clean_steps()[0]
+    assert step["image"]["name"] == "部品1"
+    dx, dy = step["image"]["offset"]
+    assert dx < 0 and dy == 0  # 絵の真ん中より左を押していた

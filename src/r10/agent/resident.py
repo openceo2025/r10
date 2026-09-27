@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from r10.agent.trail import Trail, now_line
+from r10.readiness import SKELETON_MARK  # noqa: F401 - creation が引く
 
 BACK = "ここには無さそう。ひとつ上に戻る"
 MAKE = "この木には見当たらない。新しく作る"
@@ -45,7 +46,7 @@ NOT_IT = "違う。選び直す"
 MAKE_NEW = "違う。新しく作りたい"
 # 作成モードが作る骨組みのスキルに入っている印（creation.skeleton）。これしか
 # 呼ばないプロジェクトは**中身が無い**ので、走らせる候補にしない（D-061）。
-SKELETON_MARK = "中身をまだ書いていません"
+# 作りかけかどうかは r10.readiness が 1 か所で決める（D-066）。
 # 依頼の種類（D-061）。「作りたい」を「走らせたい」として木を歩いていた。
 WANT_RUN = "いまある仕事（プログラム）を実行してほしい"
 WANT_MAKE = "新しい自動化やフォルダを作ってほしい"
@@ -112,8 +113,7 @@ class Node:
         """判定器に見せる 1 行。題と、中に何があるかと、いつ走るか。"""
         bits = [self.title]
         if not self.runnable:
-            inside = [p.name for p in sorted(self.folder.iterdir())
-                      if p.is_dir() and not p.name.startswith((".", "_"))]                 if self.folder.is_dir() else []
+            inside = self.inside()
             if inside:
                 bits.append("中にあるもの: " + "、".join(inside[:6]))
         schedule = getattr(self.program, "schedule", None)
@@ -133,7 +133,30 @@ class Node:
         steps = self.steps()
         if steps:
             bits.append("する操作: " + " → ".join(steps))
+        needs = self.inputs() if self.runnable else []
+        if needs:
+            # 「どのアカウントで」「本文は」と言われた依頼が、それを受け取れる
+            # プログラムに寄るように。受け取れないものは候補の文で分かる。
+            bits.append("入力: " + "、".join(needs))
         return " — ".join(bits)
+
+    def inside(self, limit: int = 6) -> list[str]:
+        """ただのフォルダの中にあるもの。プログラムなら、その説明を添える。
+
+        名前だけ並べていたころは「X — 中にあるもの: 投稿する」と「自動投稿 —
+        中にあるもの: 自動投稿」が並び、名前の似た方が選ばれた（D-066）。
+        """
+        if not self.folder.is_dir():
+            return []
+        out: list[str] = []
+        for sub in sorted(self.folder.iterdir()):
+            if not sub.is_dir() or sub.name.startswith((".", "_")):
+                continue
+            note = _first_line(sub)
+            out.append(f"{sub.name}（{note}）" if note else sub.name)
+            if len(out) >= limit:
+                break
+        return out
 
     def purpose(self) -> str:
         """説明欄の 1 行。雛形のままなら空。"""
@@ -143,10 +166,33 @@ class Node:
         text = note[0].strip() if note else ""
         return "" if text == PLACEHOLDER else text
 
-    @property
-    def hollow(self) -> bool:
-        """走らせても何もしないプロジェクトか。**呼ぶスキルがどれも骨組み。**"""
-        return self.runnable and _hollow_program(self.program)
+    def readiness(self, load: Callable[[Path], Any] | None = None):
+        """頼まれて走らせてよいか（:mod:`r10.readiness`、D-066）。
+
+        プログラムでない節（ただのフォルダ）は、中を見て決める
+        （:func:`_holds_programs`）ので、ここでは問わない。
+        """
+        from r10 import readiness
+
+        if self.program is None or not self.runnable:
+            return readiness.Readiness(True)
+        return readiness.of_program(self.program, load=load)
+
+    def inputs(self) -> list[str]:
+        """走らせるときに要る入力を、人と判定器が読める形で。"""
+        from r10.program import AskFor, default_value
+
+        out: list[str] = []
+        for spec in getattr(self.program, "inputs", None) or []:
+            name, _sep, default = (part.strip() for part in str(spec).partition("="))
+            value = default_value(default, datetime.now()) if default else None
+            if isinstance(value, AskFor) and value.kind == "account":
+                out.append(f"{name}（{value.arg} のアカウント）")
+            elif isinstance(value, AskFor):
+                out.append(f"{name}（文章）")
+            else:
+                out.append(name)
+        return out
 
     def steps(self, limit: int = 4) -> list[str]:
         """このプログラムが呼ぶスキルを、順番に、その題つきで。
@@ -169,6 +215,23 @@ class Node:
         if len(calls) > limit:
             out.append(f"ほか {len(calls) - limit} 個")
         return out
+
+
+def _first_line(folder: Path) -> str:
+    """フォルダにあるプログラムの説明の 1 行目（雛形のままなら空）。"""
+    from r10.studio.model import PLACEHOLDER, PROGRAM_FILE
+
+    try:
+        text = (Path(folder) / PROGRAM_FILE).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    lines = [line.strip() for line in text.split('"""')[1].splitlines()] \
+        if text.lstrip().startswith('"""') and text.count('"""') >= 2 else []
+    body = [line for line in lines[1:] if line and not line.startswith("@")]
+    note = body[0] if body else ""
+    if note == PLACEHOLDER:
+        return ""
+    return note.split("。")[0][:40]  # 1 文目だけ（札が長くなりすぎない）
 
 
 def _skill_title(folder) -> str:
@@ -214,6 +277,16 @@ class Errand:
     notes: list[str] = field(default_factory=list)  # 人から聞き足したこと
     ran: Path | None = None  # 走らせたプログラムのフォルダ（実行のあとで使う）
     intent: str = ""  # WANT_RUN / WANT_MAKE。最初の 1 回だけ決める
+    # 降りてきた道。階層ごとに (どこで, 判定器の決め方)。走らせる前の確かめに
+    # 全部出す——最後の階層の候補だけでは、上で比べて落としたもの（X / 投稿
+    # する）が人に見えなかった（D-066）。
+    path: list = field(default_factory=list)
+    # 作りかけなので候補から外したもの（場所 → 理由）。1 回だけ記録に書く。
+    drafts: dict[str, str] = field(default_factory=dict)
+    # 依頼から聞き取った入力の案（:mod:`r10.agent.inputs`）。走らせるときの
+    # 入力の窓に最初から入れておく。人が確かめてから使う。
+    proposed: dict = field(default_factory=dict)
+    proposed_for: str = ""  # 案を作ったプログラムのフォルダ
     started: datetime = field(default_factory=datetime.now)
     finished: str = ""  # 空なら生きている
 
@@ -378,13 +451,33 @@ class Resident:
             if not sub.is_dir() or sub.name.startswith((".", "_")):
                 continue
             program = self.workspace.program(sub)
-            if program is None and not _holds_programs(sub, self.workspace):
-                continue
+            if program is None:
+                held = _held(sub, self.workspace)
+                if not any(node.runnable and state.ready for node, state in held):
+                    # 中が作りかけばかりのフォルダも、何を外したかは書き残す
+                    for node, state in held:
+                        if node.runnable and not state.ready:
+                            self._left_out(node, state)
+                    continue
             node = Node(sub, program)
-            if node.hollow:
-                continue  # 中身の無いプロジェクトは、走らせる候補にしない（D-061）
+            state = node.readiness(self.workspace.program)
+            if not state.ready:
+                # **作りかけは、頼まれて走らせる候補にしない**（D-066）。録った
+                # ままの「自動投稿」を選び、1 手目の「0 を押す」で止まった。
+                self._left_out(node, state)
+                continue
             out.append(node)
         return out
+
+    def _left_out(self, node: "Node", state) -> None:
+        errand = self.errand
+        if errand is None:
+            return
+        where = node.address(self.workspace.programs_root)
+        if where in errand.drafts:
+            return
+        errand.drafts[where] = state.why()
+        self.trail.add("note", f"作りかけなので候補にしません: {where}（{state.why()}）")
 
     def choices(self, errand: Errand | None = None) -> tuple[list[str], list[Act]]:
         errand = errand or self.errand
@@ -489,7 +582,7 @@ class Resident:
         node = self.node(Path(getattr(act.program, "folder", errand.ran)))
         where = node.address(self.workspace.programs_root).replace("/", " / ")
         steps = node.steps(limit=8)
-        inputs = [str(item) for item in getattr(act.program, "inputs", None) or []]
+        inputs = node.inputs()
         # 窓に出すのは**人が判断できるもの**だけ。候補の札をそのまま「理由」と
         # して貼っていたころは、何を根拠に選んだのかが読めなかった（D-061）。
         lines = [f"r10 が受け取った依頼: 「{errand.said}」"]
@@ -502,9 +595,24 @@ class Resident:
         why = self._why(node)
         if why:
             lines.append(f"選んだ理由（判定器）: {why}")
-        rivals = _rivals(getattr(act, "decision", None))
-        if rivals:
-            lines.append("比べた候補と点数: " + "　".join(rivals))
+        latest: dict[str, Any] = {}
+        for level, decision in errand.path:  # 戻って選び直した階層は、最後の比べ方
+            latest[level] = decision
+        compared = [(level, _rivals(decision)) for level, decision in latest.items()]
+        compared = [(level, rivals) for level, rivals in compared if rivals]
+        if not compared:
+            rivals = _rivals(getattr(act, "decision", None))
+            compared = [(self.where(errand) or "ここ", rivals)] if rivals else []
+        for level, rivals in compared:
+            lines.append(f"比べた候補と点数（{level}）: " + "　".join(rivals))
+        if errand.drafts:
+            lines.append("作りかけなので候補にしなかったもの: "
+                         + "、".join(errand.drafts))
+        proposed = self.propose_inputs(act.program)
+        if proposed:
+            lines.append("入力（依頼から聞き取った案。走らせるときに確かめます）: "
+                         + "、".join(f"{name} → {item.shown}"
+                                    for name, item in proposed.items()))
         lines.append("違うものなら「違う。選び直す」、木に無いなら「新しく作りたい」。"
                      "教わったことは、この階層に覚えます。")
         self._show(errand)
@@ -525,6 +633,31 @@ class Resident:
         self.trail.add("reject", f"{where} は違うと言われました")
         return aftermath.recover_way(self, aftermath.Report(where, "not_run"),
                                      before_run=True)
+
+    def propose_inputs(self, program) -> dict:
+        """依頼から入力の案を作る（:mod:`r10.agent.inputs`）。同じプログラムなら 1 回だけ。"""
+        from r10.agent import inputs
+
+        errand = self.errand
+        if errand is None or program is None:
+            return {}
+        key = str(getattr(program, "folder", ""))
+        if errand.proposed_for != key:
+            errand.proposed = inputs.propose(self, program) if inputs.wanted(program) else {}
+            errand.proposed_for = key
+        return dict(errand.proposed)
+
+    def proposal(self, name: str):
+        """走らせている最中に聞かれた入力の案。依頼から走らせたものでなければ None。
+
+        走らせる前の確かめ（confirm_run）を通らずに走ったもの（実行のあとの
+        選び直しなど）でも、ここで作る。
+        """
+        errand = self.errand
+        if errand is None or errand.ran is None:
+            return None
+        program = self.workspace.program(Path(errand.ran))
+        return self.propose_inputs(program).get(name)
 
     def _why(self, node) -> str:
         """判定器に、これを選んだ理由を 1 文で言わせる。書けなければ空。"""
@@ -644,6 +777,8 @@ class Resident:
 
     def take(self, act: Act, decision=None) -> Act:
         why = getattr(decision, "reason", "")
+        if decision is not None and self.errand is not None and act.kind in ("enter", "run"):
+            self.errand.path.append((self.where(self.errand) or "いちばん上", decision))
         if act.kind == "enter":
             node = act.program  # enter が運ぶのは Node
             if node.runnable:
@@ -845,44 +980,39 @@ def _rivals(decision, limit: int = 3) -> list[str]:
 
 
 def _holds_programs(folder: Path, workspace=None) -> bool:
-    """この下のどこかに**中身のある**プログラムがあるか。無いフォルダには降りない。
+    """この下のどこかに**使える**プログラムがあるか。無いフォルダには降りない。
 
-    中身の無いプロジェクト（骨組みのスキルしか呼ばない）しか無いフォルダは、
-    降りても走らせるものが無い。前の依頼で作られかけたフォルダが次の依頼を
-    引き寄せた（D-061）。
+    作りかけのプロジェクト（骨組み・録ったまま・書きかけのスキルを呼ぶ）しか
+    無いフォルダは、降りても走らせるものが無い。前の依頼で作られかけたフォルダ
+    が次の依頼を引き寄せた（D-061）。作りかけの見分けは :mod:`r10.readiness`
+    （D-066）。
     """
     from r10.studio.model import PROGRAM_FILE
 
-    try:
-        files = list(folder.rglob(PROGRAM_FILE))
-    except OSError:
-        return False
     if workspace is None:
-        return bool(files)
-    for file in files:
-        program = workspace.program(file.parent)
-        if program is None or not _hollow_program(program):
-            return True
-    return False
-
-
-def _hollow_program(program) -> bool:
-    """呼ぶスキルが**どれも**骨組み（中身を書く前）か。呼ぶものが無ければ False。"""
-    calls = list(getattr(program, "calls", None) or [])
-    if not calls:
-        return False
-    refs = {getattr(ref, "name", ""): ref for ref in getattr(program, "refs", None) or []}
-    for call in calls:
-        target = getattr(refs.get(call), "target", None)
-        if target is None:
-            return False  # 分からないものは中身があるとみなす（隠さない）
         try:
-            text = (Path(target) / "element.yaml").read_text(encoding="utf-8")
+            return any(True for _ in folder.rglob(PROGRAM_FILE))
         except OSError:
             return False
-        if SKELETON_MARK not in text:
-            return False
-    return True
+    return any(node.runnable and state.ready for node, state in _held(folder, workspace))
+
+
+def _held(folder: Path, workspace) -> list[tuple["Node", Any]]:
+    """この下にあるプログラムと、それぞれが使えるか。"""
+    from r10.studio.model import PROGRAM_FILE
+
+    try:
+        files = sorted(folder.rglob(PROGRAM_FILE))
+    except OSError:
+        return []
+    out: list[tuple[Node, Any]] = []
+    for file in files:
+        program = workspace.program(file.parent)
+        if program is None:
+            continue
+        node = Node(file.parent, program)
+        out.append((node, node.readiness(workspace.program)))
+    return out
 
 
 def _voices(errand: Errand, reply) -> list[bytes]:

@@ -524,4 +524,15 @@ class Session:
                     "reason": failed[0].reason, "detail": detail,
                 }
             raise ProgramError(detail, where=call.name)
+        if not self.dry:
+            # **最後まで通った下書きは「使える」にする**（D-066）。これで、頼まれて
+            # 走らせる候補に入る。印が残っているものは通っても上げない。
+            from r10 import readiness
+
+            if readiness.promote(Path(call.folder)):
+                self.journal.write(f"note   {call.name} は最後まで通ったので「使える」に"
+                                   "しました（頼まれたら走らせる候補になります）")
+                if self.trail is not None:
+                    self.trail.add("note", f"{call.name} を「使える」にしました"
+                                           "（最後まで通りました）")
         return outcome.outputs

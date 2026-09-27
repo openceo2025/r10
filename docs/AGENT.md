@@ -63,6 +63,8 @@ r10 の下 2 層（実行要素と上位層）は、いまも LLM 抜きで走�
 | `r10/agent/record.py` | やってみせてもらったものを手順にする |
 | `r10/agent/aftermath.py` | 実行のあと: 済んだか、道の直し（A）、押す場所の直し（B） |
 | `r10/agent/creation.py` | 作成モード: フォルダ／プロジェクト＋スキルを 1 操作 1 承認で |
+| `r10/agent/inputs.py` | 依頼の言葉から入力（アカウント・本文）の案を作る。人が確かめて使う（D-066） |
+| `r10/readiness.py` | スキルが「使える」か「下書き」か。頼まれて走らせる候補は使えるものだけ（D-066） |
 | `r10/audio.py` | 耳。押している間だけ録る |
 | `r10/studio/today.py` | 「きょう」タブ。パンくずと承認と「教える」 |
 | `r10/studio/make.py` | 「新しいスキルを作る」の入口 |
@@ -108,7 +110,7 @@ judge.choose("今日の勤務行はどれですか", ["日=8、曜=日…", "日
 python -m pytest tests/test_judge.py tests/test_judge_steps.py \
                  tests/test_resident.py tests/test_trail.py \
                  tests/test_record.py tests/test_aftermath.py \
-                 tests/test_creation.py tests/test_locate.py -q
+                 tests/test_creation.py tests/test_locate.py \n                 tests/test_readiness.py -q
 ```
 
 本物のモデルに当てる側（`llama-server` が動いていなければ飛ばす）:

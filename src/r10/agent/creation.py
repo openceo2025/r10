@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from r10.agent.resident import SKELETON_MARK, Act, _anything, _said, _shown
+from r10.readiness import DRAFT, STATUS_KEY
 
 # ⓪ 何を作るか
 FOLDER_ONLY = "フォルダ（業務やアプリのまとまり）を作るだけ"
@@ -653,6 +654,7 @@ def skeleton(address: str, title: str) -> str:
     return (f"# ChatGPT が出した element.yaml で、丸ごと置き換えて使う。\n"
             f"name: {address}\n"
             f"title: {title}\n"
+            f"{STATUS_KEY}: {DRAFT}\n"
             "steps:\n"
             f"  - say: {SKELETON_MARK}\n"
             "    confirm: このスキルの中身はまだありません。書いてから使ってください\n")

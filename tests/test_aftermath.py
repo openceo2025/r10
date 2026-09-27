@@ -40,6 +40,16 @@ def workspace(tmp_path: Path) -> Workspace:
         "steps": [{"say": "窓を出す", "window": {"title": "Socia"}},
                   {"say": "ログインを押す", "click": "ログイン", "timeout": 5}],
     }, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    # 呼ぶものを直下に置く（揃っていないプログラムは候補にならない、D-066）
+    for name in ("日次処理", "月次処理"):
+        (group / name / "ログイン.ref").write_text("elements/socia/ログイン\n",
+                                                  encoding="utf-8")
+    keihi = tmp_path / "elements" / "keihi" / "精算する"
+    keihi.mkdir(parents=True)
+    (keihi / ELEMENT_FILE).write_text(
+        "name: keihi.精算する\ntitle: 精算する\nsteps:\n"
+        "  - say: 精算を押す\n    click: 精算\n", encoding="utf-8")
+    (other / "精算する.ref").write_text("elements/keihi/精算する\n", encoding="utf-8")
     return Workspace.load(tmp_path)
 
 
