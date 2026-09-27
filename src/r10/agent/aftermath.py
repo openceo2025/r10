@@ -137,6 +137,8 @@ REASONS = {
     "verify_failed": "確かめたら期待と違った",
     "undecided": "判断の印で決められなかった",
     "preflight": "走る前に止めた（足りないものがある）",
+    "wrong_account": "画面のアカウントが違った（何も送っていない）",
+    "not_confirmed": "送ったあと、載ったことを確かめられなかった",
 }
 
 

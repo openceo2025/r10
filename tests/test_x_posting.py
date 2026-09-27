@@ -230,3 +230,135 @@ def test_an_input_marked_as_account_asks_with_the_registered_choices(registry):
     assert default_value("聞く", datetime.now()) == AskFor("text")
     assert [a.choice for a in accounts.for_platform("x")] == [
         "openceo（@openceo2025）", "moru（@moru）"]
+
+
+# --- 載ったかの確かめ（D-065） -------------------------------------------------
+#
+# 実測: 投稿は載ったのに「送信しました」の知らせを見逃し、20 秒待って止まった。
+# 知らせではなく、自分のページに「いまの投稿」があるかで確かめる。
+
+
+def _post(handle_text, when, body, y=598):
+    """プロフィールの 1 投稿（実測の読み崩れのまま: 名前・@ID・時刻、その下に本文）。"""
+    return [Box("openceo", 552, y, 50, 14), Box(handle_text, 607, y, 90, 14),
+            Box("・", 700, y, 6, 14), Box(when, 710, y, 24, 14),
+            Box(body, 552, y + 14, 60, 14)]
+
+
+def test_the_head_skips_urls_and_emoji_that_the_screen_cannot_show_as_written():
+    from r10.engine import posted_head
+
+    assert posted_head("投稿テスト") == "投稿テスト"
+    assert posted_head("🎉新作を公開しました https://example.com 見てね") == "新作を公開しました"
+    assert posted_head("https://a.b/c\n今日は🍣") == "今日は"
+    assert posted_head("👍") == ""  # 確かめられる字が無い
+    assert len(posted_head("あ" * 100)) == 16  # 長いと折り返すので書き出しだけ
+
+
+def test_a_post_is_confirmed_only_when_handle_time_and_head_all_agree():
+    from r10.engine import posted_in
+    from r10.types import Screen
+
+    def seen(boxes, handle="openceo2025"):
+        return posted_in(Screen.of(boxes), None, "投稿テスト", handle)
+
+    assert seen(_post("@0PenCe02025", "59S", "投稿テス")) == (True, True)  # 実測の読み
+    assert seen(_post("@openceo2025", "now", "投稿テスト")) == (True, True)
+    assert seen(_post("@openceo2025", "2m", "投稿テスト")) == (True, True)
+    # 前に同じ書き出しで投稿していた → いまの投稿ではない
+    assert seen(_post("@openceo2025", "Sep 24", "投稿テスト")) == (False, True)
+    assert seen(_post("@openceo2025", "3h", "投稿テスト")) == (False, True)
+    # 他人の投稿（リポスト）
+    assert seen(_post("@moru_novel", "59s", "投稿テスト")) == (False, True)
+    assert seen(_post("@openceo2025", "59s", "別の話")) == (False, False)
+
+
+POSTED = """
+name: t.posted
+title: t
+steps:
+  - verify_posted:
+      text: "${input.本文}"
+      handle: openceo2025
+      url: https://x.com/openceo2025
+    timeout: 5
+"""
+
+
+def test_verify_posted_opens_the_page_and_waits_for_the_new_post(tmp_path):
+    frames = {1: _post("@openceo2025", "Sep 24", "投稿テスト")}  # 読み込み中は前の投稿だけ
+    outcome, hands = _run_frames(tmp_path, POSTED, frames,
+                                 default=_post("@openceo2025", "3s", "投稿テスト"),
+                                 本文="投稿テスト")
+    assert outcome.ok, outcome.failed[0].detail if outcome.failed else ""
+    assert hands.actions[:3] == [("key", "ctrl+l"), ("paste", "https://x.com/openceo2025"),
+                                 ("key", "enter")]
+
+
+def test_an_unconfirmed_post_says_it_may_have_been_sent_without_the_body(tmp_path):
+    outcome, _hands = _run_frames(tmp_path, POSTED, {},
+                                  default=_post("@openceo2025", "Sep 24", "秘密の本文です"),
+                                  本文="秘密の本文です")
+    assert not outcome.ok
+    failed = outcome.failed[0]
+    assert failed.reason == "not_confirmed"
+    assert "投稿し直さず" in failed.detail
+    assert "秘密" not in failed.detail  # 本文はログに書かない
+
+
+def _run_frames(tmp_path, text, frames, *, default, **inputs):
+    from tests.test_judge_steps import build, write
+
+    runner, hands = build(lambda n: list(frames.get(n, default)))
+    scenario = load_scenario(write(tmp_path, text))
+    return runner.run(scenario, inputs), hands
+
+
+GONE = """
+name: t.gone
+title: t
+steps:
+  - wait_gone: ["Drafts", "下書き"]
+    timeout: 20
+"""
+
+
+def test_gone_means_not_seen_twice_in_a_row(tmp_path):
+    """OCR が 1 枚だけ読み落としても「消えた」としない（送信中にページを移らない）。"""
+    looks: list[int] = []
+    drafts = [Box("Drafts", 900, 150, 50, 14)]
+
+    def script(n):
+        looks.append(n)
+        return drafts if n in (1, 3) else []  # 2 枚目は読み落とし
+
+    from tests.test_judge_steps import build, write
+
+    runner, _hands = build(script)
+    outcome = runner.run(load_scenario(write(tmp_path, GONE)), {})
+    assert outcome.ok
+    assert looks[-1] >= 5  # 1 見える / 2 落とし / 3 見える / 4, 5 見えない
+
+
+def test_the_x_skill_checks_the_result_not_the_notice():
+    scenario = load_scenario(X_SKILL)
+    verbs = [step.verb for step in scenario.steps]
+    keys = [str(step.argument) for step in scenario.steps if step.verb == "key"]
+    post = verbs.index("key", verbs.index("confirm"))
+    assert keys[-2:] == ["ctrl+enter", "ctrl+w"]
+    # 投稿 → 投稿欄が閉じるのを待つ → 自分のページで確かめる → タブを閉じる
+    assert post < verbs.index("wait_gone") < verbs.index("verify_posted") < len(verbs) - 1
+    assert not any(step.verb == "wait" and "送信しました" in str(step.argument)
+                   for step in scenario.steps)
+
+
+def test_a_post_that_could_not_be_confirmed_is_outcome_unknown():
+    from r10.publisher.executor import PROCEDURES, outcome
+
+    root = X_SKILL.parents[3]
+    scenario = load_scenario(X_SKILL)
+    step = [s.verb for s in scenario.steps].index("verify_posted") + 1
+    result = SimpleNamespace(status="failed", failure={
+        "element": "x.投稿する", "step": step, "reason": "not_confirmed"})
+    status, error = outcome(result, PROCEDURES["x"], root)
+    assert status == "outcome_unknown" and error["retryable"] is False

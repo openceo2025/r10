@@ -108,6 +108,8 @@ steps:
   browser: {account: "${input.アカウント}", url: "https://…"}   登録したアカウントの Chrome で開く
   copy: 入力欄の中身                     欄の中身を全部コピーして読む（verify で照合する）
   verify_account: "${read.アカウント.handle}"   画面の @ID でアカウントを照合する
+  verify_posted: {text: "${input.本文}", handle: "${read.アカウント.handle}", url: "https://…"}
+                                         投稿が載ったことを自分のページで確かめる
   sleep: 1                               なるべく使わない（wait を使う）
 
 修飾子（動詞と同じ並びに書く）:

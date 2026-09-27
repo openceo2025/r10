@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -25,8 +26,17 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from r10 import layout, template
-from r10.matching import Intent, MatchPolicy, MatchResult, MatchStatus, find, snap
-from r10.normalize import to_minutes, to_number
+from r10.matching import (
+    Intent,
+    MatchPolicy,
+    MatchResult,
+    MatchStatus,
+    contains_similarity,
+    find,
+    fused_candidates,
+    snap,
+)
+from r10.normalize import normalize, to_minutes, to_number
 from r10.types import FULL_SCREEN, Region, Screen
 from r10.variables import Context, VariableError, expand, expand_deep
 
@@ -34,7 +44,7 @@ VERBS = (
     "launch", "window", "click", "click_near", "click_cell", "type", "paste",
     "key", "wait", "wait_gone", "scroll", "scroll_until", "read", "verify",
     "confirm", "sleep", "uses", "image", "judge", "point", "browser", "copy",
-    "verify_account",
+    "verify_account", "verify_posted",
 )
 MODIFIERS = (
     "say", "timeout", "retry", "optional", "in_section", "until",
@@ -67,12 +77,16 @@ POINT_KEYS = ("what", "in_section", "unsure")
 BROWSER_KEYS = ("account", "url", "title", "as")
 # `copy` は**入力欄の中身を全部コピーして読む**（完全一致で確かめるため、D-063）。
 COPY_KEYS = ("name", "after")
+# `verify_posted` は**投稿が載ったことを、自分のページで確かめる**（D-065）。
+POSTED_KEYS = ("text", "handle", "url")
 # 人が確かめられる数に抑える。これを超える表は where で絞ってもらう。
 MAX_MARKS = 20
 DEFAULT_TIMEOUT = 10.0
 # 見るだけの手順で、前面を外れた窓を取り返してよい回数（1 回の実行あたり）。
 RECLAIMS = 3
 POLL_INTERVAL = 0.4
+# wait_gone が「消えた」と言うのに要る、続けて見えなかった回数。
+GONE_LOOKS = 2
 
 
 class ScenarioError(Exception):
@@ -596,6 +610,22 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
                 out.append(Diagnostic(
                     "error", "copy は読んだ中身を入れる名前です（例: copy: 入力欄の中身）",
                     where))
+        elif step.verb == "verify_posted":
+            spec = step.argument
+            if not isinstance(spec, dict) or not str(spec.get("text") or "").strip():
+                out.append(Diagnostic(
+                    "error", 'verify_posted は {text: "${input.本文}", handle:, url:} です',
+                    where))
+            else:
+                unknown = set(spec) - set(POSTED_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"verify_posted の不明なキー: {', '.join(sorted(unknown))}",
+                        where))
+                url = str(spec.get("url") or "")
+                if url and not url.startswith(("https://", "${")):
+                    out.append(Diagnostic(
+                        "error", "verify_posted の url は https:// で始めます", where))
         elif step.verb == "point":
             spec = step.argument
             if isinstance(spec, dict):
@@ -1250,6 +1280,68 @@ class Runner:
             "プロファイルと @ID の組み合わせを確かめてください",
             reason="wrong_account")
 
+    def _do_verify_posted(self, step: Step) -> str:
+        """``verify_posted: {text:, handle:, url:}`` — 投稿が**載った**ことを確かめる。
+
+        「送信しました」の知らせは数秒で消え、見逃す（実測: 投稿は載ったのに
+        20 秒待って見つからなかった）。見逃したら「送ったかどうか分からない」に
+        なる。そこで、知らせではなく**結果**を見る（D-065）。
+
+        ``url``（自分のページ）をいまのタブで開き、次の 3 つがそろった投稿を探す。
+
+        * 本文の**書き出し**が一致する（URL は X が t.co に書き換え、絵文字は
+          OCR が読めないので、それより前の読める部分。最大 POSTED_HEAD 文字）
+        * その上の行に ``handle`` の @ID がある（他人の投稿のリポストではない）
+        * その上の行の時刻が**いま**（now・N 秒・数分以内）。前に同じ書き出しで
+          投稿していても、それを今回の投稿と取り違えない
+
+        本文そのものはログに書かない（Publisher の依頼の本文を伏せる約束）。
+        """
+        spec = expand_deep(step.argument, self.ctx)
+        spec = spec if isinstance(spec, dict) else {"text": spec}
+        head = posted_head(str(spec.get("text") or ""))
+        handle = str(spec.get("handle") or "").strip().lstrip("@")
+        url = str(spec.get("url") or "").strip()
+        if not head:
+            raise StepFailure(
+                f"✗ {step.label}: 本文に、画面の文字で確かめられる部分がありません"
+                "（URL や絵文字だけ）", reason="unverifiable")
+        if url and not url.startswith("https://"):
+            raise StepFailure(f"✗ {step.label}: url は https:// で始めます", reason="parse")
+        if self.dry:
+            return f"（dry のため確かめません: {url or 'いまの画面'}）"
+        if url:
+            self.hands.key("ctrl+l")
+            self.hands.paste(url)
+            self.hands.key("enter")
+            self.eyes.blink()
+        deadline = self.clock() + step.timeout
+        seen = False
+        while True:
+            screen = self._look(fresh=True)
+            confirmed, matched = posted_in(screen, self.capture_region, head, handle)
+            if confirmed:
+                who = f"@{handle} の" if handle else ""
+                return f"{who}いまの投稿を確かめました（書き出し {len(head)} 文字が一致）"
+            seen = seen or matched
+            if self.clock() >= deadline:
+                break
+            self.sleeper(POLL_INTERVAL)
+            self._checkpoint()
+        if seen:
+            why = ("書き出しの一致する投稿はありましたが、"
+                   + (f"@{handle} の" if handle else "")
+                   + "いまの投稿（now・N 秒・数分以内）とは確かめられませんでした")
+        else:
+            why = "書き出しの一致する投稿が、ページに見つかりません"
+        raise StepFailure(
+            f"✗ {step.label}: 投稿が載ったことを確かめられません\n"
+            f"  {why}\n"
+            f"  見たページ: {url or 'いまの画面'}\n"
+            "  送ったかどうか r10 には分かりません。二重に投稿しないよう、自動で"
+            "投稿し直さず、人が画面で確かめてください",
+            reason="not_confirmed")
+
     def _do_copy(self, step: Step) -> str:
         """``copy: 名前`` — いまの入力欄の中身を全部コピーして ``名前`` に入れる。
 
@@ -1513,12 +1605,21 @@ class Runner:
         deadline = self.clock() + step.timeout
         last: MatchResult | None = None
         region: Region | None = None
+        missed = 0
         while True:
             result, region, _ = self._find(step, value, fresh=True)
             last = result
-            if result.ok != gone:
-                return f"{'消えました' if gone else '見つかりました'}"
-            if self.clock() >= deadline or self.dry:
+            if not gone and result.ok:
+                return "見つかりました"
+            # 「消えた」は 2 回続けて見えなかったときだけ。OCR は 1 枚で字を
+            # 読み落とすことがある。1 回で決めると、X の投稿欄がまだ送っている
+            # 途中でページを移り、送信を切ってしまう（D-065）。
+            missed = missed + 1 if gone and not result.ok else 0
+            if gone and missed >= GONE_LOOKS:
+                return "消えました"
+            # 締め切りでも、1 回見えなかった直後なら確かめのもう 1 回は見る。
+            confirming = gone and missed > 0
+            if self.dry or (self.clock() >= deadline and not confirming):
                 break
             self.sleeper(POLL_INTERVAL)
             self._checkpoint()
@@ -2078,6 +2179,8 @@ class Runner:
             return Status.OK, self._do_copy(step)
         if verb == "verify_account":
             return Status.OK, self._do_verify_account(step)
+        if verb == "verify_posted":
+            return Status.OK, self._do_verify_posted(step)
         if verb == "click_near":
             return Status.OK, self._do_click_near(step)
         if verb == "click_cell":
@@ -2123,3 +2226,92 @@ def handles_in(boxes, region, area: str = "left_bottom") -> list[str]:
 def _same_handle(expected: str, seen: list[str]) -> bool:
     key = expected.lower().translate(_LOOKALIKE)
     return any(token.lower().translate(_LOOKALIKE) == key for token in seen)
+
+
+# ---------------------------------------------------------------------------
+# 投稿が載ったかの確かめ（verify_posted、D-065）
+# ---------------------------------------------------------------------------
+
+# 本文の書き出しを何文字まで照らすか。長いと画面で折り返して 1 行に収まらない。
+POSTED_HEAD = 16
+# 「いまの投稿」とみなす古さ（分）。投稿してから確かめるまでの余裕。
+RECENT_MINUTES = 5
+_URL = re.compile(r"(?:https?://|www\.)\S+")
+# OCR が時刻の数字を読み違える字だけを寄せる（59s → 59S、1m → lm）。
+_DIGITISH = str.maketrans({"o": "0", "l": "1", "i": "1", "|": "1"})
+_AGO = re.compile(r"^([0-9]{1,2})(s|秒|m|分)$")
+_NOW = ("now", "たった今", "今")
+_SEPARATORS = re.compile(r"[\s・·•,]+")
+
+
+def _readable(ch: str) -> bool:
+    """OCR が字として読めるもの。絵文字・異体字セレクタ・結合文字は読めない。"""
+    if ch.isspace():
+        return True
+    return unicodedata.category(ch) not in ("So", "Sk", "Cs", "Co", "Cn", "Cf", "Mn", "Cc")
+
+
+def posted_head(text: str, size: int = POSTED_HEAD) -> str:
+    """本文の書き出しのうち、画面の文字で照らせる部分（無ければ空）。
+
+    URL は X が短く書き換えるので使わない。絵文字は OCR が読めないので、
+    そこで区切る。区切ったうち最初の、2 文字以上ある塊を size 文字まで。
+    """
+    for line in str(text).splitlines():
+        for piece in _URL.split(line):
+            run: list[str] = []
+            for ch in piece + "\uffff":  # 番兵（読めない字として塊を閉じる）
+                if ch != "\uffff" and _readable(ch):
+                    run.append(ch)
+                    continue
+                chunk = " ".join("".join(run).split())
+                if len(chunk.replace(" ", "")) >= 2:
+                    return chunk[:size].rstrip()
+                run = []
+    return ""
+
+
+def _recent(texts: Sequence[str]) -> bool:
+    """時刻の表示が「いま」か（now・N 秒・RECENT_MINUTES 分以内）。"""
+    for text in texts:
+        for token in _SEPARATORS.split(unicodedata.normalize("NFKC", text).strip()):
+            token = token.strip(".。").lower()
+            if not token:
+                continue
+            if token in _NOW:
+                return True
+            head, unit = token[:-1].translate(_DIGITISH), token[-1:]
+            found = _AGO.match(head + unit)
+            if not found:
+                continue
+            if found.group(2) in ("s", "秒"):
+                return True
+            if int(found.group(1)) <= RECENT_MINUTES:
+                return True
+    return False
+
+
+def posted_in(screen: Screen, region: Region | None, head: str,
+              handle: str = "") -> tuple[bool, bool]:
+    """画面に、書き出しが ``head`` の「いまの投稿」があるか。
+
+    返すのは (確かめられた, 書き出しの一致する字はあった)。投稿の上の行
+    （名前・@ID・時刻が並ぶ行）を見て、@ID と時刻を確かめる。
+    """
+    scoped = screen.within(region) if region is not None else screen
+    target = normalize(head)
+    floor = MatchPolicy().min_score(target)
+    hits = [box for box in fused_candidates(scoped)
+            if contains_similarity(normalize(box.text), target) >= floor]
+    for hit in sorted(hits, key=lambda b: (b.y, b.x)):
+        reach = max(hit.h, 12) * 3
+        above = [b for b in scoped.boxes
+                 if hit.y - reach <= b.y and b.y1 <= hit.y + 2
+                 and hit.x - 80 <= b.x <= hit.x + 900]
+        if not above:
+            continue
+        if handle and not _same_handle(handle, handles_in(above, None, "anywhere")):
+            continue
+        if _recent([b.text for b in above]):
+            return True, True
+    return False, bool(hits)

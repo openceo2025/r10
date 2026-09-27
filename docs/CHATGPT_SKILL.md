@@ -293,7 +293,7 @@ steps:
 | `paste` | `paste: "日本語テキスト"` | 貼る（**日本語はこちら**） |
 | `key` | `key: "ctrl+a"` | キー操作 |
 | `wait` | `wait: "…"` / `{image: "名前"}` | それが出るまで待つ |
-| `wait_gone` | `wait_gone: "…"` / `{image: "名前"}` | それが消えるまで待つ |
+| `wait_gone` | `wait_gone: "…"` / `{image: "名前"}` | それが消えるまで待つ（2 回続けて見えなかったら「消えた」） |
 | `scroll_until` | `scroll_until: "9/30"` / `{image: "名前"}` | 見えるまでスクロール |
 | `read` | 下記参照 | 画面から値を取る |
 | `verify` | `verify: {状態: "本確"}` | 期待どおりか確認 |
@@ -304,6 +304,7 @@ steps:
 | `browser` | `browser: {account: "${input.アカウント}", url: "https://…"}` | **登録したアカウントの Chrome** で、新しいタブに開き、その窓を掴む（下記） |
 | `verify_account` | `verify_account: "${read.アカウント.handle}"` | 画面左下の @ID が、そのアカウントかを確かめる。違えば止まる |
 | `copy` | `copy: 入力欄の中身` | いまの入力欄の中身を全部コピーして読む（`verify` で本文と照合する） |
+| `verify_posted` | `verify_posted: {text: "${input.本文}", handle: "${read.アカウント.handle}", url: "https://x.com/${read.アカウント.handle}"}` | 投稿が**載った**ことを、自分のページで確かめる。@ID・時刻（いま）・本文の書き出しがそろった投稿を探す |
 | `point` | `point: "左上の黄色い丸いアイコン"` | 手元のモデルに**場所を探させて**押す（最後の手段。下記参照） |
 | `sleep` | `sleep: 2` | 固定待ち（**最後の手段**） |
 
@@ -969,7 +970,7 @@ Socia の勤務表を `ocr: ndl` で書いた日次処理は、そこで止ま�
 | 見た目の違い | 言語・テーマ・窓の広さ | 日本語と英語の両方の文字を `wait` に書く |
 | 取り返しのつかない一手 | その一手の**直前に**何を照合するか | 左下の @ID（`verify_account`）と、投稿欄の中身（`copy` → `verify`）。そのあと `confirm` |
 | 押し方 | 同じ文字が 2 つある・押す場所が揺れる | 「Post」は画面に 2 つあるので押さず **Ctrl+Enter** |
-| 成功 | 何が見えたら済んだか | 「送信しました / Your post was sent」 |
+| 成功 | 何が見えたら済んだか。**すぐ消える知らせに頼らない** | 投稿欄が閉じるのを待ち（`wait_gone`）、自分のページで**いまの投稿**を確かめる（`verify_posted`）。「送信しました」の知らせは数秒で消えて見逃した（実測） |
 | 片付け | 開いたものを閉じるか | 開いたタブだけ `ctrl+w` で閉じる |
 
 **取り返しのつかない操作（投稿・送信・削除・確定）がある自動化では、
@@ -1019,9 +1020,15 @@ steps:
     confirm: "@${read.アカウント.handle} で、次の本文を投稿します。\n\n${input.本文}"
   - say: 投稿する（Post は画面に 2 つあるので押さず、Ctrl+Enter）
     key: ctrl+enter
-  - say: 送信できたことを確かめる
-    wait: ["Your post was sent", "送信しました"]
-    timeout: 20
+  - say: 投稿欄が閉じるまで待つ（閉じる前にページを移ると送信が切れうる）
+    wait_gone: ["Drafts", "下書き"]
+    timeout: 30
+  - say: 自分のページで、いま載った投稿（@ID・時刻・本文の書き出し）を確かめる
+    verify_posted:
+      text: "${input.本文}"
+      handle: "${read.アカウント.handle}"
+      url: "https://x.com/${read.アカウント.handle}"
+    timeout: 30
   - say: 開いたタブだけを閉じる
     key: ctrl+w
 ```
