@@ -170,9 +170,10 @@ def test_a_recording_is_born_as_a_draft_with_nothing_left_to_fill_in():
 
 
 def test_the_finished_text_is_waited_for_and_returned(tmp_path: Path):
-    """**何も返さない自動化は Capability になれない**（SPEC.md §1）。
+    """見直しで「終わったとき出る文字」を書けば、それを待って「状態」として返す。
 
-    見直しで「終わったとき出る文字」を書けば、それを待って「状態」として返す。
+    値を返す Capability になる（SPEC.md §1）。書かなければ Action-only element
+    （値を返さず、最後まで通れば完了、D-070）。
     """
     import yaml
 

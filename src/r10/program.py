@@ -100,6 +100,36 @@ class InputMissing(ProgramError):
         self.why = why
 
 
+class NoOutput:
+    """出力を持たない実行要素（Action-only element）を呼んだ結果（D-070）。
+
+    ``窓を最大化する()`` と文として呼ぶのは正しい。``結果 = 窓を最大化する()``
+    のように**値として使おうとしたら**、使い方の誤りとして止める——黙って空の
+    値を渡すと、その先の ``結果.状態`` で何が悪いのか分からない。
+    """
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def refusal(self) -> str:
+        return (f"「{self.name}」には出力がありません。戻り値を使わず、\n"
+                f"  {self.name}()\nのように呼び出してください")
+
+
+def declared_outputs(folder: Path) -> list[str] | None:
+    """実行要素（element.yaml）が宣言している outputs の名前。読めなければ None。"""
+    import yaml
+
+    try:
+        data = yaml.safe_load((Path(folder) / "element.yaml").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - 読めないものは、宣言があるとみなす（止めない）
+        return None
+    if not isinstance(data, dict):
+        return None
+    outputs = data.get("outputs")
+    return list(outputs) if isinstance(outputs, dict) else []
+
+
 class Record:
     """実行要素やプログラムが返した値。``結果.状態`` と書くためのもの。"""
 
@@ -327,7 +357,11 @@ class Interpreter:
             return
 
         if isinstance(node, ast.Expr):
-            self._value(node.value, env, program, budget, depth)
+            if isinstance(node.value, ast.Call):
+                # 文として呼ぶ。戻り値は使わないので、出力が無くてもよい（D-070）
+                self._call(node.value, env, program, budget, depth)
+            else:
+                self._value(node.value, env, program, budget, depth)
             return
 
         if isinstance(node, ast.Assign):
@@ -462,7 +496,11 @@ class Interpreter:
                 left = right
             return True
 
-        return self._call(node, env, program, budget, depth)
+        result = self._call(node, env, program, budget, depth)
+        if isinstance(result, NoOutput):
+            # 値として使われる場所（代入・.属性・for・比較 …）で呼んだ
+            raise ProgramError(result.refusal(), node.lineno, program.address)
+        return result
 
     # -- 呼び出し -----------------------------------------------------------
 
@@ -509,8 +547,10 @@ class Interpreter:
 
         self.log(f"call   {name}  " + "  ".join(f"{k}={v}" for k, v in inputs.items()))
         outputs = self.run_element(Call(name, target.target, inputs))
+        if declared_outputs(target.target) == []:
+            return NoOutput(name)  # Action-only element（D-070）
         return Record(outputs or {})
 
 
-__all__ = ["Aborted", "Call", "InputMissing", "Interpreter", "ProgramError", "Record",
-           "default_value"]
+__all__ = ["Aborted", "Call", "InputMissing", "Interpreter", "NoOutput", "ProgramError",
+           "Record", "declared_outputs", "default_value"]

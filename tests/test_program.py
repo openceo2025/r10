@@ -25,11 +25,15 @@ def make(tmp_path: Path, programs: dict[str, str],
         folder = tmp_path / "programs" / relative
         folder.mkdir(parents=True, exist_ok=True)
         (folder / PROGRAM_FILE).write_text(source.lstrip("\n"), encoding="utf-8")
-    for relative in (elements or {}):
+    for relative, spec in (elements or {}).items():
         folder = tmp_path / "elements" / relative
         folder.mkdir(parents=True, exist_ok=True)
+        # outputs を書かなければ Action-only element（値を返さない、D-070）
+        outputs = "".join(f"  {name}:\n" for name in (spec or {}).get("outputs", []))
         (folder / "element.yaml").write_text(
-            f"name: {relative.replace('/', '.')}\nsteps: []\n", encoding="utf-8")
+            f"name: {relative.replace('/', '.')}\n"
+            + (f"outputs:\n{outputs}" if outputs else "") + "steps: []\n",
+            encoding="utf-8")
     (tmp_path / "elements").mkdir(exist_ok=True)
     return Workspace.load(tmp_path)
 
@@ -96,7 +100,7 @@ def test_keyword_arguments_become_the_elements_inputs(tmp_path: Path):
 def test_what_an_element_returns_is_readable_by_name(tmp_path: Path):
     workspace = make(tmp_path, {
         "仕事": '"""仕事\n\n@output 状態\n"""\n\n結果 = 計算()\n状態 = 結果.状態\n'},
-        {"a": {}})
+        {"a": {"outputs": ["状態"]}})
     ref(workspace, "仕事", "計算", "elements/a")
     fake = Fake({"計算": {"状態": "本確"}})
     assert run(workspace, "仕事", fake) == {"状態": "本確"}
@@ -156,7 +160,7 @@ def test_if_runs_only_the_branch_that_holds(tmp_path: Path):
     workspace = make(tmp_path, {"仕事": (
         '"""仕事"""\n\n結果 = 見る()\n'
         'if 結果.状態 != "本確":\n    直す()\nelse:\n    喜ぶ()\n')},
-        {"a": {}, "b": {}, "c": {}})
+        {"a": {"outputs": ["状態"]}, "b": {}, "c": {}})
     for name, target in (("見る", "a"), ("直す", "b"), ("喜ぶ", "c")):
         ref(workspace, "仕事", name, f"elements/{target}")
 
@@ -172,7 +176,7 @@ def test_if_runs_only_the_branch_that_holds(tmp_path: Path):
 def test_for_walks_a_list_from_an_element(tmp_path: Path):
     workspace = make(tmp_path, {"仕事": (
         '"""仕事"""\n\n一覧 = 取る()\nfor 件 in 一覧.行:\n    処理(日付=件.日付)\n')},
-        {"a": {}, "b": {}})
+        {"a": {"outputs": ["行"]}, "b": {}})
     ref(workspace, "仕事", "取る", "elements/a")
     ref(workspace, "仕事", "処理", "elements/b")
     fake = Fake({"取る": {"行": [Record({"日付": "9/1"}), Record({"日付": "9/2"})]}})
@@ -184,7 +188,7 @@ def test_for_walks_the_dicts_that_a_rows_read_produces(tmp_path: Path):
     """``read: {rows: true}`` returns plain dicts; ``件.日付`` must still work."""
     workspace = make(tmp_path, {"仕事": (
         '"""仕事"""\n\n一覧 = 取る()\nfor 件 in 一覧.行:\n    処理(日付=件.日付)\n')},
-        {"a": {}, "b": {}})
+        {"a": {"outputs": ["行"]}, "b": {}})
     ref(workspace, "仕事", "取る", "elements/a")
     ref(workspace, "仕事", "処理", "elements/b")
     fake = Fake({"取る": {"行": [{"日付": "9/4", "状態": "未処理"},
@@ -197,7 +201,7 @@ def test_a_one_output_element_can_be_looped_directly(tmp_path: Path):
     """``for 日 in 未処理一覧():`` — no need to name the output twice."""
     workspace = make(tmp_path, {"仕事": (
         '"""仕事"""\n\n未処理 = 取る()\nfor 件 in 未処理:\n    処理(日付=件.日付)\n')},
-        {"a": {}, "b": {}})
+        {"a": {"outputs": ["未処理"]}, "b": {}})
     ref(workspace, "仕事", "取る", "elements/a")
     ref(workspace, "仕事", "処理", "elements/b")
     fake = Fake({"取る": {"未処理": [{"日付": "9/4"}]}})
@@ -208,7 +212,7 @@ def test_a_one_output_element_can_be_looped_directly(tmp_path: Path):
 def test_the_loop_limit_stops_a_runaway(tmp_path: Path):
     workspace = make(tmp_path, {"仕事": (
         '"""仕事\n\n@limit 3\n"""\n\n一覧 = 取る()\nfor 件 in 一覧.行:\n    処理()\n')},
-        {"a": {}, "b": {}})
+        {"a": {"outputs": ["行"]}, "b": {}})
     ref(workspace, "仕事", "取る", "elements/a")
     ref(workspace, "仕事", "処理", "elements/b")
     fake = Fake({"取る": {"行": [Record({}) for _ in range(10)]}})
@@ -219,7 +223,7 @@ def test_the_loop_limit_stops_a_runaway(tmp_path: Path):
 
 def test_iterating_something_that_is_not_a_list_says_so(tmp_path: Path):
     workspace = make(tmp_path, {"仕事": (
-        '"""仕事"""\n\n件 = 取る()\nfor x in 件.名前:\n    処理()\n')}, {"a": {}, "b": {}})
+        '"""仕事"""\n\n件 = 取る()\nfor x in 件.名前:\n    処理()\n')}, {"a": {"outputs": ["名前"]}, "b": {}})
     ref(workspace, "仕事", "取る", "elements/a")
     ref(workspace, "仕事", "処理", "elements/b")
     fake = Fake({"取る": {"名前": 7}})
@@ -263,7 +267,7 @@ def test_an_unknown_name_lists_what_exists(tmp_path: Path):
 
 def test_reading_a_field_that_is_not_there_lists_what_is(tmp_path: Path):
     workspace = make(tmp_path, {"仕事": '"""仕事"""\n\nr = 取る()\nx = r.無い\n'},
-                     {"a": {}})
+                     {"a": {"outputs": ["状態"]}})
     ref(workspace, "仕事", "取る", "elements/a")
     with pytest.raises(ProgramError) as exc:
         run(workspace, "仕事", Fake({"取る": {"状態": "本確"}}))

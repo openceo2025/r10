@@ -503,14 +503,11 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
     out: list[Diagnostic] = []
     items = list(steps if steps is not None else scenario.steps)
 
-    if not scenario.outputs:
-        out.append(
-            Diagnostic(
-                "warning",
-                "outputs がありません。何も返さない自動化は Capability になれません"
-                "（SPEC.md §1）",
-            )
-        )
+    # outputs が無い実行要素は **Action-only element**（窓を出す・最大化する・
+    # キーを押す、など）。最後の手順まで通れば成功で、値は返さない（D-070）。
+    # 以前はここで「Capability になれません」と警告していたので、警告を消す
+    # ためだけに read を足し、その OCR の読み違いで正しい操作が止まった。
+    # **outputs を書いたなら**、それを作る手順が要る（下の検査、これまでどおり）。
 
     for step in items:
         where = step.label

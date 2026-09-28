@@ -108,6 +108,10 @@ def build_report(workspace: Workspace, record: RunRecord) -> str:
     add(f"結果      : {'成功' if record.status == 'ok' else '停止'}  {record.summary}")
     add(f"所要      : {record.took}")
     add(f"ステップ  : {record.steps_done} / {record.steps_total}")
+    if record.status == "ok" and not record.variables:
+        # 出力の無い実行要素（Action-only element）は、最後まで通れば完了。
+        # 出力が無いことは失敗ではない（D-070）
+        add("出力      : なし")
     add("")
 
     add("-" * 72)

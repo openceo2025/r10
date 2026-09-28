@@ -106,8 +106,8 @@ class Draft:
         done = self.done.strip()
         body: dict[str, Any] = {"name": name, "title": title, STATUS_KEY: DRAFT}
         if done:
-            # 何も返さない自動化は Capability になれない（SPEC.md §1）。終わった
-            # しるしを待ち、それを「状態」として返す。
+            # 終わったしるしを待ち、それを「状態」として返す（値を返す Capability。
+            # 書かなければ Action-only element として、最後まで通れば完了、D-070）。
             body["outputs"] = {"状態": None}
             steps += [{"say": "終わったことを確かめる", "wait": done},
                       {"say": "終わったしるしを読む",

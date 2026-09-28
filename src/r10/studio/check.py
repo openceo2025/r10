@@ -80,4 +80,32 @@ def _program(path: Path, workspace: Workspace) -> list[str]:
                 f"✗ 「{name}」は直下にありません。呼べるのは: {known}"
                 "  → 参照（.ref）を置くか、子プログラムを作ってください"
             )
+        out.extend(_uses_of_nothing(tree, program))
+    return out
+
+
+def _uses_of_nothing(tree: ast.AST, program) -> list[str]:
+    """出力の無い実行要素（Action-only element）の戻り値を使っている所（D-070）。
+
+    ``窓を最大化する()`` と文として呼ぶのはよい。``結果 = 窓を最大化する()`` や
+    ``窓を最大化する().状態`` は、走らせる前にここで止める。
+    """
+    from r10.program import NoOutput, declared_outputs
+
+    silent: set[str] = set()
+    for name, thing in program.callable_names.items():
+        target = getattr(thing, "target", None)
+        if getattr(thing, "kind", "") == "element" and target is not None \
+                and declared_outputs(target) == []:
+            silent.add(name)
+    if not silent:
+        return []
+    alone = {id(node.value) for node in ast.walk(tree)
+             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)}
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in silent and id(node) not in alone):
+            message = NoOutput(node.func.id).refusal().replace("\n", " ")
+            out.append(f"✗ {node.lineno} 行目: {message}")
     return out
