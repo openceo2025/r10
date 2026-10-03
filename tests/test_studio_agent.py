@@ -861,3 +861,26 @@ def test_an_empty_body_is_asked_again_not_stopped(studio, monkeypatch):
     monkeypatch.setattr(answer_module, "AnswerDialog", Fake)
     assert studio._ask_text("本文", "テスト2回目") == "テスト2回目です"
     assert len(notes) == 2 and "空です" in notes[1]
+
+
+def test_a_voice_request_to_a_judge_without_ears_is_asked_in_writing(studio, monkeypatch):
+    """耳の無い判定器（Qwen3.8-Flash-Next など）に声を渡しても届かない（D-071）。"""
+    from r10.audio import to_wav
+    from r10.studio.answer import Reply
+
+    deaf = SimpleNamespace(backend=SimpleNamespace(
+        modalities=lambda: {"vision": True, "audio": False}, describe=lambda: "Qwen3.8"))
+    monkeypatch.setattr(studio, "judging", lambda **_k: deaf)
+    studio.start_resident()
+    monkeypatch.setattr(studio, "_open_answer",
+                        lambda *_a: Reply(text="OpenCEO で X に投稿して"))
+    started: list = []
+    monkeypatch.setattr(studio, "_errand_worker", lambda *a: started.append(a))
+    studio._heard(to_wav(b"\x00\x01" * 16000))
+    import time as _t
+
+    for _ in range(50):
+        if started:
+            break
+        _t.sleep(0.02)
+    assert started and started[0][2] == "OpenCEO で X に投稿して"

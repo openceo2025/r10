@@ -148,8 +148,25 @@ class Llama:
 
     # -- 選ばせる ----------------------------------------------------------
 
+    def fit(self, ask: Ask) -> Ask:
+        """**そのモデルが受け取れるものだけ**を渡す（D-071）。
+
+        耳の無いモデル（Qwen3.8-Flash-Next など）に音を添えると 500 で落ちる。
+        持っていない感覚の入力は外す。何を持っているか分からなければ（/props が
+        読めない）そのまま渡す。
+        """
+        modal = self.modalities()
+        if not modal:
+            return ask
+        audio = ask.audio if modal.get("audio") else ()
+        images = ask.images if modal.get("vision") else ()
+        if audio == ask.audio and images == ask.images:
+            return ask
+        return Ask(ask.text, tuple(images), tuple(audio))
+
     def score(self, ask: Ask, labels: Sequence[str]) -> dict[str, float]:
         labels = list(labels)
+        ask = self.fit(ask)
         body = {
             "messages": [{"role": "user", "content": _content(ask)}],
             "temperature": 0.0,
@@ -174,6 +191,7 @@ class Llama:
     # -- 書かせる ----------------------------------------------------------
 
     def say(self, ask: Ask, *, limit: int = 200) -> str:
+        ask = self.fit(ask)
         body = {
             "messages": [{"role": "user", "content": _content(ask)}],
             "temperature": 0.0,
@@ -191,9 +209,12 @@ class Llama:
         """考える合図を止めて聞く。止められないモデルなら、そのまま聞く。"""
         if self._thinking_kwarg:
             try:
+                # 考える合図の名前はモデルで違う（Qwen3.8 は reasoning_effort、D-071）。
+                # 知らない名前はテンプレートが無視するので、両方渡す。
                 return self._post("/v1/chat/completions",
                                   {**body, "chat_template_kwargs":
-                                      {"enable_thinking": False}})
+                                      {"enable_thinking": False,
+                                       "reasoning_effort": "none"}})
             except JudgeUnavailable as exc:
                 if "つながりません" in str(exc):
                     raise

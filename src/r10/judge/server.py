@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -41,6 +42,47 @@ MODEL_DIRS = (
 PREFERRED = ("gemma-4-e4b", "gemma-4-e2b", "gemma-3n-e4b", "gemma-4-12b", "gemma-3-12b")
 START_TIMEOUT = 180.0
 CONTEXT = 8192
+# 分割された gguf（``…-00001-of-00003.gguf``）。モデルとして数えるのは 1 本目だけ。
+_PART = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Profile:
+    """モデルごとの立ち上げ方（D-071）。名前に ``match`` を含むモデルに使う。
+
+    どのモデルにも同じ引数（``-ngl 99`` など）で立ち上げていたので、VRAM に
+    収まらない大きな MoE モデルは立ち上がらなかった。モデルごとの引数を
+    ``judge.json`` の ``extra`` に書くと、gemma に戻したときにも残ってしまう。
+    """
+
+    match: str
+    args: tuple[str, ...] = ()
+    gpu_layers: bool = True  # False なら -ngl を付けず、--fit に収め方を任せる
+    start_timeout: float = START_TIMEOUT
+    request_timeout: float = 60.0
+    note: str = ""
+
+
+PROFILES = (
+    # Qwen3.8-Flash-Next（125B の MoE、1 トークンあたり 6B）。12GB の VRAM には
+    # 載らないので、--fit に「載るぶんだけ GPU、残りの専門家は RAM」を決めさせ、
+    # n-gram 埋め込みの表は最初から CPU 側に置く（Unsloth の手引きどおり）。
+    # gguf は RAM より大きいことがあり、SSD から mmap で読むので、立ち上げに
+    # 数分、最初の 1 問にも時間がかかる。**耳は無い**（画像のみ）。
+    Profile("qwen3.8-flash-next",
+            args=("--fit", "on", "-ot", "ple_ngram_embd=CPU"),
+            gpu_layers=False, start_timeout=1800.0, request_timeout=600.0,
+            note="12GB の VRAM に載らない MoE。--fit と RAM・SSD で動かす。耳は無い"),
+)
+
+
+def profile_for(path: Path | str | None) -> Profile:
+    """そのモデルの立ち上げ方。決めていなければ既定（全部 GPU）。"""
+    name = Path(str(path or "")).name.lower()
+    for profile in PROFILES:
+        if profile.match in name:
+            return profile
+    return Profile("")
 
 
 def settings_path() -> Path:
@@ -121,7 +163,8 @@ class Model:
 
     @property
     def name(self) -> str:
-        return self.path.stem
+        return _PART.sub("", self.path.name).removesuffix(".gguf") \
+            if _PART.search(self.path.name) else self.path.stem
 
     @property
     def sees(self) -> bool:
@@ -137,16 +180,23 @@ def find_models(dirs=MODEL_DIRS) -> list[Model]:
             continue
         for path in sorted(root.rglob("*.gguf")):
             name = path.name.lower()
-            if name.startswith("mmproj"):
+            if name.startswith(("mmproj", "mtp-")):
                 continue
+            part = _PART.search(name)
+            if part and part.group(1) != "00001":
+                continue  # 分割の 2 本目以降は、1 本目と一緒に読まれる
             out.append(Model(path, mmproj_for(path)))
     out.sort(key=_rank)
     return out
 
 
 def mmproj_for(model: Path) -> Path | None:
-    """同じフォルダの ``mmproj*.gguf``。LM Studio はここに置く。"""
+    """``mmproj*.gguf``。LM Studio は同じフォルダに置く。Hugging Face から量子化の
+    フォルダごと落とすと（``…/UD-IQ1_S/…-00001-of-00003.gguf``）、mmproj は
+    1 つ上の階層にあるので、分割されたものは 1 つ上も見る。"""
     found = sorted(model.parent.glob("mmproj*.gguf"))
+    if not found and _PART.search(model.name):
+        found = sorted(model.parent.parent.glob("mmproj*.gguf"))
     return found[0] if found else None
 
 
@@ -183,17 +233,22 @@ class Server:
         self.model: Model | None = None
         self.log_path: Path | None = None
 
+    def profile(self) -> Profile:
+        model = self.model or pick_model(self.settings)
+        return profile_for(model.path if model else self.settings.model)
+
     def client(self) -> Llama:
-        return Llama(self.settings.url, model="")
+        return Llama(self.settings.url, model="", timeout=self.profile().request_timeout)
 
     def alive(self) -> bool:
         usable, _ = self.client().available()
         return usable
 
-    def ensure(self, *, timeout: float = START_TIMEOUT,
+    def ensure(self, *, timeout: float | None = None,
                log=None) -> Llama:
         """動いている判定器を返す。要れば立ち上げて、待つ。"""
         say = log or (lambda _m: None)
+        timeout = timeout if timeout is not None else self.profile().start_timeout
         client = self.client()
         usable, detail = client.available()
         if usable and self._wrong_model(detail):
@@ -235,13 +290,18 @@ class Server:
         self.model = model
 
         port = self.settings.url.rsplit(":", 1)[-1].strip("/")
-        command = [str(exe), "-m", str(model.path),
-                   "-ngl", str(self.settings.layers),
-                   "-c", str(self.settings.context),
-                   "--port", port, "--host", "127.0.0.1"]
+        profile = profile_for(model.path)
+        command = [str(exe), "-m", str(model.path)]
+        if profile.gpu_layers:
+            command += ["-ngl", str(self.settings.layers)]
+        command += ["-c", str(self.settings.context),
+                    "--port", port, "--host", "127.0.0.1"]
         if model.mmproj is not None:
             command += ["--mmproj", str(model.mmproj)]
+        command += list(profile.args)
         command += [str(item) for item in self.settings.extra]
+        if profile.note:
+            say(f"judge  {model.name}: {profile.note}")
 
         folder = Path(os.environ.get("TEMP") or Path.home()) / "r10"
         folder.mkdir(parents=True, exist_ok=True)

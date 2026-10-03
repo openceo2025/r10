@@ -2698,17 +2698,37 @@ class Studio(tk.Tk):
         judge = self.judging()
         if judge is None or self.resident is None:
             return
+        said = ""
+        if not _hears(judge):
+            # **いまの判定器には耳が無い**（Qwen3.8-Flash-Next など、D-071）。
+            # 声を渡しても届かないので、依頼を文字で書いてもらう。
+            said = self._typed_request(judge)
+            if not said:
+                return
         png, self._shown_png = self._shown_png, None
-        threading.Thread(target=self._errand_worker, args=(wav, png),
+        threading.Thread(target=self._errand_worker, args=(wav, png, said),
                          daemon=True).start()
 
-    def _errand_worker(self, wav: bytes, png: bytes | None) -> None:
+    def _typed_request(self, judge) -> str:
+        reply = self._open_answer(
+            "依頼を文字で書いてください",
+            (), f"いまの判定器（{judge.backend.describe()}）は声を聞けません。"
+                "書いた文字のとおりに受け取ります。声で頼むときは、実験室で耳のある"
+                "モデル（gemma-4-E4B など）に切り替えてください。")
+        if getattr(reply, "stopped", False):
+            return ""
+        return (getattr(reply, "text", "") or "").strip()
+
+    def _errand_worker(self, wav: bytes, png: bytes | None, said: str = "") -> None:
         """依頼を立てて、木を降りる。**ここは別スレッド。**"""
         assert self.resident is not None
         try:
             if png is None:
                 png = self.look()
-            self.resident.begin(wav, png)
+            if said:
+                self.resident.begin(None, png, said=said)  # 文字の依頼（耳の無い判定器）
+            else:
+                self.resident.begin(wav, png)
             self.after(0, self._refresh_today)
             act = self.resident.walk()
         except Exception as exc:
@@ -3046,6 +3066,15 @@ def _cursor() -> tuple[int, int] | None:
             return int(point[0]), int(point[1])
         except Exception:
             return None
+
+
+def _hears(judge) -> bool:
+    """判定器が声を受け取れるか。分からなければ受け取れるとみなす（これまでどおり）。"""
+    try:
+        modal = judge.backend.modalities() or {}
+    except Exception:  # noqa: BLE001
+        return True
+    return bool(modal.get("audio", True)) if modal else True
 
 
 def _usable_skill(folder: Path) -> bool:
