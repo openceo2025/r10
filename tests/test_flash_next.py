@@ -3,7 +3,7 @@
 実物（72GB〜）は使わない。置き方・立ち上げ方・渡す中身だけを見る。
 
     分割された gguf は 1 本目だけを 1 つのモデルとして数え、mmproj は 1 つ上も探す
-    モデルごとの立ち上げ方（-ngl を付けず --fit、n-gram 表は CPU）。gemma には残らない
+    モデルごとの立ち上げ方（-ngl を付けず --fit に任せる）。gemma には残らない
     耳の無いモデルには音を渡さない。声の依頼は文字で書いてもらう
 """
 
@@ -57,7 +57,7 @@ def test_flash_next_starts_with_its_own_arguments_and_gemma_does_not_get_them(
     command = started[-1]
     assert "-ngl" not in command  # 載せ方は --fit に任せる
     assert command[command.index("--fit") + 1] == "on"
-    assert command[command.index("-ot") + 1] == "ple_ngram_embd=CPU"
+    assert "-ot" not in command  # 置き場所を指定すると --fit が諦める
     assert command[command.index("--mmproj") + 1].endswith("mmproj-F16.gguf")
     assert flash.profile().start_timeout >= 900
     assert flash.client().timeout >= 300

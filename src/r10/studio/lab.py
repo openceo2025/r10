@@ -328,7 +328,16 @@ class LabView(tk.Frame):
         server = use_settings(settings)
         self.busy = True  # 立て直している間は聞かない
         self.model_note.config(text=f"{chosen.name} を立ち上げています…", fg=WARN)
-        self.write(f"{chosen.name} に切り替えます。立ち上げに 10〜20 秒かかります…")
+        from r10.judge.server import profile_for
+
+        profile = profile_for(chosen.path)
+        if profile.note:
+            # 大きなモデル（Qwen3.8-Flash-Next など）は立ち上げに数分かかり、耳も無い
+            self.write(f"{chosen.name} に切り替えます。{profile.note}。"
+                       f"立ち上げに数分かかることがあります（最大 "
+                       f"{int(profile.start_timeout // 60)} 分待ちます）…")
+        else:
+            self.write(f"{chosen.name} に切り替えます。立ち上げに 10〜20 秒かかります…")
         threading.Thread(target=self._switch_worker, args=(server, chosen),
                          daemon=True).start()
 

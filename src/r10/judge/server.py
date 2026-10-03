@@ -65,12 +65,13 @@ class Profile:
 
 PROFILES = (
     # Qwen3.8-Flash-Next（125B の MoE、1 トークンあたり 6B）。12GB の VRAM には
-    # 載らないので、--fit に「載るぶんだけ GPU、残りの専門家は RAM」を決めさせ、
-    # n-gram 埋め込みの表は最初から CPU 側に置く（Unsloth の手引きどおり）。
-    # gguf は RAM より大きいことがあり、SSD から mmap で読むので、立ち上げに
-    # 数分、最初の 1 問にも時間がかかる。**耳は無い**（画像のみ）。
+    # 載らないので、-ngl を付けず --fit に「載るぶんだけ GPU、残りは RAM」を
+    # 決めさせる。-ot（置き場所の指定）を足すと --fit が諦めて遅くなった（実測:
+    # 立ち上げ 112 秒→30 秒、選ばせる 1 問 20.8 秒→13.7 秒、画像つき 43 秒→20 秒）。
+    # gguf は RAM より大きいので mmap で SSD から読む。最初の立ち上げは数分かかる
+    # ことがある。**耳は無い**（画像のみ）。
     Profile("qwen3.8-flash-next",
-            args=("--fit", "on", "-ot", "ple_ngram_embd=CPU"),
+            args=("--fit", "on"),
             gpu_layers=False, start_timeout=1800.0, request_timeout=600.0,
             note="12GB の VRAM に載らない MoE。--fit と RAM・SSD で動かす。耳は無い"),
 )
