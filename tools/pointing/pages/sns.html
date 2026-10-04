@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ホーム / SNS</title>
+<style>
+body { margin: 0; font-family: "Segoe UI", "Yu Gothic UI", sans-serif; background: #fff; color: #0f1419; }
+.col { display: flex; justify-content: center; }
+.nav { width: 260px; padding: 8px 12px; }
+.nav .item { display: flex; align-items: center; gap: 18px; padding: 12px; font-size: 19px; border-radius: 30px; }
+.nav svg { width: 26px; height: 26px; }
+.nav .post { background: #0f1419; color: #fff; border: 0; border-radius: 30px; font-size: 17px; font-weight: bold; padding: 14px 0; width: 230px; margin-top: 14px; }
+.feed { width: 600px; border-left: 1px solid #eff3f4; border-right: 1px solid #eff3f4; min-height: 1080px; }
+.head { font-size: 20px; font-weight: bold; padding: 14px 16px; border-bottom: 1px solid #eff3f4; display: flex; }
+.head .sp { flex: 1; }
+.composer { display: flex; gap: 12px; padding: 12px 16px; border-bottom: 1px solid #eff3f4; }
+.avatar { width: 40px; height: 40px; border-radius: 50%; background: linear-gradient(135deg,#f59e0b,#ef4444); flex: none; }
+.composer textarea { flex: 1; border: 0; font-size: 20px; resize: none; height: 56px; font-family: inherit; }
+.ctools { display: flex; align-items: center; gap: 14px; padding: 4px 16px 12px 68px; border-bottom: 1px solid #eff3f4; }
+.ctools svg { width: 20px; height: 20px; }
+.ctools .sp { flex: 1; }
+.ctools button { background: #1d9bf0; color: #fff; border: 0; border-radius: 20px; font-weight: bold; padding: 8px 18px; font-size: 15px; }
+.tw { display: flex; gap: 12px; padding: 12px 16px; border-bottom: 1px solid #eff3f4; }
+.tw .name { font-weight: bold; }
+.tw .meta { color: #536471; }
+.tw p { margin: 4px 0 10px; font-size: 15px; line-height: 1.4; }
+.acts { display: flex; justify-content: space-between; width: 420px; color: #536471; font-size: 13px; }
+.acts span { display: flex; align-items: center; gap: 6px; }
+.acts svg { width: 18px; height: 18px; }
+.right { width: 350px; padding: 8px 24px; }
+.search { background: #eff3f4; border-radius: 22px; padding: 11px 16px; color: #536471; display: flex; gap: 10px; align-items: center; }
+.box { border: 1px solid #eff3f4; border-radius: 16px; margin-top: 16px; padding: 12px 16px; }
+.box h3 { margin: 0 0 8px; font-size: 20px; }
+.follow { display: flex; align-items: center; gap: 10px; margin: 12px 0; }
+.follow .sp { flex: 1; }
+.follow button { background: #0f1419; color: #fff; border: 0; border-radius: 18px; padding: 6px 16px; font-weight: bold; }
+</style>
+</head>
+<body>
+<div class="col">
+<div class="nav">
+  <div class="item" style="padding-left:12px"><svg viewBox="0 0 24 24"><path d="M18 2h3l-7 8 8 12h-6l-5-7-6 7H2l8-9L2 2h6l4 6z" fill="#0f1419"/></svg></div>
+  <div class="item"><svg viewBox="0 0 24 24"><path d="M12 3l9 8h-3v9h-5v-6h-2v6H6v-9H3z" fill="#0f1419"/></svg><b>ホーム</b></div>
+  <div class="item"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6" fill="none" stroke="#0f1419" stroke-width="2"/><path d="M15 15l6 6" stroke="#0f1419" stroke-width="2"/></svg>話題を検索</div>
+  <div class="item" data-t="nav_notify"><svg viewBox="0 0 24 24"><path d="M12 22a2.5 2.5 0 0 0 2.5-2.5h-5A2.5 2.5 0 0 0 12 22zm7-6V11a7 7 0 0 0-5.5-6.8V3.5a1.5 1.5 0 0 0-3 0v.7A7 7 0 0 0 5 11v5l-2 2v1h18v-1l-2-2z" fill="none" stroke="#0f1419" stroke-width="1.6"/></svg>通知</div>
+  <div class="item"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="#0f1419" stroke-width="2"/><path d="M3 7l9 6 9-6" fill="none" stroke="#0f1419" stroke-width="2"/></svg>メッセージ</div>
+  <div class="item"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z" fill="none" stroke="#0f1419" stroke-width="2"/></svg>ブックマーク</div>
+  <div class="item" data-t="nav_profile"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="none" stroke="#0f1419" stroke-width="2"/><path d="M4 21c1-5 15-5 16 0" fill="none" stroke="#0f1419" stroke-width="2"/></svg>プロフィール</div>
+  <button class="post" data-t="nav_post">ポストする</button>
+</div>
+<div class="feed">
+  <div class="head"><span>ホーム</span><span class="sp"></span>
+    <svg data-t="settings" width="22" height="22" viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm9 4l-2.2-.7-.5-1.3 1-2.1-2.2-2.2-2.1 1-1.3-.5L13 4h-2l-.7 2.2-1.3.5-2.1-1-2.2 2.2 1 2.1-.5 1.3L3 12v2l2.2.7.5 1.3-1 2.1 2.2 2.2 2.1-1 1.3.5.7 2.2h2l.7-2.2 1.3-.5 2.1 1 2.2-2.2-1-2.1.5-1.3L21 14z" fill="none" stroke="#0f1419" stroke-width="1.5"/></svg>
+  </div>
+  <div class="composer"><div class="avatar"></div><textarea data-t="composer" placeholder="いまどうしてる？"></textarea></div>
+  <div class="ctools">
+    <svg data-t="attach_image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="#1d9bf0" stroke-width="2"/><circle cx="9" cy="10" r="2" fill="#1d9bf0"/><path d="M4 18l5-5 4 4 3-3 4 4" fill="none" stroke="#1d9bf0" stroke-width="2"/></svg>
+    <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2" fill="none" stroke="#1d9bf0" stroke-width="2"/><text x="12" y="15" text-anchor="middle" font-size="7" font-weight="bold" fill="#1d9bf0">GIF</text></svg>
+    <svg data-t="emoji" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="#1d9bf0" stroke-width="2"/><circle cx="9" cy="10" r="1.2" fill="#1d9bf0"/><circle cx="15" cy="10" r="1.2" fill="#1d9bf0"/><path d="M8 14c2 3 6 3 8 0" fill="none" stroke="#1d9bf0" stroke-width="2"/></svg>
+    <span class="sp"></span><button data-t="compose_post">ポストする</button>
+  </div>
+  <div class="tw"><div class="avatar" style="background:linear-gradient(135deg,#10b981,#3b82f6)"></div><div>
+    <span class="name">山田花子</span> <span class="meta">@hanako · 2時間</span>
+    <p>今日は新しいカフェに行ってきました。ラテアートがとてもかわいかったです。</p>
+    <div class="acts">
+      <span><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="#536471" stroke-width="1.8"/></svg>12</span>
+      <span><svg viewBox="0 0 24 24"><path d="M7 7h11v6M17 17H6v-6M15 4l3 3-3 3M9 20l-3-3 3-3" fill="none" stroke="#536471" stroke-width="1.8"/></svg>5</span>
+      <span><svg viewBox="0 0 24 24"><path d="M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.5-7 10-7 10z" fill="none" stroke="#536471" stroke-width="1.8"/></svg>48</span>
+      <span><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5M4 15v5h16v-5" fill="none" stroke="#536471" stroke-width="1.8"/></svg></span>
+    </div></div></div>
+  <div class="tw"><div class="avatar" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)"></div><div>
+    <span class="name">鈴木一郎</span> <span class="meta">@ichiro_s · 5時間</span>
+    <p>来週の勉強会の資料を公開しました。興味のある方はぜひご覧ください。</p>
+    <div class="acts">
+      <span data-t="reply_2"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="#536471" stroke-width="1.8"/></svg>3</span>
+      <span data-t="repost_2"><svg viewBox="0 0 24 24"><path d="M7 7h11v6M17 17H6v-6M15 4l3 3-3 3M9 20l-3-3 3-3" fill="none" stroke="#536471" stroke-width="1.8"/></svg>21</span>
+      <span data-t="like_2"><svg viewBox="0 0 24 24"><path d="M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.5-7 10-7 10z" fill="none" stroke="#536471" stroke-width="1.8"/></svg>130</span>
+      <span><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5M4 15v5h16v-5" fill="none" stroke="#536471" stroke-width="1.8"/></svg></span>
+    </div></div></div>
+  <div class="tw"><div class="avatar" style="background:linear-gradient(135deg,#64748b,#0ea5e9)"></div><div>
+    <span class="name">ニュース速報</span> <span class="meta">@news_jp · 8時間</span>
+    <p>明日は全国的に晴れる見込みです。朝晩は冷え込むため、上着をお持ちください。</p>
+    <div class="acts">
+      <span><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="#536471" stroke-width="1.8"/></svg>40</span>
+      <span><svg viewBox="0 0 24 24"><path d="M7 7h11v6M17 17H6v-6M15 4l3 3-3 3M9 20l-3-3 3-3" fill="none" stroke="#536471" stroke-width="1.8"/></svg>210</span>
+      <span><svg viewBox="0 0 24 24"><path d="M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.5-7 10-7 10z" fill="none" stroke="#536471" stroke-width="1.8"/></svg>1,024</span>
+      <span data-t="share_3"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5M4 15v5h16v-5" fill="none" stroke="#536471" stroke-width="1.8"/></svg></span>
+    </div></div></div>
+</div>
+<div class="right">
+  <div class="search" data-t="search_box"><svg width="18" height="18" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6" fill="none" stroke="#536471" stroke-width="2"/><path d="M15 15l6 6" stroke="#536471" stroke-width="2"/></svg>検索</div>
+  <div class="box"><h3>おすすめユーザー</h3>
+    <div class="follow"><div class="avatar"></div><div><b>田中デザイン</b><br><span style="color:#536471">@tanaka_d</span></div><span class="sp"></span><button>フォロー</button></div>
+    <div class="follow"><div class="avatar" style="background:#22c55e"></div><div><b>料理研究家ミカ</b><br><span style="color:#536471">@mika_cook</span></div><span class="sp"></span><button data-t="follow_mika">フォロー</button></div>
+  </div>
+</div>
+</div>
+</body>
+</html>

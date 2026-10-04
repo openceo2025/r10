@@ -1,0 +1,1408 @@
+{
+ "version": "v1",
+ "note": "クリック性能テストの中身（D-073）。pages/ の画面を Chrome で 1920x1080 に描き、data-t の付いた要素の四角を正解にする。kind は押すものの種類、flags は難しさの印（行: どの行かを読み分ける、似たもの: すぐ隣に紛らわしいものがある）。",
+ "kinds": [
+  "文字",
+  "アイコン",
+  "入力欄",
+  "チェック",
+  "表"
+ ],
+ "pages": [
+  {
+   "name": "gyomu",
+   "file": "gyomu.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "bell",
+     "say": "右上の通知（ベル）のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "help",
+     "say": "右上のヘルプ（？）のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "logout",
+     "say": "「ログアウト」ボタン",
+     "kind": "文字"
+    },
+    {
+     "id": "yukyu",
+     "say": "左のメニューの「有給申請」",
+     "kind": "文字"
+    },
+    {
+     "id": "target_date",
+     "say": "対象日の入力欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "daily",
+     "say": "「日次計算」ボタン",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "monthly",
+     "say": "「月次確定」ボタン",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "print",
+     "say": "印刷のアイコンボタン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "csv",
+     "say": "CSV 出力（ダウンロード）のアイコンボタン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "chk_1002",
+     "say": "10/2 の行の選択チェックボックス",
+     "kind": "チェック",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "detail_1002",
+     "say": "10/2 の行の「詳細」リンク",
+     "kind": "文字",
+     "flags": [
+      "行",
+      "似たもの"
+     ]
+    },
+    {
+     "id": "page3",
+     "say": "ページ送りの「3」",
+     "kind": "文字"
+    },
+    {
+     "id": "ot_pending",
+     "say": "時間外勤務申請(残業)の、申請中の件数「1」",
+     "kind": "表",
+     "flags": [
+      "行"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "sns",
+   "file": "sns.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "nav_notify",
+     "say": "左のメニューの「通知」",
+     "kind": "文字"
+    },
+    {
+     "id": "nav_profile",
+     "say": "左のメニューの「プロフィール」",
+     "kind": "文字"
+    },
+    {
+     "id": "nav_post",
+     "say": "左のメニューの「ポストする」ボタン",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "settings",
+     "say": "「ホーム」の見出しの右にある歯車（設定）のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "composer",
+     "say": "「いまどうしてる？」の投稿欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "attach_image",
+     "say": "投稿欄の下の、画像を添付するアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "emoji",
+     "say": "投稿欄の下の絵文字のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "compose_post",
+     "say": "投稿欄の右下の「ポストする」ボタン",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "reply_2",
+     "say": "鈴木一郎さんの投稿の返信アイコン",
+     "kind": "アイコン",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "repost_2",
+     "say": "鈴木一郎さんの投稿のリポストアイコン",
+     "kind": "アイコン",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "like_2",
+     "say": "鈴木一郎さんの投稿のいいね（ハート）",
+     "kind": "アイコン",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "share_3",
+     "say": "ニュース速報の投稿の共有アイコン",
+     "kind": "アイコン",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "search_box",
+     "say": "右上の検索欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "follow_mika",
+     "say": "料理研究家ミカの「フォロー」ボタン",
+     "kind": "文字",
+     "flags": [
+      "行",
+      "似たもの"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "dialog",
+   "file": "dialog.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "dlg_close",
+     "say": "ダイアログの右上の閉じる（×）",
+     "kind": "アイコン"
+    },
+    {
+     "id": "dlg_dontask",
+     "say": "「今後このメッセージを表示しない」のチェックボックス",
+     "kind": "チェック"
+    },
+    {
+     "id": "dlg_save",
+     "say": "ダイアログの「保存」ボタン",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "dlg_nosave",
+     "say": "ダイアログの「保存しない」ボタン",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "dlg_cancel",
+     "say": "ダイアログの「キャンセル」ボタン",
+     "kind": "文字"
+    }
+   ]
+  },
+  {
+   "name": "explorer",
+   "file": "explorer.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "back",
+     "say": "左上の戻る（←）の矢印",
+     "kind": "アイコン"
+    },
+    {
+     "id": "up",
+     "say": "上の階層へ（↑）の矢印",
+     "kind": "アイコン"
+    },
+    {
+     "id": "search",
+     "say": "右上の「経理の検索」の欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "new",
+     "say": "「新規」ボタン",
+     "kind": "文字"
+    },
+    {
+     "id": "cut",
+     "say": "切り取り（はさみ）のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "copy",
+     "say": "コピーのアイコン",
+     "kind": "アイコン",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "paste",
+     "say": "貼り付けのアイコン",
+     "kind": "アイコン",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "rename",
+     "say": "名前の変更のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "delete",
+     "say": "削除（ごみ箱）のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "nav_downloads",
+     "say": "左の一覧の「ダウンロード」",
+     "kind": "文字"
+    },
+    {
+     "id": "col_date",
+     "say": "「更新日時」の列見出し",
+     "kind": "文字"
+    },
+    {
+     "id": "col_size",
+     "say": "「サイズ」の列見出し",
+     "kind": "文字"
+    },
+    {
+     "id": "file_invoice_09",
+     "say": "「請求書_2026-09.pdf」のファイル",
+     "kind": "文字",
+     "flags": [
+      "行",
+      "似たもの"
+     ]
+    },
+    {
+     "id": "file_expense",
+     "say": "「経費精算.xlsx」のファイル",
+     "kind": "文字"
+    }
+   ]
+  },
+  {
+   "name": "sheet",
+   "file": "sheet.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "bold",
+     "say": "太字（B）のボタン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "fill",
+     "say": "塗りつぶしの色のボタン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "center",
+     "say": "中央揃えのボタン",
+     "kind": "アイコン",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "sum",
+     "say": "合計（Σ）のボタン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "namebox",
+     "say": "左上の名前ボックス（「C5」と出ている欄）",
+     "kind": "入力欄"
+    },
+    {
+     "id": "formula",
+     "say": "数式バー",
+     "kind": "入力欄"
+    },
+    {
+     "id": "col_d",
+     "say": "D 列の列見出し",
+     "kind": "表",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "row_5",
+     "say": "5 行目の行番号",
+     "kind": "表",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "cell_c5",
+     "say": "C5 のセル（クリップの数量）",
+     "kind": "表",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "cell_total",
+     "say": "合計の行の金額のセル",
+     "kind": "表",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "tab_oct",
+     "say": "下の「10月」のシート見出し",
+     "kind": "文字"
+    },
+    {
+     "id": "add_sheet",
+     "say": "シートを追加する（⊕）ボタン",
+     "kind": "アイコン"
+    }
+   ]
+  },
+  {
+   "name": "form",
+   "file": "form.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "in_name",
+     "say": "氏名の入力欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "in_kana",
+     "say": "フリガナの入力欄",
+     "kind": "入力欄",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "in_email",
+     "say": "メールアドレスの入力欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "help_email",
+     "say": "メールアドレスの横の「?」のヘルプ",
+     "kind": "アイコン"
+    },
+    {
+     "id": "radio_female",
+     "say": "性別の「女性」の丸いボタン",
+     "kind": "チェック",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "radio_none",
+     "say": "性別の「回答しない」の丸いボタン",
+     "kind": "チェック"
+    },
+    {
+     "id": "calendar",
+     "say": "生年月日の横のカレンダーのアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "sel_job",
+     "say": "職業の選択欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "chk_news",
+     "say": "「お知らせメールを受け取る」のチェックボックス",
+     "kind": "チェック",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "chk_agree",
+     "say": "「利用規約に同意する」のチェックボックス",
+     "kind": "チェック",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "link_terms",
+     "say": "「利用規約」のリンク",
+     "kind": "文字"
+    },
+    {
+     "id": "btn_draft",
+     "say": "「下書き保存」ボタン",
+     "kind": "文字"
+    },
+    {
+     "id": "btn_confirm",
+     "say": "「確認画面へ」ボタン",
+     "kind": "文字"
+    },
+    {
+     "id": "btn_cancel",
+     "say": "「キャンセル」ボタン",
+     "kind": "文字"
+    }
+   ]
+  },
+  {
+   "name": "menu",
+   "file": "menu.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "menu_help",
+     "say": "上のメニューの「ヘルプ」",
+     "kind": "文字"
+    },
+    {
+     "id": "tb_new",
+     "say": "ツールバーの新規作成のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "tb_save",
+     "say": "ツールバーの保存のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "tb_print",
+     "say": "ツールバーの印刷のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "tb_undo",
+     "say": "ツールバーの元に戻す（↶）のアイコン",
+     "kind": "アイコン",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "tb_link",
+     "say": "ツールバーのリンクのアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "tb_image",
+     "say": "ツールバーの画像の挿入のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "item_redo",
+     "say": "開いているメニューの「やり直し」",
+     "kind": "文字"
+    },
+    {
+     "id": "item_cut",
+     "say": "開いているメニューの「切り取り」",
+     "kind": "文字"
+    },
+    {
+     "id": "item_paste",
+     "say": "開いているメニューの「貼り付け」",
+     "kind": "文字"
+    },
+    {
+     "id": "item_replace",
+     "say": "開いているメニューの「置換」",
+     "kind": "文字"
+    },
+    {
+     "id": "item_selectall",
+     "say": "開いているメニューの「すべて選択」",
+     "kind": "文字"
+    }
+   ]
+  },
+  {
+   "name": "dark",
+   "file": "dark.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "add_channel",
+     "say": "「チャンネル」の横の＋（チャンネルを追加）",
+     "kind": "アイコン"
+    },
+    {
+     "id": "ch_sales",
+     "say": "左の「# 営業」チャンネル",
+     "kind": "文字"
+    },
+    {
+     "id": "dm_sato",
+     "say": "ダイレクトメッセージの「佐藤 一郎」",
+     "kind": "文字"
+    },
+    {
+     "id": "search",
+     "say": "上の検索欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "pin",
+     "say": "右上のピン留めのアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "gear",
+     "say": "右上の歯車（設定）のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "react_thumbs",
+     "say": "佐藤 一郎さんのメッセージの「👍 3」のリアクション",
+     "kind": "文字",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "threads",
+     "say": "「3 件の返信」",
+     "kind": "文字"
+    },
+    {
+     "id": "hover_emoji",
+     "say": "鈴木 次郎さんのメッセージの上に出ている絵文字のアイコン",
+     "kind": "アイコン",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "hover_thread",
+     "say": "鈴木 次郎さんのメッセージの上に出ている「スレッドで返信」の吹き出しのアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "input",
+     "say": "下の「#開発 へのメッセージ」の入力欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "attach",
+     "say": "入力欄の左下の＋（添付）",
+     "kind": "アイコン"
+    },
+    {
+     "id": "mention",
+     "say": "入力欄の下の「@」（メンション）",
+     "kind": "アイコン"
+    },
+    {
+     "id": "emoji",
+     "say": "入力欄の下の絵文字のアイコン",
+     "kind": "アイコン",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "send",
+     "say": "入力欄の右下の送信ボタン（紙飛行機）",
+     "kind": "アイコン"
+    }
+   ]
+  },
+  {
+   "name": "calendar",
+   "file": "calendar.html",
+   "scale": 1.0,
+   "targets": [
+    {
+     "id": "today",
+     "say": "「今日」ボタン",
+     "kind": "文字"
+    },
+    {
+     "id": "prev_month",
+     "say": "前の月へ（＜）の矢印",
+     "kind": "アイコン",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "next_month",
+     "say": "次の月へ（＞）の矢印",
+     "kind": "アイコン",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "view_week",
+     "say": "表示の切り替えの「週」",
+     "kind": "文字"
+    },
+    {
+     "id": "create",
+     "say": "左上の「＋ 作成」ボタン",
+     "kind": "文字"
+    },
+    {
+     "id": "wd_wed",
+     "say": "曜日の見出しの「水」",
+     "kind": "文字"
+    },
+    {
+     "id": "date_15",
+     "say": "10月15日のマス",
+     "kind": "表",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "date_31",
+     "say": "10月31日のマス",
+     "kind": "表",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "ev_trip",
+     "say": "「出張」の予定",
+     "kind": "文字"
+    }
+   ]
+  },
+  {
+   "name": "gyomu@125",
+   "file": "gyomu.html",
+   "scale": 1.25,
+   "same_as": "gyomu"
+  },
+  {
+   "name": "form@125",
+   "file": "form.html",
+   "scale": 1.25,
+   "same_as": "form"
+  }
+ ],
+ "tasks": [
+  {
+   "page": "sns",
+   "say": "鈴木一郎さんの投稿にいいねして",
+   "targets": [
+    "like_2"
+   ]
+  },
+  {
+   "page": "sns",
+   "say": "料理研究家ミカさんをフォローして",
+   "targets": [
+    "follow_mika"
+   ]
+  },
+  {
+   "page": "sns",
+   "say": "通知を見せて",
+   "targets": [
+    "nav_notify"
+   ]
+  },
+  {
+   "page": "gyomu",
+   "say": "10/2 の勤務の詳細を開いて",
+   "targets": [
+    "detail_1002"
+   ]
+  },
+  {
+   "page": "gyomu",
+   "say": "有給を申請したい",
+   "targets": [
+    "yukyu"
+   ]
+  },
+  {
+   "page": "gyomu",
+   "say": "日次計算をして",
+   "targets": [
+    "daily"
+   ]
+  },
+  {
+   "page": "dialog",
+   "say": "変更を保存しないで閉じて",
+   "targets": [
+    "dlg_nosave"
+   ]
+  },
+  {
+   "page": "explorer",
+   "say": "9月の請求書を開いて",
+   "targets": [
+    "file_invoice_09"
+   ]
+  },
+  {
+   "page": "explorer",
+   "say": "ダウンロードのフォルダを見せて",
+   "targets": [
+    "nav_downloads"
+   ]
+  },
+  {
+   "page": "sheet",
+   "say": "10月のシートを開いて",
+   "targets": [
+    "tab_oct"
+   ]
+  },
+  {
+   "page": "sheet",
+   "say": "合計の金額のセルを選んで",
+   "targets": [
+    "cell_total"
+   ]
+  },
+  {
+   "page": "form",
+   "say": "メールアドレスの欄に入力したい",
+   "targets": [
+    "in_email"
+   ]
+  },
+  {
+   "page": "form",
+   "say": "利用規約に同意して",
+   "targets": [
+    "chk_agree"
+   ]
+  },
+  {
+   "page": "form",
+   "say": "入力内容を確認する画面に進んで",
+   "targets": [
+    "btn_confirm"
+   ]
+  },
+  {
+   "page": "menu",
+   "say": "文字の置換をしたい",
+   "targets": [
+    "item_replace"
+   ]
+  },
+  {
+   "page": "menu",
+   "say": "ヘルプを開いて",
+   "targets": [
+    "menu_help"
+   ]
+  },
+  {
+   "page": "dark",
+   "say": "営業チャンネルを開いて",
+   "targets": [
+    "ch_sales"
+   ]
+  },
+  {
+   "page": "dark",
+   "say": "佐藤さんとのダイレクトメッセージを開いて",
+   "targets": [
+    "dm_sato"
+   ]
+  },
+  {
+   "page": "dark",
+   "say": "鈴木さんのメッセージにスレッドで返信したい",
+   "targets": [
+    "hover_thread"
+   ]
+  },
+  {
+   "page": "calendar",
+   "say": "来月の予定を見せて",
+   "targets": [
+    "next_month"
+   ]
+  },
+  {
+   "page": "calendar",
+   "say": "10月15日の予定を開いて",
+   "targets": [
+    "date_15"
+   ]
+  },
+  {
+   "page": "calendar",
+   "say": "週の表示に切り替えて",
+   "targets": [
+    "view_week"
+   ]
+  }
+ ],
+ "note_done": "済んだかの見分け（D-074）。依頼と、ここまでにしたことと、いまの画面から、頼まれたことがもう済んでいるかを 2 択で答えさせ、その強さ（差）で終わりどきの基準を決める。",
+ "done": [
+  {
+   "page": "gyomu",
+   "say": "勤務表を開いて",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "sns",
+   "say": "SNS のホームを開いて",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "explorer",
+   "say": "エクスプローラーで経理のフォルダを開いて",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "sheet",
+   "say": "表計算で売上.xlsx を開いて",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "form",
+   "say": "会員登録の入力画面を出して",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "menu",
+   "say": "メモ帳の編集メニューを開いて",
+   "history": [
+    "1. 上のメニューの「編集」 を押す → うまくいった"
+   ],
+   "done": true
+  },
+  {
+   "page": "dark",
+   "say": "# 開発 チャンネルを開いて",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "calendar",
+   "say": "カレンダーを月の表示にして",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "calendar",
+   "say": "2026年10月のカレンダーを出して",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "dialog",
+   "say": "変更を保存するかどうかを聞く画面を出して",
+   "history": [],
+   "done": true
+  },
+  {
+   "page": "gyomu",
+   "say": "有給申請の画面を開いて",
+   "history": [],
+   "done": false
+  },
+  {
+   "page": "gyomu",
+   "say": "日次計算をして、そのあと月次確定もして",
+   "history": [
+    "1. 「日次計算」ボタン を押す → うまくいった"
+   ],
+   "done": false
+  },
+  {
+   "page": "sns",
+   "say": "通知を開いて",
+   "history": [],
+   "done": false
+  },
+  {
+   "page": "sns",
+   "say": "鈴木一郎さんの投稿にいいねして",
+   "history": [
+    "1. 鈴木一郎さんの投稿のいいね を押す → 変わらなかった"
+   ],
+   "done": false
+  },
+  {
+   "page": "sheet",
+   "say": "10月のシートを開いて",
+   "history": [],
+   "done": false
+  },
+  {
+   "page": "calendar",
+   "say": "週の表示にして",
+   "history": [],
+   "done": false
+  },
+  {
+   "page": "dark",
+   "say": "# 営業 チャンネルを開いて",
+   "history": [],
+   "done": false
+  },
+  {
+   "page": "explorer",
+   "say": "ダウンロードのフォルダを開いて",
+   "history": [],
+   "done": false
+  },
+  {
+   "page": "dialog",
+   "say": "変更を保存して",
+   "history": [],
+   "done": false
+  },
+  {
+   "page": "form",
+   "say": "利用規約に同意して",
+   "history": [],
+   "done": false
+  },
+  {
+   "page": "form",
+   "say": "会員登録を最後まで済ませて",
+   "history": [
+    "1. 氏名の入力欄 を押す → うまくいった"
+   ],
+   "done": false
+  }
+ ],
+ "talk": [
+  {
+   "id": "t01",
+   "say": "コーデックスを前面に出して",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t02",
+   "say": "Codex を開いて",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t03",
+   "say": "エクセルで売上の表を開いて",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t04",
+   "say": "左側のナビゲーションからマインドアトラスを探してほしい",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t05",
+   "say": "このメールに返信しておいて",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t06",
+   "say": "勤務表を開いて、今日の出勤を入れて",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t07",
+   "say": "ブラウザで明日の天気を調べて",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t08",
+   "say": "メモ帳を起動して",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t09",
+   "say": "画面をもっと下にスクロールして",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "t10",
+   "say": "それ保存しといて",
+   "talk": [],
+   "intent": [
+    "task",
+    "continue"
+   ]
+  },
+  {
+   "id": "t11",
+   "say": "できたね。次なんだけど、左側のナビゲーションからマインドアトラスを探してほしい。",
+   "talk": [
+    "人: Codex を前面に出して",
+    "R10: 済みました（Codex を前面に出して）"
+   ],
+   "intent": [
+    "task",
+    "continue"
+   ]
+  },
+  {
+   "id": "t12",
+   "say": "チャットの欄に「了解です」って打って送って",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "c01",
+   "say": "コーデックスは前面に出てないよ",
+   "talk": [
+    "人: Codex を前面に出して",
+    "R10: 済みました（Codex を前面に出して）"
+   ],
+   "intent": [
+    "continue"
+   ]
+  },
+  {
+   "id": "c02",
+   "say": "まだできてないよ",
+   "talk": [
+    "人: Codex を前面に出して",
+    "R10: 済みました（Codex を前面に出して）"
+   ],
+   "intent": [
+    "continue"
+   ]
+  },
+  {
+   "id": "c03",
+   "say": "さっきの続きで、保存までやって",
+   "talk": [
+    "人: 経費の表に今日の分を入れて",
+    "R10: 入れました"
+   ],
+   "intent": [
+    "continue"
+   ]
+  },
+  {
+   "id": "c04",
+   "say": "違う、もう一回やって",
+   "talk": [
+    "人: Codex を前面に出して",
+    "R10: 済みました（Codex を前面に出して）"
+   ],
+   "intent": [
+    "continue"
+   ]
+  },
+  {
+   "id": "h01",
+   "say": "ありがとう",
+   "talk": [
+    "人: Codex を前面に出して",
+    "R10: 済みました（Codex を前面に出して）"
+   ],
+   "intent": [
+    "chat"
+   ]
+  },
+  {
+   "id": "h02",
+   "say": "今どうなってた？",
+   "talk": [],
+   "intent": [
+    "chat"
+   ]
+  },
+  {
+   "id": "h03",
+   "say": "今日は暑いね",
+   "talk": [],
+   "intent": [
+    "chat"
+   ]
+  },
+  {
+   "id": "h04",
+   "say": "あなたは何ができるの？",
+   "talk": [],
+   "intent": [
+    "chat"
+   ]
+  },
+  {
+   "id": "h05",
+   "say": "さっきのはどうやって見つけたの？",
+   "talk": [
+    "人: Codex を前面に出して",
+    "R10: 済みました（Codex を前面に出して）"
+   ],
+   "intent": [
+    "chat"
+   ]
+  },
+  {
+   "id": "h06",
+   "say": "できたね",
+   "talk": [
+    "人: Codex を前面に出して",
+    "R10: 済みました（Codex を前面に出して）"
+   ],
+   "intent": [
+    "chat"
+   ]
+  },
+  {
+   "id": "n01",
+   "say": "覚えておいて。レポートは毎朝 9 時に出す",
+   "talk": [],
+   "intent": [
+    "note"
+   ]
+  },
+  {
+   "id": "n02",
+   "say": "メモ: 経費の締め日は 25 日",
+   "talk": [],
+   "intent": [
+    "note"
+   ]
+  },
+  {
+   "id": "n03",
+   "say": "経理のフォルダは共有ドライブの中にあるからね",
+   "talk": [],
+   "intent": [
+    "note"
+   ]
+  },
+  {
+   "id": "e01",
+   "say": "今から教えるね",
+   "talk": [],
+   "intent": [
+    "teach_start"
+   ]
+  },
+  {
+   "id": "e02",
+   "say": "やり方を教えるから、一つずつ見てて",
+   "talk": [],
+   "intent": [
+    "teach_start"
+   ]
+  },
+  {
+   "id": "s01",
+   "say": "止めて",
+   "talk": [],
+   "intent": [
+    "stop"
+   ]
+  },
+  {
+   "id": "s02",
+   "say": "もういいよ、やめて",
+   "talk": [],
+   "intent": [
+    "stop"
+   ]
+  },
+  {
+   "id": "e03",
+   "say": "これで終わり。今のを覚えて",
+   "talk": [
+    "人: 今から教えるね",
+    "R10: 教える時間を始めました",
+    "人: Codex を前に出して",
+    "R10: 済みました"
+   ],
+   "intent": [
+    "teach_end"
+   ],
+   "teaching": true
+  },
+  {
+   "id": "x01",
+   "say": "Slack を開いて",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "x02",
+   "say": "このウィンドウ閉じて",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "x03",
+   "say": "ファイルに名前を付けて保存して",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "x04",
+   "say": "メモ帳に今日の予定を書いて",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "x05",
+   "say": "Teams で田中さんにチャット送って",
+   "talk": [],
+   "intent": [
+    "task"
+   ]
+  },
+  {
+   "id": "x06",
+   "say": "まだ前に出てないみたい",
+   "talk": [
+    "人: Slack を前に出して",
+    "R10: 済みました"
+   ],
+   "intent": [
+    "continue"
+   ]
+  },
+  {
+   "id": "x07",
+   "say": "ちょっと違うな、右のほうのボタンだよ",
+   "talk": [
+    "人: 送信ボタンを押して",
+    "R10: 押しました"
+   ],
+   "intent": [
+    "continue"
+   ]
+  },
+  {
+   "id": "x08",
+   "say": "すごいね",
+   "talk": [
+    "人: Slack を開いて",
+    "R10: 開きました"
+   ],
+   "intent": [
+    "chat"
+   ]
+  },
+  {
+   "id": "x09",
+   "say": "どうしてそこを押したの？",
+   "talk": [
+    "人: 送信ボタンを押して",
+    "R10: 押しました"
+   ],
+   "intent": [
+    "chat"
+   ]
+  },
+  {
+   "id": "x10",
+   "say": "覚えておいて、田中さんは経理の担当",
+   "talk": [],
+   "intent": [
+    "note"
+   ]
+  },
+  {
+   "id": "x11",
+   "say": "ストップ",
+   "talk": [],
+   "intent": [
+    "stop"
+   ]
+  },
+  {
+   "id": "x12",
+   "say": "これからやり方を見せるね",
+   "talk": [],
+   "intent": [
+    "teach_start"
+   ]
+  }
+ ]
+}

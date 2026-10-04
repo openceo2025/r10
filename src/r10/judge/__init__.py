@@ -71,6 +71,15 @@ def use_settings(settings: Settings) -> Server:
     return _shared
 
 
+def use_server(server: Server) -> Server:
+    """判定器を、用意した :class:`Server`（ロードセットで作ったもの）に入れ替える。"""
+    global _shared
+    if _shared is not None and _shared is not server:
+        _shared.stop()
+    _shared = server
+    return _shared
+
+
 def open_judge(*, log: Callable[[str], None] | None = None,
                record=None, settings: Settings | None = None) -> Judge:
     """使える判定器を返す。使えなければ :class:`JudgeUnavailable`。

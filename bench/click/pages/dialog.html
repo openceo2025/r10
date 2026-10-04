@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>設定</title>
+<style>
+body { margin: 0; font-family: "Yu Gothic UI", "Segoe UI", sans-serif; background: #f3f3f3; }
+.titlebar { height: 32px; background: #fff; display: flex; align-items: center; font-size: 12px; padding-left: 12px; border-bottom: 1px solid #e5e5e5; }
+.titlebar .sp { flex: 1; }
+.titlebar .wb { width: 46px; height: 32px; display: flex; align-items: center; justify-content: center; }
+.app { display: flex; height: 1048px; }
+.side { width: 280px; padding: 12px; }
+.side .it { padding: 9px 12px; border-radius: 6px; font-size: 14px; display: flex; gap: 12px; align-items: center; }
+.side .it.on { background: #e6e6e6; }
+.content { flex: 1; padding: 24px 40px; }
+h1 { font-size: 28px; font-weight: 600; margin: 0 0 20px; }
+.card { background: #fff; border: 1px solid #e5e5e5; border-radius: 6px; padding: 16px 20px; display: flex; align-items: center; margin-bottom: 4px; font-size: 14px; }
+.card .sp { flex: 1; }
+.card small { color: #666; display: block; }
+.toggle { width: 40px; height: 20px; border-radius: 10px; background: #005fb8; position: relative; }
+.toggle::after { content: ""; position: absolute; right: 4px; top: 4px; width: 12px; height: 12px; border-radius: 50%; background: #fff; }
+.toggle.off { background: #fff; border: 1px solid #555; }
+.toggle.off::after { left: 4px; right: auto; background: #555; }
+select { font-size: 14px; padding: 4px 8px; }
+.shade { position: fixed; inset: 0; background: rgba(0,0,0,.35); }
+.dlg { position: fixed; left: 660px; top: 330px; width: 560px; background: #fff; border-radius: 8px; box-shadow: 0 8px 30px rgba(0,0,0,.3); }
+.dlg .t { font-size: 20px; font-weight: 600; padding: 22px 24px 8px; display: flex; }
+.dlg .t .sp { flex: 1; }
+.dlg .b { padding: 4px 24px 20px; font-size: 14px; line-height: 1.6; }
+.dlg .b label { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.dlg .f { background: #f3f3f3; padding: 20px 24px; display: flex; gap: 8px; justify-content: flex-end; border-radius: 0 0 8px 8px; }
+.dlg .f button { width: 120px; padding: 7px 0; font-size: 14px; border-radius: 4px; border: 1px solid #ccc; background: #fff; }
+.dlg .f button.primary { background: #005fb8; color: #fff; border-color: #005fb8; }
+</style>
+</head>
+<body>
+<div class="titlebar"><span>設定</span><span class="sp"></span>
+  <span class="wb">&#x2014;</span><span class="wb">&#x25A1;</span><span class="wb">&#x2715;</span></div>
+<div class="app">
+<div class="side">
+  <div class="it">🏠 ホーム</div>
+  <div class="it on">💻 システム</div>
+  <div class="it">📶 ネットワークとインターネット</div>
+  <div class="it">🎨 個人用設定</div>
+  <div class="it">📦 アプリ</div>
+  <div class="it">👤 アカウント</div>
+  <div class="it">🕒 時刻と言語</div>
+  <div class="it">🔒 プライバシーとセキュリティ</div>
+  <div class="it">🔄 Windows Update</div>
+</div>
+<div class="content">
+  <h1>システム &gt; 電源</h1>
+  <div class="card"><div>画面とスリープ<small>電源接続時に、次の時間が経過した後に画面をオフにする</small></div><span class="sp"></span><select><option>10 分</option></select></div>
+  <div class="card"><div>省電力機能<small>バッテリー残量が少ないときに自動でオンにする</small></div><span class="sp"></span><div class="toggle off"></div></div>
+  <div class="card"><div>電源モード<small>エネルギー使用量とパフォーマンスを最適化する</small></div><span class="sp"></span><select><option>バランス</option></select></div>
+  <div class="card"><div>高速スタートアップ<small>シャットダウン後の起動を速くする</small></div><span class="sp"></span><div class="toggle"></div></div>
+</div>
+</div>
+<div class="shade"></div>
+<div class="dlg">
+  <div class="t">変更を保存しますか？<span class="sp"></span><span data-t="dlg_close" style="font-size:16px;font-weight:normal;padding:0 4px;">&#x2715;</span></div>
+  <div class="b">電源の設定を変更しました。保存しないで閉じると、変更は失われます。
+    <label><input type="checkbox" data-t="dlg_dontask"> 今後このメッセージを表示しない</label>
+  </div>
+  <div class="f">
+    <button class="primary" data-t="dlg_save">保存</button>
+    <button data-t="dlg_nosave">保存しない</button>
+    <button data-t="dlg_cancel">キャンセル</button>
+  </div>
+</div>
+</body>
+</html>

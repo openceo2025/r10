@@ -21,12 +21,13 @@ r10 の実行中に文章を書かせることはしない。**選択肢を並�
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 DEFAULT_URL = "http://127.0.0.1:8089"
 # 見えなかったラベルに与える値。1 位との差が十分に開けば「見なかった」で足りる。
@@ -40,6 +41,14 @@ class JudgeUnavailable(Exception):
 
     OCR と同じ立場（:func:`r10.ocr.explain_unavailable`）。指定したものが
     使えないなら、使えないと言って、直し方を出す。
+    """
+
+
+class JudgeGone(JudgeUnavailable):
+    """判定器（llama-server）そのものに届かない（落ちた・まだいない・待ちきれない）。
+
+    答えが変だった（400 など）のとは違い、次の問いも届かない。「見つかりません」の
+    ような答えに読み替えずに、上へ伝える（D-075）。
     """
 
 
@@ -74,8 +83,8 @@ class Backend(Protocol):
     def score(self, ask: Ask, labels: Sequence[str]) -> dict[str, float]:
         """ラベルごとの対数確率。見えなかったラベルは :data:`FLOOR`。"""
 
-    def say(self, ask: Ask, *, limit: int = 200) -> str:
-        """自然な文で答えさせる。質問文づくりと下書きづくりだけに使う。"""
+    def say(self, ask: Ask, *, limit: int = 200, schema: dict[str, Any] | None = None) -> str:
+        """自然な文で答えさせる。``schema`` があれば、その JSON の形で書かせる。"""
 
 
 # ---------------------------------------------------------------------------
@@ -109,10 +118,14 @@ class Llama:
     name = "llama"
 
     def __init__(self, url: str = DEFAULT_URL, *, timeout: float = 60.0,
-                 model: str = "") -> None:
+                 model: str = "", revive: Callable[[str], bool] | None = None) -> None:
         self.url = url.rstrip("/")
         self.timeout = timeout
         self.model = model
+        # 聞いている最中に llama-server が落ちたら（接続を切られた・断られた）、これで
+        # 立て直してもう一度だけ聞く（:meth:`r10.judge.server.Server.revive`、D-075）。
+        # 立て直せたら True。無ければ立て直さない。
+        self.revive = revive
         self._thinking_kwarg = True  # 使えないモデルなら 1 度で諦める
         self._props: dict[str, Any] | None = None
 
@@ -190,13 +203,17 @@ class Llama:
 
     # -- 書かせる ----------------------------------------------------------
 
-    def say(self, ask: Ask, *, limit: int = 200) -> str:
+    def say(self, ask: Ask, *, limit: int = 200, schema: dict[str, Any] | None = None) -> str:
+        """``schema`` を渡すと、その JSON の形でしか書けないように縛る（D-072）。"""
         ask = self.fit(ask)
         body = {
             "messages": [{"role": "user", "content": _content(ask)}],
             "temperature": 0.0,
             "max_tokens": int(limit),
         }
+        if schema is not None:
+            body["response_format"] = {"type": "json_schema",
+                                       "json_schema": {"name": "answer", "schema": schema}}
         if self.model:
             body["model"] = self.model
         found = self._chat(body)
@@ -215,9 +232,9 @@ class Llama:
                                   {**body, "chat_template_kwargs":
                                       {"enable_thinking": False,
                                        "reasoning_effort": "none"}})
-            except JudgeUnavailable as exc:
-                if "つながりません" in str(exc):
-                    raise
+            except JudgeGone:
+                raise
+            except JudgeUnavailable:
                 self._thinking_kwarg = False
         return self._post("/v1/chat/completions", body)
 
@@ -225,12 +242,21 @@ class Llama:
         return self._send(urllib.request.Request(self.url + path), path)
 
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        request = urllib.request.Request(
-            self.url + path,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        return self._send(request, path)
+        def request():
+            return urllib.request.Request(
+                self.url + path,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+
+        try:
+            return self._send(request(), path)
+        except JudgeUnavailable as exc:
+            # llama-server が落ちた（2026-10-04、6 時間 40 分・約 2300 問のあとに CUDA の
+            # illegal memory access で落ちた）。立て直せたら、同じ問いをもう一度聞く
+            if self.revive is None or not dropped(exc.__cause__) or not self.revive(str(exc)):
+                raise
+        return self._send(request(), path)
 
     def _send(self, request, path: str) -> dict[str, Any]:
         try:
@@ -241,10 +267,16 @@ class Llama:
             raise JudgeUnavailable(
                 f"{path} が {exc.code} を返しました: {detail}") from exc
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            raise JudgeUnavailable(
+            raise JudgeGone(
                 f"判定器（{self.url}）につながりません: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise JudgeUnavailable(f"{path} の返事を読めません: {exc}") from exc
+
+
+def dropped(exc: BaseException | None) -> bool:
+    """接続を切られた・断られた（相手のプロセスが落ちた）か。待ちきれなかっただけなら False。"""
+    reason = getattr(exc, "reason", exc)  # URLError は理由を包んでいる
+    return isinstance(reason, (ConnectionError, http.client.RemoteDisconnected))
 
 
 def _basename(path: str) -> str:
@@ -321,7 +353,7 @@ class Scripted:
             out[label] = value
         return out
 
-    def say(self, ask: Ask, *, limit: int = 200) -> str:
+    def say(self, ask: Ask, *, limit: int = 200, schema: dict[str, Any] | None = None) -> str:
         self.asked.append(ask)
         if not self.words:
             return ""

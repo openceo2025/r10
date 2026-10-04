@@ -102,10 +102,23 @@ class Hands:
         if not self.dry:
             _gui().moveTo(x, y)
 
-    def click(self, x: int, y: int, *, clicks: int = 1) -> None:
-        self._record("click", (x, y, clicks))
+    def click(self, x: int, y: int, *, clicks: int = 1, button: str = "left") -> None:
+        self._record("click", (x, y, clicks) if button == "left" else (x, y, clicks, button))
         if not self.dry:
-            _gui().click(x, y, clicks=clicks)
+            _gui().click(x, y, clicks=clicks, interval=0.08, button=button)
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, *, seconds: float = 0.6) -> None:
+        """(x1, y1) で押して (x2, y2) で離す。途中を通らせないと落とせない画面がある。"""
+        self._record("drag", (x1, y1, x2, y2))
+        if self.dry:
+            return
+        gui = _gui()
+        gui.moveTo(x1, y1)
+        gui.mouseDown(button="left")
+        try:
+            gui.moveTo(x2, y2, duration=seconds)
+        finally:
+            gui.mouseUp(button="left")
 
     def scroll(self, direction: str = "down", amount: int = 3, at=None) -> None:
         self._record("scroll", (direction, amount))

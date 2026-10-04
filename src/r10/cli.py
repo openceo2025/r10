@@ -497,6 +497,112 @@ def cmd_studio(args: argparse.Namespace) -> int:
     return studio_main([args.workspace])
 
 
+def cmd_pet(args: argparse.Namespace) -> int:
+    from r10.pet.app import main as pet_main
+
+    return pet_main([args.workspace])
+
+
+def cmd_dream(args: argparse.Namespace) -> int:
+    """日誌を読み返して知識の木を書き直す（ペットの「夢を見る」と同じ）。"""
+    from pathlib import Path
+
+    from r10.judge import open_judge
+    from r10.loop.dream import dream, seed_from_old
+    from r10.loop.memory import Memory
+
+    memory = Memory(Path(args.workspace) / "memory")
+    if args.seed:
+        print(f"前の R10 のスキル {seed_from_old(memory, args.workspace)} 個を記憶に入れました")
+    if args.show:
+        print(memory.tree().render(budget=200_000))
+        return 0
+    judge = open_judge(log=print)
+    got = dream(memory, judge.backend)
+    print(got.describe())
+    for line in got.changes:
+        print(f"  ・{line}")
+    for line in got.skipped:
+        print(f"  （捨てた指示）{line}")
+    return 0
+
+
+def cmd_loadsets(args: argparse.Namespace) -> int:
+    """ロードセット（モデルと読み込み方の組）の一覧。この PC で使えるかも出す。"""
+    from r10 import loadsets
+    from r10.judge.server import find_models
+
+    models = find_models()
+    for ls in loadsets.load_all(args.workspace):
+        model = ls.resolve(models)
+        mark = "○" if model else "×"
+        print(f"{mark} {ls.id:<22} {ls.name}")
+        print(f"    {ls.describe()}")
+        print(f"    モデル: {model.path.name if model else f'（{ls.model} が見つかりません）'}")
+        if ls.note:
+            print(f"    {ls.note}")
+    return 0
+
+
+def cmd_clickbench(args: argparse.Namespace) -> int:
+    """クリック性能テスト（D-073・D-074）。"""
+    from r10 import clickbench, loadsets
+
+    if args.action == "build":
+        print(f"標準の画面を描きました: {clickbench.build()}")
+        return 0
+    if args.action == "report":
+        clickbench.write_index()
+        path = clickbench.write_compare()  # ロードセットを横並びで比べる表
+        print(path)
+        if not args.no_open:
+            clickbench.open_page(path)  # .html の関連付けではなく、ブラウザで開く
+        return 0
+    chosen = loadsets.load_all(args.workspace)
+    if args.loadset != "all":
+        chosen = [ls for ls in chosen if ls.id == args.loadset]
+        if not chosen:
+            print(f"✗ ロードセット「{args.loadset}」がありません（python -m r10.cli loadsets）")
+            return 2
+    else:
+        chosen = [ls for ls in chosen if ls.resolve()]
+    only = "done" if args.only_done else (args.only or "")
+    for ls in chosen:
+        total = clickbench.count(args.quick, only)
+        if not total:
+            print("✗ 問題がありません（済んだかの見分けは python -m r10.cli clickbench build の"
+                  "あとで測れます）")
+            return 2
+        part = {"done": "・済んだかの見分けだけ", "talk": "・話しかけの振り分けだけ"}.get(only, "")
+        print(f"── {ls.name}（{total} 問{'・手早く' if args.quick else ''}{part}）")
+
+        def progress(n, all_, record):
+            mark = "○" if record["hit"] else "×"
+            if record["type"] == "talk":
+                name = f"話/{record['say']} → {record['choice']}（{record['margin']:.2f}）"
+            else:
+                name = f"{record['page']}/{record.get('id') or record.get('say')}"
+            print(f"  {n:>3}/{all_} {mark} {name}  {record['sec']}s", flush=True)
+
+        folder = clickbench.measure(ls, quick_only=args.quick, which=args.set, only=only,
+                                    progress=progress)
+        summary = json.loads((folder / "result.json").read_text(encoding="utf-8"))["summary"]
+        standard = summary.get(clickbench.STANDARD, {})
+        if standard:
+            print(f"  指す力（標準）: {standard.get('hits')}/{standard.get('n')}"
+                  f"　1 か所 {standard.get('sec_mean')} 秒")
+        done = summary.get("済んだか", {})
+        if done:
+            print(f"  済んだかの見分け: {done.get('hits')}/{done.get('n')}"
+                  f"　終わりどきの基準 {done.get('recommended')}")
+        talk = summary.get(clickbench.TALK_KEY, {})
+        if talk:
+            print(f"  話しかけの振り分け: {talk.get('hits')}/{talk.get('n')}"
+                  f"　迷わずに取り違えた {talk.get('wrong_sure')}・迷った {talk.get('unsure')}")
+        print(f"  → {folder / 'report.html'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="r10", description="画面の文字を読んで業務システムを操作する"
@@ -570,6 +676,35 @@ def build_parser() -> argparse.ArgumentParser:
     studio.add_argument("workspace", nargs="?", default=".",
                         help="programs/ と elements/ を置いた場所")
     studio.set_defaults(func=cmd_studio)
+
+    pet = sub.add_parser("pet", help="画面の隅にペットを出す（話しかけて仕事を頼む）")
+    pet.add_argument("workspace", nargs="?", default=".", help="memory/ を置く場所")
+    pet.set_defaults(func=cmd_pet)
+
+    sleep = sub.add_parser("dream", help="日誌を読み返して記憶（知識の木）を整理する")
+    sleep.add_argument("workspace", nargs="?", default=".", help="memory/ を置いた場所")
+    sleep.add_argument("--seed", action="store_true", help="前の R10 のスキルを記憶に入れてから")
+    sleep.add_argument("--show", action="store_true", help="整理せず、いまの木を見せるだけ")
+    sleep.set_defaults(func=cmd_dream)
+
+    sets = sub.add_parser("loadsets", help="ロードセット（モデルと読み込み方の組）の一覧")
+    sets.add_argument("workspace", nargs="?", default=".", help="loadsets/ を置いた場所")
+    sets.set_defaults(func=cmd_loadsets)
+
+    bench = sub.add_parser("clickbench", help="クリック性能テスト（押す場所を当てる力を測る）")
+    bench.add_argument("action", nargs="?", default="run", choices=("run", "report", "build"))
+    bench.add_argument("--loadset", default="qwen36-35b",
+                       help="測るロードセットの id（all でこの PC の全部）")
+    bench.add_argument("--quick", action="store_true", help="4 問に 1 問だけ（手早く）")
+    bench.add_argument("--set", default="all", choices=("all", "標準", "実画面"),
+                       help="測る画面の組")
+    bench.add_argument("--workspace", default=".", help="loadsets/ を置いた場所")
+    bench.add_argument("--only", choices=("done", "talk"),
+                       help="done: 済んだかの見分けだけ（終わりどきの基準を決める）・"
+                            "talk: 話しかけの振り分けだけ")
+    bench.add_argument("--only-done", action="store_true", help="--only done と同じ")
+    bench.add_argument("--no-open", action="store_true", help="report で表を開かない")
+    bench.set_defaults(func=cmd_clickbench)
 
     return parser
 

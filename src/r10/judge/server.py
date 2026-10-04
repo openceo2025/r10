@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -41,6 +42,9 @@ MODEL_DIRS = (
 # 12GB の VRAM に載り、目と耳の両方を持つものを先に見る。
 PREFERRED = ("gemma-4-e4b", "gemma-4-e2b", "gemma-3n-e4b", "gemma-4-12b", "gemma-3-12b")
 START_TIMEOUT = 180.0
+# 落ちた llama-server を立て直すのは、この時間の中でこの回数まで（落ち続けるなら人に言う）
+REVIVE_LIMIT = 3
+REVIVE_WINDOW = 600.0
 CONTEXT = 8192
 # 分割された gguf（``…-00001-of-00003.gguf``）。モデルとして数えるのは 1 本目だけ。
 _PART = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
@@ -74,6 +78,18 @@ PROFILES = (
             args=("--fit", "on"),
             gpu_layers=False, start_timeout=1800.0, request_timeout=600.0,
             note="12GB の VRAM に載らない MoE。--fit と RAM・SSD で動かす。耳は無い"),
+    # gemma-4-26B-A4B（MoE、Q4_K_M で 16GB）。12GB には載らないので --fit に任せる。
+    # 画像のトークンが既定の ubatch（512）を超えると「non-causal attention requires
+    # n_ubatch >= n_tokens」で落ちる（実測、D-072）。-ub / -b を広げる。耳は無い。
+    Profile("gemma-4-26b",
+            args=("--fit", "on", "-ub", "4096", "-b", "4096"),
+            gpu_layers=False, start_timeout=900.0, request_timeout=300.0,
+            note="12GB の VRAM に載らない MoE。--fit で動かす。耳は無い"),
+    # Qwen3.6-35B-A3B（MoE、Q4_K_M で 21GB）。押す場所を拡大して 88% 当てた（D-072）。
+    Profile("qwen3.6-35b",
+            args=("--fit", "on"),
+            gpu_layers=False, start_timeout=900.0, request_timeout=300.0,
+            note="12GB の VRAM に載らない MoE。--fit で動かす。耳は無い"),
 )
 
 
@@ -228,18 +244,116 @@ def pick_model(settings: Settings) -> Model | None:
 class Server:
     """``llama-server`` を 1 つ抱える。すでに動いていれば何もしない。"""
 
-    def __init__(self, settings: Settings | None = None):
+    def __init__(self, settings: Settings | None = None, *, env: dict[str, str] | None = None,
+                 loadset=None):
         self.settings = settings or Settings.load()
+        self.env = dict(env or {})  # この llama-server にだけ渡す環境変数
+        # ロードセット（r10.loadsets.LoadSet）。あれば、モデルごとの立ち上げ方
+        # （PROFILES）の代わりに、その読み込み方で立ち上げる（D-073）
+        self.loadset = loadset
         self.process: subprocess.Popen | None = None
         self.model: Model | None = None
         self.log_path: Path | None = None
+        # 落ちたときの立て直し（D-075）。on_revive は立て直しを始める前に呼ぶ（ペットが知らせる）
+        self.on_revive = None
+        self._say = lambda _m: None
+        self._reviving = threading.Lock()
+        self._revived: list[float] = []
 
     def profile(self) -> Profile:
+        if self.loadset is not None:
+            ls = self.loadset
+            return Profile("", gpu_layers=not ls.fit, start_timeout=ls.start_timeout,
+                           request_timeout=ls.request_timeout, note=ls.note)
         model = self.model or pick_model(self.settings)
         return profile_for(model.path if model else self.settings.model)
 
+    def command(self, exe: Path, model: Model) -> list[str]:
+        """llama-server を立ち上げる行（実行ファイルから）。"""
+        port = self.settings.url.rsplit(":", 1)[-1].strip("/")
+        command = [str(exe), "-m", str(model.path)]
+        if self.loadset is not None:
+            command += list(self.loadset.server_args())
+        elif profile_for(model.path).gpu_layers:
+            command += ["-ngl", str(self.settings.layers)]
+        command += ["-c", str(self.settings.context), "--port", port, "--host", "127.0.0.1"]
+        if model.mmproj is not None:
+            command += ["--mmproj", str(model.mmproj)]
+        if self.loadset is None:
+            command += list(profile_for(model.path).args)
+            command += [str(item) for item in self.settings.extra]
+        return command
+
+    def record_path(self) -> Path:
+        """いま動いている llama-server を、どう立ち上げたかの控え（ポートごと）。"""
+        folder = Path(os.environ.get("TEMP") or Path.home()) / "r10"
+        return folder / f"llama-server-{self.port()}.json"
+
+    def _same_start(self) -> bool:
+        """動いている llama-server が、このロードセットと同じ立ち上げ方か。
+
+        控えが無い（r10 の外で立ち上げた・前の版の r10 が立ち上げた）なら、
+        違うものとして扱う。同じモデルでも読み込み方が違えば立て直す。
+        """
+        exe, model = find_exe(), pick_model(self.settings)
+        if exe is None or model is None:
+            return False
+        try:
+            recorded = json.loads(self.record_path().read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(recorded, dict) and \
+            recorded.get("command") == self.command(exe, model)[1:]
+
     def client(self) -> Llama:
         return Llama(self.settings.url, model="", timeout=self.profile().request_timeout)
+
+    def _ready(self, client: Llama) -> Llama:
+        """返す判定器に、落ちたら立て直す道を付ける。"""
+        client.revive = self.revive
+        return client
+
+    def revive(self, why: str = "") -> bool:
+        """落ちた llama-server を、同じ立ち上げ方で立て直す。立て直せたら（動いていたら）True。
+
+        2026-10-04、Qwen3.6-35B-A3B（速さ優先）が 6 時間 40 分・約 2300 問のあとに
+        ``CUDA error: an illegal memory access`` で落ちた。r10 は立て直さず、つながらない
+        ことを「質問」として人に見せて止まった。いまは、聞いている最中に接続を切られたら
+        ここで立て直し、同じ問いをもう一度聞く（:meth:`Llama._post`）。何本もの糸が同時に
+        気づいても、立て直すのは 1 回。落ち続けるなら（10 分に 3 回）諦めて人に言う。
+        """
+        with self._reviving:
+            if self.alive():
+                return True  # ほかの糸がもう立て直した
+            if os.environ.get(ENV_OFF) or not self.settings.autostart:
+                return False
+            now = time.monotonic()
+            self._revived = [t for t in self._revived if now - t < REVIVE_WINDOW]
+            say = self._say
+            if len(self._revived) >= REVIVE_LIMIT:
+                say(f"judge  llama-server が {int(REVIVE_WINDOW // 60)} 分に {REVIVE_LIMIT} 回"
+                    "落ちました。もう立て直しません")
+                return False
+            self._revived.append(now)
+            crash = self.tail(4)
+            kept = self._keep_crash_log()
+            reason = (why.splitlines() or [""])[0][:160]
+            say(f"judge  llama-server が落ちていました（{reason}）。同じ立ち上げ方で立て直します"
+                + (f"\n{crash}" if crash else "") + (f"\n落ちたときの記録: {kept}" if kept else ""))
+            if self.on_revive is not None:
+                try:
+                    self.on_revive()
+                except Exception:  # noqa: BLE001 - 知らせられなくても立て直す
+                    pass
+            self.process = None
+            if listener(self.port())[0]:  # 答えないのにポートを握ったまま残っている
+                self.stop_whatever_listens()
+            try:
+                self.ensure(log=say)
+            except JudgeUnavailable as exc:
+                say(f"judge  立て直せませんでした: {str(exc).splitlines()[0]}")
+                return False
+            return True
 
     def alive(self) -> bool:
         usable, _ = self.client().available()
@@ -249,9 +363,17 @@ class Server:
                log=None) -> Llama:
         """動いている判定器を返す。要れば立ち上げて、待つ。"""
         say = log or (lambda _m: None)
+        if log is not None:
+            self._say = log  # 立て直すときにも同じところへ書く
         timeout = timeout if timeout is not None else self.profile().start_timeout
         client = self.client()
         usable, detail = client.available()
+        if usable and self.loadset is not None and not self._same_start():
+            say(f"judge  動いている llama-server は、ロードセット「{self.loadset.name}」と"
+                "立ち上げ方が違います。立て直します")
+            if self.stop_whatever_listens():
+                client = self.client()
+                usable, detail = False, "立て直し中"
         if usable and self._wrong_model(detail):
             # **前に開いたときの llama-server が、別のモデルのまま残っている。**
             # 管理画面を閉じても llama-server は落ちない。そのまま使うと、
@@ -262,7 +384,7 @@ class Server:
                 client = self.client()
                 usable, detail = False, "立て直し中"
         if usable:
-            return client
+            return self._ready(client)
         if os.environ.get(ENV_OFF):
             raise JudgeUnavailable(f"{ENV_OFF} が立っているので判定器は使いません")
         if not self.settings.autostart:
@@ -273,7 +395,7 @@ class Server:
             usable, detail = client.available()
             if usable:
                 say(f"judge  用意できました: {detail}")
-                return client
+                return self._ready(client)
             if self.process is not None and self.process.poll() is not None:
                 raise JudgeUnavailable(explain(self.tail(), self))
             time.sleep(1.0)
@@ -290,28 +412,31 @@ class Server:
             raise JudgeUnavailable(explain("使えるモデルが見つかりません", self))
         self.model = model
 
-        port = self.settings.url.rsplit(":", 1)[-1].strip("/")
-        profile = profile_for(model.path)
-        command = [str(exe), "-m", str(model.path)]
-        if profile.gpu_layers:
-            command += ["-ngl", str(self.settings.layers)]
-        command += ["-c", str(self.settings.context),
-                    "--port", port, "--host", "127.0.0.1"]
-        if model.mmproj is not None:
-            command += ["--mmproj", str(model.mmproj)]
-        command += list(profile.args)
-        command += [str(item) for item in self.settings.extra]
+        profile = self.profile()
+        command = self.command(exe, model)
         if profile.note:
             say(f"judge  {model.name}: {profile.note}")
 
-        folder = Path(os.environ.get("TEMP") or Path.home()) / "r10"
-        folder.mkdir(parents=True, exist_ok=True)
-        self.log_path = folder / "llama-server.log"
+        self.log_path = self.log_file()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:  # 前の記録（落ちたときの様子が残っている）は 1 つ前として取っておく
+            if self.log_path.exists() and self.log_path.stat().st_size:
+                os.replace(self.log_path, self.log_path.with_suffix(".prev.log"))
+        except OSError:
+            pass
         say(f"judge  {model.name} を立ち上げます（{exe}）")
         handle = open(self.log_path, "w", encoding="utf-8", errors="replace")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.process = subprocess.Popen(command, stdout=handle, stderr=handle,
-                                        creationflags=flags)
+                                        creationflags=flags,
+                                        env={**os.environ, **self.env} if self.env else None)
+        try:  # どう立ち上げたかを控える（次に同じ立ち上げ方なら使い回すため）
+            self.record_path().write_text(json.dumps(
+                {"pid": getattr(self.process, "pid", 0), "command": command[1:],
+                 "loadset": getattr(self.loadset, "id", "")}, ensure_ascii=False),
+                encoding="utf-8")
+        except (OSError, TypeError, ValueError):  # 控えは無くても動く
+            pass
 
     def stop(self) -> None:
         if self.process is None:
@@ -369,11 +494,36 @@ class Server:
         usable, detail = self.client().available()
         return detail.split("（")[0].strip() if usable else ""
 
+    def _keep_crash_log(self, keep: int = 5) -> Path | None:
+        """落ちたときの記録を、日時つきで取っておく（立て直すと記録は書き直されるので）。"""
+        log = self.log_path or self.log_file()
+        if not log.exists():
+            return None
+        kept = log.with_name(f"{log.stem}-crash-{time.strftime('%Y%m%d-%H%M%S')}.log")
+        try:
+            kept.write_bytes(log.read_bytes())
+        except OSError:
+            return None
+        for old in sorted(log.parent.glob(f"{log.stem}-crash-*.log"))[:-keep]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return kept
+
+    def log_file(self) -> Path:
+        """llama-server の記録。既定のポート以外（ペットの耳など、2 つ目）は別の記録に書く。"""
+        folder = Path(os.environ.get("TEMP") or Path.home()) / "r10"
+        return folder / ("llama-server.log" if self.settings.url == DEFAULT_URL
+                         else f"llama-server-{self.port()}.log")
+
     def tail(self, lines: int = 12) -> str:
-        if self.log_path is None or not self.log_path.exists():
+        # 自分で立てていなくても（前のペットが立てたものを使い回している）、記録は同じ場所
+        path = self.log_path or self.log_file()
+        if not path.exists():
             return ""
         try:
-            text = self.log_path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
         return "\n".join(text.splitlines()[-lines:])
