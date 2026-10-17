@@ -21,8 +21,9 @@ from typing import Any, Sequence
 
 from r10.judge.backend import Ask, JudgeGone, JudgeUnavailable
 from r10.loop.moves import SCHEMA, Move
+from r10.identity import CHARACTER_NAME
 
-DECIDE = """あなたは R10。この会社のパソコンを、隣にいる人と一緒に操作する AI 社員です。
+DECIDE = f"あなたは R10。名前は{CHARACTER_NAME}です。" + """この会社のパソコンを、隣にいる人と一緒に操作する AI 社員です。
 1 枚目の画像が、いまの画面です。
 
 ［頼まれたこと］
@@ -100,7 +101,7 @@ CLASSIFY = """R10 は、隣にいる人に頼まれて、このパソコンの�
 # 話への返事。振り分けが「話」と言っても、作業の頼みだったと気づいたら work で返させる
 # （D-076。2026-10-04、「コーデックスを前面に出して」に「クリックして前面に出しますね」と
 # 返事だけして、何もしなかった）
-REPLY = """あなたは R10。この会社のパソコンを、隣にいる人と一緒に操作する AI 社員です。
+REPLY = f"あなたは R10。名前は{CHARACTER_NAME}です。" + """この会社のパソコンを、隣にいる人と一緒に操作する AI 社員です。
 人が話しかけてきました。画像はいまの画面です（必要なら参考にする）。
 
 ［覚えていること（この会社の仕事）］
@@ -226,6 +227,8 @@ class Brain:
                 question, [DONE_YES, DONE_NO], images=[screen_png], allow_ask=False,
                 kind="依頼は済んだか")
         except JudgeUnavailable:
+            if not getattr(self.backend, "writes", True):
+                raise
             return False, 0.0
         return decision.choice == DONE_YES, decision.margin
 
@@ -247,6 +250,8 @@ class Brain:
         except JudgeGone:
             raise  # 頭が落ちて立て直せなかった。振り分けに迷ったのではない
         except JudgeUnavailable:
+            if not getattr(self.backend, "writes", True):
+                raise
             return Intent(TASK, 0.0, {})
         by_text = {v: k for k, v in INTENTS.items()}
         scores = {by_text[c]: v for c, v in decision.scores.items() if c in by_text}

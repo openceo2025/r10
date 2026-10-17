@@ -58,10 +58,32 @@ Publisher で最終承認したあとで、R10 に「いま投稿して」と頼
     },
     "youtube": {"supported": false, "status": "manual_required", "reason": "…", "accounts": []},
     "tiktok":  {"supported": false, "status": "manual_required", "reason": "…", "accounts": []},
-    "note":    {"supported": false, "status": "manual_required", "reason": "…", "accounts": []}
+    "note":    {"supported": false, "status": "manual_required",
+                "reason": "note の手順（elements/note/公開する）は、まだ実機で確かめていません（…）。…",
+                "accounts": [{"account_ref": "note-nicchi", "handle": "nicchi", "status": "registered"}]}
   },
   "execution": {"async": true, "runs_when": "R10 の管理画面が開いていて、ほかの実行・依頼・録画が無いとき（画面を占有するので 1 件ずつ）"},
   "states": ["accepted", "validating", "publishing", "succeeded", "failed", "manual_required", "outcome_unknown"]
+}
+```
+
+note は、手順（`elements/note/公開する`）が**「使える」になってから** `supported: true`
+になる。そのときの形（下書きの間は上のとおり `manual_required` と理由だけ）:
+
+```json
+"note": {
+  "supported": true,
+  "operations": ["publish_article"],
+  "required": ["destination.account_ref", "content.title", "content.text",
+               "execution.content_fingerprint", "execution.package_fingerprint",
+               "execution.approved_at"],
+  "text_format": {"format": "markdown", "supports": ["# / ## 大見出し", "### 小見出し", "…"]},
+  "media": {"supported": false, "reason": "画像を上げる手順を画面で確かめるまで受け付けません"},
+  "paid":  {"supported": false, "option": "platform_options.note_price", "reason": "…"},
+  "tags":  {"supported": false},
+  "result": {"public_url": "https://note.com/{note ID}/n/{記事の鍵}", "provider_post_id": "記事の鍵"},
+  "accounts": [{"account_ref": "note-nicchi", "handle": "nicchi", "status": "registered"}],
+  "auth": {"method": "chrome_profile", "note": "…"}
 }
 ```
 
@@ -73,8 +95,8 @@ Publisher で最終承認したあとで、R10 に「いま投稿して」と頼
 |---|---|
 | **202** `accepted` | 受け付けた。R10 が空いたら走らせる |
 | **200** （記録そのもの） | 同じ `request_id` の再送で中身も同じ。**もう一度は走らせない** |
-| **200** `manual_required` | 形は正しいが、R10 にそのサービスの手順が無い（YouTube / TikTok / note） |
-| **400** | 形の誤り（`invalid_json` `unsupported_protocol_version` `invalid_request_id` `missing_*` `invalid_*` `unsupported_mode` `unsupported_platform` `missing_text`） |
+| **200** `manual_required` | 形は正しいが、R10 にそのサービスの手順が無い（YouTube / TikTok）か、手順が「下書き」（note。2026-10-17 に実機で公開まで通して「使える」にした。下書きに戻せばまたこうなる） |
+| **400** | 形の誤り（`invalid_json` `unsupported_protocol_version` `invalid_request_id` `missing_*` `invalid_*` `unsupported_mode` `unsupported_platform` `missing_text` `missing_title` `invalid_note_price`） |
 | **409** `request_id_conflict` | 同じ `request_id` で中身の違う依頼が届いた |
 | **413 / 415** | 大きすぎる（256KB まで）／ JSON でない |
 | **422** | 実行前に断った（下表）。**投稿は何もしていない** |
@@ -91,7 +113,40 @@ Publisher で最終承認したあとで、R10 に「いま投稿して」と頼
 | `approval_unverifiable` | `approval_proof.scheme` が `none` 以外（合意した検証方式が無い） |
 | `media_unsupported` | X でメディアが付いている。**本文だけを勝手に投稿しない** |
 | `text_too_long` | X の重み付き文字数が 280 を超える（`platform_options.x_long_post: true` で外せる） |
-| `unsupported_field` | X に `title` / `description` が付いている |
+| `unsupported_field` | X に `title` / `description` が付いている。note に `tags`（空でない）・`description`・Markdown 以外の `format`・知らない `platform_options.note_*` が付いている |
+| `paid_unsupported` | note で `platform_options.note_price` が 1 以上（有料はまだ扱わない。**無料で出すこともしない**） |
+| `title_unverifiable` | note の題名に、画面の文字で確かめられる字が無い（絵文字・URL だけ）。公開のあと記事のページで題名を見て確かめるため |
+
+note でメディアが付いている・本文に画像（`![…](…)`）があるときも `media_unsupported`。
+
+#### note の依頼
+
+X と同じ形で、`content` に題名と本文（Markdown）を入れる。指紋の取り方も同じ（§4）。
+
+```json
+{
+  "protocol_version": "1",
+  "request_id": "note-0001",
+  "destination": {"platform": "note", "account_ref": "note-nicchi", "expected_handle": "nicchi"},
+  "execution": {"mode": "execute_now", "approved_at": "2026-10-17T03:20:00Z",
+                "scheduled_for": null, "package_fingerprint": "…",
+                "content_fingerprint": "sha256:…"},
+  "content": {"locale": "ja", "title": "記事の題名", "text": "## 見出し\n\n本文…",
+              "format": "markdown", "tags": [], "visibility": "public",
+              "platform_options": {"note_price": 0}},
+  "media": [],
+  "approval_proof": {"scheme": "none"}
+}
+```
+
+| 項目 | |
+|---|---|
+| `content.title` | 要る。そのまま題名欄に貼る |
+| `content.text` | 要る。Markdown の小さな部分集合（[NOTE_PUBLISHING.md](NOTE_PUBLISHING.md)）。書式付きで貼る |
+| `content.format` | 省くか `markdown` |
+| `platform_options.note_price` | 省くか 0（無料）。1 以上は `paid_unsupported` |
+| `content.tags` / `media` | 空。付いていれば断る |
+| `expected_handle` | note ID（`https://note.com/{note ID}`） |
 
 ### `GET /api/v1/publisher/publications/{request_id}`
 
@@ -111,6 +166,22 @@ Publisher で最終承認したあとで、R10 に「いま投稿して」と頼
 }
 ```
 
+note が公開できたとき（X ではいまも null）:
+
+```json
+{
+  "request_id": "note-0001",
+  "status": "succeeded",
+  "destination": {"platform": "note", "account_ref": "note-nicchi", "verified_handle": "nicchi"},
+  "provider_post_id": "n1a2b3c4d5e6f",
+  "public_url": "https://note.com/nicchi/n/n1a2b3c4d5e6f",
+  "…": "…"
+}
+```
+
+Publisher は、この `public_url` を本文に入れた X の依頼を**新しい request_id で**
+送る（告知）。R10 は二つを結び付けない。
+
 ---
 
 ## 3. 状態
@@ -120,14 +191,15 @@ Publisher で最終承認したあとで、R10 に「いま投稿して」と頼
 | `accepted` | 受け付けた。まだ走らせていない |
 | `validating` | 走らせる直前にもう一度確かめている（アカウントの登録・手順の有無） |
 | `publishing` | 画面を操作している |
-| `succeeded` | **投稿が載ったのを R10 が見た**（投稿欄が閉じ、そのアカウントのページに @ID・時刻「いま」・本文の書き出しのそろった投稿があった）。それ以外で成功とは言わない |
+| `succeeded` | **投稿が載ったのを R10 が見た**。X: 投稿欄が閉じ、そのアカウントのページに @ID・時刻「いま」・本文の書き出しのそろった投稿があった。note: アドレス欄の URL が登録した ID の下の記事（`https://note.com/{ID}/n/{鍵}`）になり、そのページに題名の書き出しが出た（その URL を `public_url` で返す）。それ以外で成功とは言わない |
 | `failed` | **何も送っていない**。`error.retryable` が true なら、同じ内容を**新しい request_id** で頼み直してよい |
 | `manual_required` | R10 では実行しない。人が投稿する |
 | `outcome_unknown` | 送ったかもしれない。**自動で投稿し直さない**。人が X の画面で確かめる |
 
 `outcome_unknown` になるのは:
 
-* 取り返しのつかない一手（X では Ctrl+Enter）**のあと**で止まった（投稿欄が閉じない、自分のページで今回の投稿を確かめられない、など）
+* 取り返しのつかない一手（X では Ctrl+Enter、note では「投稿する」）**のあと**で止まった（投稿欄が閉じない、自分のページで今回の投稿を確かめられない、記事の URL・題名を確かめられない、など）
+* note で、手順は最後まで通ったのに、返ってきた URL が登録した ID の下の記事の形でなかった（`published_url_unverified`）
 * 実行中に人が止めた
 * 実行中に R10 が落ちた（次に管理画面を開いたとき、`publishing` のままの依頼をこれにする）
 
@@ -198,6 +270,25 @@ X の手順が確かめること（`elements/x/投稿する`、[X_POSTING.md](X_
    見逃すので使わない）。見つからなければ `outcome_unknown`
 5. 開いたタブだけを閉じる
 
+note は `programs/note/公開する` を、`アカウント = account_ref`、`題名 = content.title`、
+`本文 = content.text`（Markdown）で走らせる。**手順が「使える」でなければ走らせない**
+（受け付けの時点で `manual_required`。走らせる直前にももう一度見る）。手順が確かめる
+こと（`elements/note/公開する`、[NOTE_PUBLISHING.md](NOTE_PUBLISHING.md)）:
+
+1. 登録したプロファイルの Chrome に新しいタブで**設定のページ**を開き、出ている
+   note ID が登録どおりか（違えば `account_not_verified`）
+2. 同じタブで新しい記事を開き、題名を貼って**欄の中身が題名と完全一致**か
+3. 本文を書式付きで貼り、**欄の中身が本文と 1 文字も違わないか**（空行・行頭の
+   箇条書きの印だけそろえて比べる。違えば `content_not_verified`）
+4. 下書き保存 → 公開に進む → 「投稿する」
+5. 公開の知らせの窓（「記事をシェアしてみましょう」）を待つ。note は投稿しても公開設定の
+   画面（`editor.note.com/notes/{鍵}/publish/`）に残るので、そのアドレスの鍵から
+   `https://note.com/{ID}/n/{鍵}` を作って開き、題名が出ていて、まだその URL に
+   いれば `succeeded`（URL を返す）。確かめられなければ `outcome_unknown`
+6. 開いたタブだけを閉じる
+
+本文は X と同じく伏せる。note では、貼って照合する形（書式を落とした文字）も伏せる。
+
 ---
 
 ## 7. 依頼元の契約との違い（Publisher 側で直してほしいところ）
@@ -207,8 +298,8 @@ X の手順が確かめること（`elements/x/投稿する`、[X_POSTING.md](X_
 | 5. 認証されたリクエストだけを受理 | **認証なし**。127.0.0.1 限定＋ブラウザからの要求を断る | 利用者の判断（同じ PC で動くので簡単に） |
 | 6. 承認を検証できなければ投稿しない | `approval_proof` は `scheme: "none"` か省略だけ。承認の確かめは **content_fingerprint の再計算・approved_at・package_fingerprint の有無** | 署名方式を合意していない。確かめられない証明を確かめたことにはしない |
 | 10. 公式 API の無いサービスは UI 操作で投稿しない | **R10 の画面操作を正式な連携とする**（下の文案） | 利用者の判断。R10 はそのための道具 |
-| メディアはアセットアップロードで事前転送 | **未実装**。X でメディアが付いていれば断る | 添付の手順を確かめるまで入れない |
-| `provider_post_id` / `public_url` | **いまは null** | 画面から確実に取れる方法をまだ確かめていない |
+| メディアはアセットアップロードで事前転送 | **未実装**。X・note でメディアが付いていれば断る | 添付の手順を確かめるまで入れない |
+| `provider_post_id` / `public_url` | **X はいまは null**。note は記事の鍵と URL を返す | X は画面から確実に取れる方法をまだ確かめていない。note は記事の URL を読んで、そのページを見て確かめる |
 
 ### ルール 10 の差し替え文案
 
@@ -230,7 +321,7 @@ X の手順が確かめること（`elements/x/投稿する`、[X_POSTING.md](X_
 ## 8. 試し方
 
 ```bash
-python -m pytest tests/test_publisher.py -q       # 実サービスには通信しない
+python -m pytest tests/test_publisher.py tests/test_note_publishing.py -q   # 実サービスには通信しない
 python -m r10.cli publisher status                # 最近の依頼
 python -m r10.cli publisher fingerprint 依頼.json   # 指紋の確かめ
 python -m r10.cli accounts                        # 登録してあるアカウント

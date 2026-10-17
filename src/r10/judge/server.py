@@ -38,6 +38,7 @@ MODEL_DIRS = (
     Path.home() / ".cache" / "lm-studio" / "models",
     Path.home() / ".lmstudio" / "models",
     Path(r"C:\tools\models"),
+    Path(r"C:\models\Jev-Omni-GGUF"),
 )
 # 12GB の VRAM に載り、目と耳の両方を持つものを先に見る。
 PREFERRED = ("gemma-4-e4b", "gemma-4-e2b", "gemma-3n-e4b", "gemma-4-12b", "gemma-3-12b")
@@ -306,6 +307,8 @@ class Server:
             recorded.get("command") == self.command(exe, model)[1:]
 
     def client(self) -> Llama:
+        if self.loadset is not None:
+            return self.loadset.client(self.settings.url, self.settings.model)
         return Llama(self.settings.url, model="", timeout=self.profile().request_timeout)
 
     def _ready(self, client: Llama) -> Llama:

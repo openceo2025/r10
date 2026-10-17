@@ -168,6 +168,39 @@ class Hands:
         time.sleep(0.05)
         _gui().hotkey("ctrl", "v")
 
+    def paste_html(self, fragment: str, text: str) -> None:
+        """書式付きで貼る。クリップボードに HTML と、その文字だけの形を両方入れる。
+
+        note の本文欄のような書式付きの欄は HTML を受け取り、見出しや箇条書きを
+        そのまま残す。書式を受け取らない欄には文字だけの形が貼られる（D-083）。
+        """
+        self._record("paste_html", text)
+        if self.dry:
+            return
+        _gui()  # テスト中ならここで止まる（クリップボードにも触らない）
+        from r10.article import cf_html
+
+        import win32clipboard
+
+        data = cf_html(fragment)
+        for attempt in range(10):  # 別のアプリが開いていると、少し待てば空く
+            try:
+                win32clipboard.OpenClipboard()
+                break
+            except Exception:  # noqa: BLE001 - pywintypes.error
+                if attempt == 9:
+                    raise InputError("クリップボードを開けませんでした") from None
+                time.sleep(0.05)
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(
+                win32clipboard.RegisterClipboardFormat("HTML Format"), data)
+            win32clipboard.SetClipboardData(win32clipboard.CF_UNICODETEXT, text)
+        finally:
+            win32clipboard.CloseClipboard()
+        time.sleep(0.05)
+        _gui().hotkey("ctrl", "v")
+
     def copy_all(self, *, after: str = "end") -> str:
         """いま入力の入っている欄の中身を**全部**コピーして返す（ctrl+a → ctrl+c）。
 

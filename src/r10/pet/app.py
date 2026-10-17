@@ -50,6 +50,7 @@ from r10.loop.agent import (ACT, ASKING, DOUBLE_CLICK, HAPPY, IDLE, OOPS, RIGHT_
                             Agent, Frame, Pointed)
 from r10.loop.brain import UNSURE  # 話しかけの振り分けに迷ったら人に選んでもらう差
 from r10.loop.memory import Memory
+from r10.identity import CHARACTER_NAME
 from r10.loop.pointer import Spot
 from r10.pet import sprite, win32
 
@@ -146,7 +147,7 @@ class Pet:
         self.prefs = Prefs.load()
         self.root = tk.Tk()
         self.root.withdraw()
-        self.root.title("R10")
+        self.root.title(f"{CHARACTER_NAME}（R10）")
         self.inbox: queue.Queue[Callable[[], None]] = queue.Queue()
         self.mood, self.tick = "load", 0
         self.text = ""
@@ -268,8 +269,23 @@ class Pet:
         if threading.current_thread() is threading.main_thread():
             return call()
         wait = _Wait()
-        self.post(lambda: wait.give(call()))
-        return wait.take(timeout)
+        cancelled = threading.Event()
+        def deliver():
+            if cancelled.is_set():
+                return
+            try:
+                wait.give((True, call()))
+            except Exception as exc:  # UIの失敗をループへ返し、入力へ進ませない
+                wait.give((False, exc))
+        self.post(deliver)
+        # 2026-10-06、「やって」後の入力前処理が失敗しても、Noneで続けない（D-081）。
+        if not wait.event.wait(timeout):
+            cancelled.set()
+            raise TimeoutError("ペットの画面処理が終わらず、操作を止めました")
+        ok, value = wait.value
+        if not ok:
+            raise value
+        return value
 
     def _show(self, window: tk.Toplevel) -> None:
         # 隠しているあいだは出さない（出すつもりは覚えておき、表示するときに出す）。
@@ -337,7 +353,7 @@ class Pet:
             self._hide(self.bubble)
             self._layout()
             return
-        head = f"R10・{self.model}" if self.model else "R10"
+        head = f"{CHARACTER_NAME}・{self.model}" if self.model else CHARACTER_NAME
         if self.paused:
             head += "　⏸ 一時停止中"
         elif self.teaching is not None:
@@ -862,7 +878,7 @@ class Pet:
         elif kind == B.NOTE:
             self.memory.write("note", text=text)
             self.say(HAPPY, "メモしました。あとで記憶を整理するときに読みます")
-            self.add_talk("R10", "メモしました")
+            self.add_talk(CHARACTER_NAME, "メモしました")
         elif kind == B.TEACH_START:
             self.begin_teaching()
         elif kind == B.TEACH_END:
@@ -894,7 +910,7 @@ class Pet:
                     self.memory.write("chat", text=text, answer="", rerouted=True)
                     self._dispatch(TASK, text)
                     return
-                self.add_talk("R10", answer)
+                self.add_talk(CHARACTER_NAME, answer)
                 self.memory.write("chat", text=text, answer=answer)
                 self.say(IDLE, answer)
 
@@ -912,7 +928,7 @@ class Pet:
         self.memory.write("teach_start")
         self.say(HAPPY, "教える時間です。やってほしいことを一つずつ言ってください。"
                  "一手ずつ確かめながら進めます。終わったら「覚えて」と言ってください")
-        self.add_talk("R10", "教える時間を始めました")
+        self.add_talk(CHARACTER_NAME, "教える時間を始めました")
 
     def finish_teaching(self) -> None:
         if self.teaching is None:
@@ -937,7 +953,7 @@ class Pet:
             self.memory.write("procedure", name=name, steps=steps)
             self._end_teaching(silent=True)
             self.say(HAPPY, f"「{name}」として覚えました（{count} 手）。次からは名前で頼めます")
-            self.add_talk("R10", f"「{name}」として覚えました")
+            self.add_talk(CHARACTER_NAME, f"「{name}」として覚えました")
 
         self.ask_text(f"教わった {len(steps)} 手に名前を付けてください（例: {first}）", named)
 
@@ -1077,6 +1093,7 @@ class Pet:
         return measured if measured is not None else self.loadset.finished_margin
 
     def _errand_over(self, done, request: str = "") -> None:
+        Pet._restore_input(self)
         self.busy = False
         self.paused = False
         self.waiting = None
@@ -1086,12 +1103,14 @@ class Pet:
         if done is not None:
             mood = {"done": HAPPY, "stopped": IDLE}.get(done.status, OOPS)
             self.say(mood, done.report)
-            self.add_talk("R10", done.report)
-            self.last_request, self.last_history = request, list(done.history)
+            self.add_talk(CHARACTER_NAME, done.report)
+            # 2026-10-06、仕事中に対象を訂正しても「続き」で最初の対象へ戻る道を直す（D-079）。
+            self.last_request = getattr(done, "request", "") or request
+            self.last_history = list(done.history)
             if self.teaching is not None:
                 did = [line for line in done.history if line[:1].isdigit() or
                        line.startswith("人が教えた場所")]
-                self.teaching["errands"].append((request, did))
+                self.teaching["errands"].append((self.last_request, did))
                 self.say(mood, done.report + "\n（教わっています。次を言うか、終わったら「覚えて」）")
         self.root.after(12_000, lambda: (not self.busy and self.waiting is None
                                          and self.mood in (HAPPY, IDLE, OOPS)
@@ -1099,6 +1118,7 @@ class Pet:
 
     def halt(self) -> None:
         self.stop.set()
+        Pet._restore_input(self)
         self.paused = False
         wait, self.waiting = self.waiting, None
         if wait is not None:
@@ -1147,6 +1167,7 @@ class Pet:
 
     def show_look(self, frame, area, note: str) -> None:
         """見ているもの: 吹き出しに画面の縮小（注目範囲を赤枠）、画面に青い破線の枠。"""
+        self._restore_input()
         self.stage.area(area, note if area else "")
         if area is None:
             self.stage.clear("plan")  # 新しい画面を見始めたら、前の一手の印は消す
@@ -1184,6 +1205,29 @@ class Pet:
                 self._layout()
                 return
 
+    def _prepare_input(self, plan) -> None:
+        """承認した後だけ、R10の表示を入力先から外す（Tkの糸）。"""
+        self._restore_input()
+        self.stage.hide_for_input()
+        self._input_heard = bool(self.shown.get(self.heard))
+        self._input_steplog = self.steplog.visible
+        self._hide(self.bubble)
+        self._hide(self.heard)
+        if self._input_steplog:
+            self.steplog.hide()
+        self._give_back_focus()
+        self.root.update_idletasks()
+        self._log(f"一手{plan.step}: 入力前に予告と吹き出しを退避しました ({plan.do})")
+
+    def _restore_input(self) -> None:
+        """記録・見直し・終了のどの道でも、一時退避した表示を戻す。"""
+        # 2026-10-06、承認後の訂正では入力も記録も行わないため、記録だけで戻さない。
+        if self.__dict__.pop("_input_steplog", False):
+            if not self.hidden and self.prefs.steplog:
+                self.steplog.show()
+        if self.__dict__.pop("_input_heard", False):
+            self._show(self.heard)
+
     # ------------------------------------------------------------------
     # 頭（ロードセット: どのモデルを、どう読み込んで、どう使うか。D-073）
     # ------------------------------------------------------------------
@@ -1191,7 +1235,7 @@ class Pet:
     def loadsets(self) -> list:
         from r10 import loadsets as L
 
-        return L.load_all(self.workspace)
+        return [ls for ls in L.load_all(self.workspace) if ls.pet_compatible and ls.backend == "llama"]
 
     def models(self) -> list:
         """この PC にあるモデル（献立を開くたびに探さないよう、覚えておく）。"""
@@ -1436,12 +1480,33 @@ class Pet:
         wrap = (lambda fn: (lambda: self.post(fn))) if tray else (lambda fn: fn)
         ready = self.brain is not None and not self.busy and not self.benching
         heads = []
+        groups = {}
+        available_groups = set()
+        models = self.models()
         for ls in self.loadsets():
-            usable = ls.resolve(self.models()) is not None
-            label = ls.name + ("" if usable else "（この PC にモデルがありません）")
-            heads.append(MenuItem(label, wrap(lambda x=ls: self.switch_loadset(x)),
-                                  checked=self.loadset is not None and ls.id == self.loadset.id,
-                                  enabled=usable and not self.busy and not self.benching))
+            usable = ls.resolve(models) is not None
+            group_name = ls.menu_group
+            label = (ls.preset if group_name and ls.builtin else ls.name) + \
+                ("" if usable else "（この PC にモデルがありません）")
+            item = MenuItem(label, wrap(lambda x=ls: self.switch_loadset(x)),
+                            checked=self.loadset is not None and ls.id == self.loadset.id,
+                            enabled=usable and not self.busy and not self.benching)
+            if not group_name:
+                heads.append(item)
+                continue
+            # 2026-10-06、量子化と運用設定を取り違えないよう、ペットと通知領域で同じ入れ子にする。
+            if group_name not in groups:
+                groups[group_name] = MenuItem(group_name, children=[], enabled=False)
+                heads.append(groups[group_name])
+            group = groups[group_name]
+            if usable:
+                available_groups.add(group_name)
+            group.children.append(item)
+            group.checked = group.checked or item.checked
+            group.enabled = group.enabled or item.enabled
+        for name, group in groups.items():
+            if name not in available_groups:
+                group.label += "（この PC にモデルがありません）"
         heads += [SEPARATOR, MenuItem("ロードセットのフォルダを開く（自分の組を足す）",
                                       wrap(self.open_loadsets))]
 
@@ -1507,7 +1572,7 @@ class Pet:
                       MenuItem("覚えていることを見る", self.show_memory),
                       MenuItem("夢を見る（記憶を整理する）", self.dream_now),
                       MenuItem("前の R10 のスキルを記憶に入れる", self.seed), SEPARATOR,
-                      MenuItem("隠す（通知領域の R10 のアイコンから戻せます）", self.hide_pet)]
+                      MenuItem(f"隠す（通知領域の{CHARACTER_NAME}のアイコンから戻せます）", self.hide_pet)]
         items += [SEPARATOR, MenuItem("終わる", wrap(self.quit))]
         return items
 
@@ -1525,7 +1590,9 @@ class Pet:
             if not item.label:
                 menu.add_separator()
             elif item.children:
-                menu.add_cascade(label=item.label, menu=self._tk_menu(item.children, menu))
+                menu.add_cascade(label=("● " if item.checked else "") + item.label,
+                                 menu=self._tk_menu(item.children, menu),
+                                 state="normal" if item.enabled else "disabled")
             else:
                 menu.add_command(label=("● " if item.checked else "　 ") + item.label,
                                  command=item.action,
@@ -1540,7 +1607,7 @@ class Pet:
     def show_memory(self) -> None:
         tree = self.memory.tree()
         win = tk.Toplevel(self.root)
-        win.title("R10 が覚えていること（読むだけ）")
+        win.title(f"{CHARACTER_NAME}が覚えていること（読むだけ）")
         win.geometry("640x560")
         win.attributes("-topmost", True)
         head = tk.Frame(win)
@@ -1641,8 +1708,10 @@ class Bridge:
 
     def show(self, mood: str, text: str = "") -> None:
         pet = self.pet
-        pet.post(lambda: pet.say(mood, text, buttons=pet.running_buttons()
-                                 if mood in (THINK, ACT) else ()))
+        def show_():
+            pet._restore_input()
+            pet.say(mood, text, buttons=pet.running_buttons() if mood in (THINK, ACT) else ())
+        pet.post(show_)
 
     def ask(self, question: str, *, can_point: bool = False) -> str | None:
         """問いの吹き出し。打つ・クリックで指す・声（キャラクターをクリック）で答えられる。"""
@@ -1650,6 +1719,7 @@ class Bridge:
         wait = _Wait()
 
         def open_():
+            pet._restore_input()
             pet.show_pet()  # 隠していても、聞くときは出てくる
             pet.waiting = wait
             pet.say(ASKING, question, entry=True, note=VOICE_ANSWER,
@@ -1668,6 +1738,7 @@ class Bridge:
         wait = _Wait()
 
         def open_():
+            pet._restore_input()
             pet.show_pet()
             pet.waiting = None
             if spot is not None:
@@ -1699,14 +1770,21 @@ class Bridge:
         wait = _Wait()
 
         def open_():
+            if pet.stop.is_set():
+                wait.give(HALT)
+                return
+            pet._restore_input()
             pet.verdict, pet.announcing = wait, plan
-            if plan.point is not None:
-                pet._keep_clear(plan.point)
             pet.stage.clear("area")  # 探し終えた。見ていた枠より、これからやる一手を目立たせる
             pet.stage.plan(plan)
             pet.show_plan()
+            # 2026-10-06、承認ボタンを足す前の小さな吹き出しだけを避けていた（D-081）。
+            # 最終的な表示位置で、押す場所が隠れていないか確かめる。
+            pet.root.update_idletasks()
+            if plan.point is not None:
+                pet._keep_clear(plan.point)
 
-        pet.post(open_)
+        pet.call(open_)
         preview = max(0.0, float(pet.prefs.preview))
         deadline = time.monotonic() + preview
         stepwise = pet.step_mode
@@ -1723,16 +1801,34 @@ class Bridge:
                 wait.give(GO)
                 break
             wait.event.wait(0.05)
-        pet.verdict = pet.announcing = None
         verdict = wait.value or HALT
-        if verdict != GO:
-            pet.post(lambda: pet.stage.clear("plan"))
+        while verdict == GO and (pet.paused or pet.picking) and not pet.stop.is_set():
+            time.sleep(0.05)
+        if pet.stop.is_set():
+            verdict = HALT
+        def close_():
+            pet.verdict = pet.announcing = None
+            pet._log(f"一手{plan.step}: 予告への返答 {verdict} ({plan.do})")
+            if verdict == GO and not pet.stop.is_set() and plan.do != "wait":
+                # 2026-10-06、クリック時にも表示板を残していた。透過の成否に頼らず
+                # Tkの糸で退避を終えてから、承認を入力の糸へ返す（D-081）。
+                pet._prepare_input(plan)
+            elif verdict != GO or pet.stop.is_set():
+                pet.stage.clear("plan")
+        pet.call(close_)
         time.sleep(0.05)
-        return verdict
+        return HALT if pet.stop.is_set() else verdict
 
     def record(self, step) -> None:
         pet = self.pet
-        pet.post(lambda: (pet.steplog.put(step), pet._layout()))
+        def record_():
+            pet.steplog.put(step)
+            pet._restore_input()
+            pet._layout()
+            # 2026-10-06、入力されたかと次の判断待ちを記録で区別できるようにする。
+            # 同じ行の結果更新でも呼ばれるので、予告の吹き出しは書き換えない。
+            pet._log(f"記録{step.n}: {step.do} {step.point} 結果={step.outcome or '未確認'}")
+        pet.post(record_)
 
     def hold(self) -> bool:
         """一時停止のあいだ待つ。止められたら False。"""
@@ -1765,9 +1861,9 @@ def main(argv: list[str] | None = None) -> int:
         from r10.pet.tray import recall_running
 
         if recall_running():
-            print("R10 のペットはもう動いています。右下に呼び戻しました。")
+            print(f"{CHARACTER_NAME}はもう動いています。右下に呼び戻しました。")
         else:
-            print("R10 のペットはもう動いています。")
+            print(f"{CHARACTER_NAME}はもう動いています。")
         return 1
     ensure_dpi_aware()
     Pet(workspace).run()

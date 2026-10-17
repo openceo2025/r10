@@ -441,6 +441,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("静的チェックのみ実行しました。")
         return 0
 
+    if not args.ocr:
+        # スキルの options.ocr に従う（Publisher や管理画面から走らせたときと同じ目）
+        args.ocr = scenario.options.get("ocr")
     eyes = _build_eyes(args)
     hands = Hands(dry=args.dry)
     runner = Runner(
@@ -538,7 +541,7 @@ def cmd_loadsets(args: argparse.Namespace) -> int:
         mark = "○" if model else "×"
         print(f"{mark} {ls.id:<22} {ls.name}")
         print(f"    {ls.describe()}")
-        print(f"    モデル: {model.path.name if model else f'（{ls.model} が見つかりません）'}")
+        print(f"    モデル: {model.path.name if model else f'（{ls.model_label} が見つかりません）'}")
         if ls.note:
             print(f"    {ls.note}")
     return 0
@@ -568,12 +571,13 @@ def cmd_clickbench(args: argparse.Namespace) -> int:
         chosen = [ls for ls in chosen if ls.resolve()]
     only = "done" if args.only_done else (args.only or "")
     for ls in chosen:
-        total = clickbench.count(args.quick, only)
+        total = clickbench.count(args.quick, only, writes=ls.backend == "llama")
         if not total:
             print("✗ 問題がありません（済んだかの見分けは python -m r10.cli clickbench build の"
                   "あとで測れます）")
             return 2
-        part = {"done": "・済んだかの見分けだけ", "talk": "・話しかけの振り分けだけ"}.get(only, "")
+        part = {"done": "・済んだかの見分けだけ", "talk": "・話しかけの振り分けだけ",
+                "point": "・指す力だけ"}.get(only, "")
         print(f"── {ls.name}（{total} 問{'・手早く' if args.quick else ''}{part}）")
 
         def progress(n, all_, record):
@@ -601,6 +605,30 @@ def cmd_clickbench(args: argparse.Namespace) -> int:
                   f"　迷わずに取り違えた {talk.get('wrong_sure')}・迷った {talk.get('unsure')}")
         print(f"  → {folder / 'report.html'}")
     return 0
+
+
+def cmd_loopbench(args: argparse.Namespace) -> int:
+    """2026-10-06、一手の採点では分からない完遂と誤完了を別に測る（D-078）。"""
+    from pathlib import Path
+    from r10.judge.backend import JudgeUnavailable
+    from r10.loopbench import measure, teach, write_compare, write_report
+
+    try:
+        if args.action == "report":
+            if not args.output:
+                raise ValueError("report には --output で測定フォルダを指定してください")
+            folder = Path(args.output)
+            print(write_report(folder) if (folder / "run.json").is_file() else write_compare(folder))
+            return 0
+        if args.action == "teach":
+            if not args.output or args.case == "all":
+                raise ValueError("teach は --case と新しい --output を指定してください")
+            print(teach(args.case, args.output, args.teach_target))
+            return 0
+        return measure(args)
+    except (ValueError, OSError, JudgeUnavailable) as exc:
+        print(f"連続作業の測定を止めました: {exc}", file=sys.stderr)
+        return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -699,12 +727,28 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--set", default="all", choices=("all", "標準", "実画面"),
                        help="測る画面の組")
     bench.add_argument("--workspace", default=".", help="loadsets/ を置いた場所")
-    bench.add_argument("--only", choices=("done", "talk"),
+    bench.add_argument("--only", choices=("done", "talk", "point"),
                        help="done: 済んだかの見分けだけ（終わりどきの基準を決める）・"
-                            "talk: 話しかけの振り分けだけ")
+                            "talk: 話しかけの振り分けだけ・point: 指す力だけ")
     bench.add_argument("--only-done", action="store_true", help="--only done と同じ")
     bench.add_argument("--no-open", action="store_true", help="report で表を開かない")
     bench.set_defaults(func=cmd_clickbench)
+
+    loop = sub.add_parser("loopbench", help="連続作業の達成・誤完了・相談を測る")
+    loop.add_argument("action", nargs="?", default="run", choices=("run", "report", "teach"))
+    loop.add_argument("--loadset", default="qwen36-35b-fast")
+    loop.add_argument("--workspace", default=".")
+    loop.add_argument("--url", default="http://127.0.0.1:8098", help="専用の未使用ポート")
+    loop.add_argument("--case", default="all", choices=("all", "row", "search", "draft"))
+    loop.add_argument("--repeats", type=int, default=3)
+    loop.add_argument("--label", default="baseline")
+    loop.add_argument("--output", help="新しく作る測定フォルダ（reportでは既存フォルダ）")
+    loop.add_argument("--variant", action="store_true", help="行順・配置を変えた確認用ケース")
+    loop.add_argument("--desktop", action="store_true", help="試験用窓に本物の入力を送りmssで撮る")
+    loop.add_argument("--memory-seed", help="読み取りだけで複製する試験用の記憶")
+    loop.add_argument("--teach-target", default="", help="模擬教示する場所の名前（teachだけ）")
+    loop.add_argument("--resume", action="store_true", help="同じ条件の未実行試行だけを再開する")
+    loop.set_defaults(func=cmd_loopbench)
 
     return parser
 

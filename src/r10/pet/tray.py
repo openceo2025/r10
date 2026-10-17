@@ -24,9 +24,10 @@ from pathlib import Path
 from typing import Callable
 
 from r10.pet import sprite
+from r10.identity import CHARACTER_NAME
 
 CLASS = "R10PetTray"
-TIP = "R10（ペット）"
+TIP = f"{CHARACTER_NAME}（R10）"
 
 
 @dataclass

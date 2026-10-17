@@ -19,6 +19,7 @@ import tkinter as tk
 from typing import Callable
 
 from r10.pet import win32
+from r10.identity import CHARACTER_NAME
 
 ROWS = 6  # 見せる行の数（新しいもの）
 PAPER = "#ffffff"
@@ -109,7 +110,7 @@ class StepLog:
             tk.Label(row, image=picture, bg=PAPER, bd=1, relief="solid").pack(side="left")
         text = tk.Frame(row, bg=PAPER)
         text.pack(side="left", fill="x", expand=True, padx=(8, 0))
-        who = "人が教えた" if step.by == "人" else "R10"
+        who = "人が教えた" if step.by == "人" else CHARACTER_NAME
         tk.Label(text, text=f"{step.n}. {step.line}", bg=PAPER, fg=INK, font=FONT_BOLD,
                  wraplength=270, justify="left").pack(anchor="w")
         outcome = step.outcome or "（結果はまだ）"

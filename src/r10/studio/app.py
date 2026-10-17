@@ -1800,7 +1800,7 @@ class Studio(tk.Tk):
                 "code": "no_procedure", "retryable": False,
                 "message": "投稿する手順（プログラム）が読めませんでした"})
             return False
-        from r10.publisher.executor import inputs_for
+        from r10.publisher.executor import inputs_for, secrets_of
 
         inputs = inputs_for(record)
         self._publication = (record, procedure)
@@ -1808,7 +1808,7 @@ class Studio(tk.Tk):
                               f"（{record.platform}・{record.account_ref}・"
                               f"本文 {record.text_length} 文字）")
         self.start_job(program.address, lambda session: session.run(program, inputs),
-                       assume_yes=True, redact=(record.text,))
+                       assume_yes=True, redact=secrets_of(record))
         return True
 
     def start_scan(self, folder: Path) -> None:

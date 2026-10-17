@@ -1,0 +1,142 @@
+# note に記事を公開する。docs/NOTE_PUBLISHING.md の設計どおり（D-083）。
+#
+# 想定したこと（ここで分けて、ここで確かめる）:
+#   ・アカウントごとに別の Chrome プロファイルでログインしている
+#     → 題名では窓を探さない。登録簿のプロファイルに新しいタブを開き、
+#       そのとき題名が変わった窓だけを掴む（browser:）。X と同じ
+#   ・note は @ID を画面に出さない。ログインしている人にしか開けない設定の
+#     ページに「note ID」の見出しと ID だけが出る（実機、2026-10-17）
+#     → その ID を、文字のかたまり全体の一致で照合する（verify_account:
+#       prefix: ""）。公開のあとは記事の URL でもう一度確かめる
+#   ・題名の欄で Enter を押すと本文の欄に移る（実機。本文の欄に案内の文字は無い）
+#   ・本文欄は書式付きの欄。文字だけを貼ると見出しも箇条書きも消える
+#     → 本文（Markdown）を HTML にして貼る（paste: markdown:）
+#   ・貼ったあと、欄の中身を全部コピーして、題名・本文が 1 文字も違わないか
+#     確かめる。本文は空行と箇条書きの印だけそろえて比べる（copy: visible:）
+#   ・公開の前に下書き保存する。止まっても、書いたものは下書きに残る
+#   ・画像・有料・ハッシュタグはまだ扱わない（Publisher から来たら断る）
+#   ・「投稿する」を押しても記事のページには移らない。公開設定の画面のまま
+#     「記事をシェアしてみましょう」の窓が出る（実機、2026-10-17）
+#     → その窓を待ち、アドレス欄（editor.note.com/notes/{鍵}/publish/）から
+#       記事の鍵を取って note.com/{ID}/n/{鍵} を開き、そのページで題名を見て、
+#       まだその URL にいることを確かめてから成功とする（verify_article:）
+#
+# 2026-10-17、社長の OK のうえ、にっちの note で公開まで通した
+# （docs/NOTE_PUBLISHING.md「実機で確かめたこと」）。
+name: note.公開する
+title: note に記事を公開する（登録したアカウントで、題名と本文を確かめてから）
+status: 使える
+description: |
+  登録したアカウントの Chrome で、新しいタブに note の設定のページを開き、
+  そこに出ている note ID でアカウントを照合する。同じタブで新しい記事を開き、
+  題名と本文（Markdown を書式付きで）を貼って、欄の中身が 1 文字も違わないことを
+  確かめてから下書き保存する。人に確かめたあと（Publisher で承認済みなら省く）、
+  公開に進んで投稿し、記事の URL が登録した ID の下の記事であること、そのページに
+  題名が出ていることを確かめて、URL を返す。最後に開いたタブだけを閉じる。
+
+inputs:
+  アカウント:
+  題名:
+  本文:
+
+outputs:
+  記事のURL:
+
+options:
+  ocr: windows
+
+steps:
+  - say: 公開するアカウントの Chrome で、note の設定のページを新しいタブに開く
+    browser:
+      account: "${input.アカウント}"
+      url: https://note.com/settings/account
+      title: note
+    timeout: 20
+
+  - say: 設定のページが出るまで待つ（左の一覧の「お支払先」。「note ID」は OCR が崩し、「クリエイター名」は検索欄の文字と紛れる）
+    wait: お支払先
+    timeout: 20
+
+  - say: ログインしているのが、公開するアカウントか確かめる（「note ID」の下の ID）
+    verify_account:
+      handle: "${read.アカウント.handle}"
+      area: anywhere
+      prefix: ""
+
+  - say: 同じタブで新しい記事を開く
+    key: ctrl+l
+
+  - say: 新しい記事の URL を入れる（editor.note.com/notes/{鍵}/edit/ に移る）
+    paste: https://note.com/notes/new
+
+  - say: 開く
+    key: enter
+
+  - say: 題名の欄が出るまで待つ（空の題名欄の文字）
+    wait: 記事タイトル
+    timeout: 30
+
+  - say: 題名の欄を押す
+    click: 記事タイトル
+
+  - say: 題名を貼る
+    paste: "${input.題名}"
+
+  - say: 題名の欄の中身を全部コピーして読む
+    copy: 題名の中身
+
+  - say: 題名の欄の中身が題名と 1 文字も違わないか確かめる
+    verify:
+      題名の中身: "${input.題名}"
+
+  - say: 本文の欄に移る（題名の欄で Enter。コピーのあと題名の終わりにいる）
+    key: enter
+
+  - say: 本文を書式付きで貼る（見出し・箇条書き・リンクを残す）
+    paste:
+      markdown: "${input.本文}"
+      as: 本文の文字
+
+  - say: 本文の欄の中身を全部コピーして読む（空行と箇条書きの印はそろえる）
+    copy:
+      name: 本文の中身
+      visible: true
+
+  - say: 本文の欄の中身が本文と 1 文字も違わないか確かめる
+    verify:
+      本文の中身: "${read.本文の文字}"
+
+  - say: 下書き保存する（ここで止まっても、書いたものは下書きに残る）
+    click: 下書き保存
+
+  - say: 保存が済むのを待つ（実機では「下書きを保存しました」。見えなくても先へ進む）
+    wait: 保存しました
+    timeout: 10
+    optional: true
+
+  - say: 公開する前に人に確かめる（Publisher で承認済みの依頼では省く）
+    confirm: "${read.アカウント.label}（note.com/${read.アカウント.handle}）で、次の記事を公開します。\n\n題名: ${input.題名}"
+
+  - say: 公開の設定に進む（OCR は隣の「下書き保存」とつないで読むが、「公開に進む」の所を押す）
+    click: 公開に進む
+
+  - say: 公開の設定が出るまで待つ（記事タイプは「無料」、ハッシュタグの欄は空のまま）
+    wait: 投稿する
+    timeout: 20
+
+  - say: 投稿する（ここから先は取り消せない）
+    click: 投稿する
+
+  - say: 公開の知らせの窓を待つ（記事のページには移らず、公開設定の画面に出る）
+    wait: ["記事をシェアしてみましょう", "執筆おつかれさまでした"]
+    timeout: 30
+
+  - say: アドレス欄から記事の URL を作って開き、そのページで題名とアドレスを確かめる
+    verify_article:
+      url: "https://note.com/${read.アカウント.handle}/n/"
+      title: "${input.題名}"
+      as: 記事のURL
+    timeout: 60
+
+  - say: 開いたタブだけを閉じる
+    key: ctrl+w

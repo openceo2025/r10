@@ -1,6 +1,7 @@
 """受け付けた依頼を走らせ、結果を状態に直す（D-064）。
 
-走らせるのは**人が使うのと同じプログラム**（``programs/X/投稿する``）。
+走らせるのは**人が使うのと同じプログラム**（``programs/X/投稿する``、
+``programs/note/公開する``）。
 Publisher のために別の道を作らない——人が声で頼んで直してきた手順が、その
 まま Publisher の依頼にも効くように。
 
@@ -8,7 +9,8 @@ Publisher のために別の道を作らない——人が声で頼んで直し�
 
 * 人への確認（confirm:）は省く。**人は Publisher で最終承認している**
 * 本文をログに書かない（``<本文 N 文字>`` に伏せる）
-* 結果を状態に直すときに、**戻れない一手（Ctrl+Enter）**の前か後かを見る。
+* 結果を状態に直すときに、**戻れない一手**（X は Ctrl+Enter、note は「投稿する」）
+  の前か後かを見る。
   前で止まったなら何も送っていない（failed）。後なら送ったかもしれない
   （outcome_unknown）——**自動で投稿し直さない**
 """
@@ -33,7 +35,13 @@ class Procedure:
     program: str  # programs/ からの場所（"X/投稿する"）
     element: str  # 戻れない一手のある実行要素の name
     element_file: str  # elements/ からの場所
-    commit_key: str = "ctrl+enter"  # 戻れない一手
+    commit: tuple[str, str] = ("key", "ctrl+enter")  # 戻れない一手（動詞, 引数）
+    # 実機で確かめて「使える」になるまで、Publisher の依頼では走らせない（D-083）。
+    # 画面で一度も通していない手順で、取り返しのつかない一手を押さないため。
+    ready_required: bool = False
+    # 公開した場所を返す出力の名前と、その URL の形（{handle} は登録した ID）。
+    url_output: str = ""
+    url_prefix: str = ""
 
     def commit_step(self, root: Path) -> int:
         """戻れない一手が、実行要素の何手目か（1 から）。見つからなければ 1。
@@ -46,26 +54,60 @@ class Procedure:
                                   .read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
             return 1
+        verb, argument = self.commit
         for index, step in enumerate((data or {}).get("steps") or [], start=1):
-            if isinstance(step, dict) and str(step.get("key", "")).strip() == self.commit_key:
+            if isinstance(step, dict) and str(step.get(verb, "")).strip() == argument:
                 return index
         return 1
 
 
 PROCEDURES = {
     "x": Procedure(program="X/投稿する", element="x.投稿する", element_file="x/投稿する"),
+    "note": Procedure(program="note/公開する", element="note.公開する",
+                      element_file="note/公開する", commit=("click", "投稿する"),
+                      ready_required=True, url_output="記事のURL",
+                      url_prefix="https://note.com/{handle}/n/"),
 }
 # 失敗の理由のうち、**何も送っていないなら**もう一度頼んでよいもの。
 RETRYABLE = ("wrong_window", "timeout", "not_found")
 
 
-def has_procedure(root: Path, platform: str) -> bool:
+def procedure_problem(root: Path, platform: str) -> str:
+    """そのサービスの手順を、いま Publisher の依頼で走らせられない理由（無ければ空）。"""
     procedure = PROCEDURES.get(platform)
-    return bool(procedure) and (root / "programs" / procedure.program / "program.r10").exists()
+    if procedure is None or not (root / "programs" / procedure.program / "program.r10").exists():
+        return f"{platform} に投稿する手順が R10 にありません"
+    if procedure.ready_required:
+        from r10 import readiness
+
+        state = readiness.of_skill(root / "elements" / procedure.element_file)
+        if not state.ready:
+            return (f"{platform} の手順（elements/{procedure.element_file}）は、まだ実機で"
+                    f"確かめていません（{state.why() or state.status}）。人が画面で確かめて"
+                    "「使える」にするまで、R10 では実行しません")
+    return ""
+
+
+def has_procedure(root: Path, platform: str) -> bool:
+    return not procedure_problem(root, platform)
 
 
 def inputs_for(record: Record) -> dict[str, Any]:
-    return {"アカウント": record.account_ref, "本文": record.text}
+    inputs = {"アカウント": record.account_ref, "本文": record.text}
+    if record.platform == "note":
+        inputs["題名"] = record.title
+    return inputs
+
+
+def secrets_of(record: Record) -> tuple[str, ...]:
+    """ログで伏せる文字。本文そのものと、note なら貼って照合する形も。"""
+    out = [record.text]
+    if record.platform == "note" and record.text:
+        from r10 import article
+
+        shown = article.render(record.text)[1]
+        out += [shown, article.visible(shown)]
+    return tuple(dict.fromkeys(t for t in out if t))
 
 
 def outcome(result, procedure: Procedure, root: Path) -> tuple[str, dict[str, Any] | None]:
@@ -136,7 +178,7 @@ class Desk:
         publication = protocol.check(raw, accounts_get=self.accounts_get)
         try:
             protocol.support(publication,
-                             has_procedure=lambda p: has_procedure(self.root, p))
+                             has_procedure=lambda p: procedure_problem(self.root, p))
         except Refusal as refusal:
             if refusal.status == "manual_required":
                 record = self.store.remember_refusal(publication, refusal)
@@ -157,10 +199,35 @@ class Desk:
     def capabilities(self) -> dict[str, Any]:
         platforms: dict[str, Any] = {}
         for platform in protocol.PLATFORMS:
-            ready = has_procedure(self.root, platform)
+            problem = procedure_problem(self.root, platform)
+            ready = not problem
             registered = [{"account_ref": a.ref, "handle": a.handle or None,
                            "status": "registered"} for a in self.accounts_for(platform)]
-            if platform == "x" and ready:
+            if platform == "note" and ready:
+                platforms[platform] = {
+                    "supported": True,
+                    "operations": ["publish_article"],
+                    "required": ["destination.account_ref", "content.title", "content.text",
+                                 "execution.content_fingerprint",
+                                 "execution.package_fingerprint", "execution.approved_at"],
+                    "text_format": {"format": "markdown",
+                                    "supports": ["# / ## 大見出し", "### 小見出し",
+                                                 "- 箇条書き", "1. 番号付き", "> 引用",
+                                                 "``` コード", "---", "**太字**", "`コード`",
+                                                 "[文字](https://…)"]},
+                    "media": {"supported": False,
+                              "reason": "画像を上げる手順を画面で確かめるまで受け付けません"},
+                    "paid": {"supported": False, "option": "platform_options.note_price",
+                             "reason": "有料の設定を画面で確かめるまで受け付けません"},
+                    "tags": {"supported": False},
+                    "result": {"public_url": "https://note.com/{note ID}/n/{記事の鍵}",
+                               "provider_post_id": "記事の鍵"},
+                    "accounts": registered,
+                    "auth": {"method": "chrome_profile",
+                             "note": "R10 は資格情報を持たない。登録した Chrome の"
+                                     "プロファイルに人がログインしておく"},
+                }
+            elif platform == "x" and ready:
                 platforms[platform] = {
                     "supported": True,
                     "operations": ["post_text"],
@@ -179,7 +246,7 @@ class Desk:
             else:
                 platforms[platform] = {
                     "supported": False, "status": "manual_required",
-                    "reason": f"{platform} に投稿する手順が R10 にまだありません",
+                    "reason": problem or f"{platform} に投稿する手順が R10 にまだありません",
                     "accounts": registered,
                 }
         return {"protocol_version": protocol.VERSION, "platforms": platforms,
@@ -215,11 +282,28 @@ class Desk:
 
     def end(self, record: Record, result, procedure: Procedure) -> Record:
         status, error = outcome(result, procedure, self.root)
-        handle = ""
+        handle, url, key = "", None, None
         if status == "succeeded":
             account = self.accounts_get(record.account_ref)
             handle = getattr(account, "handle", "") or ""
-        done = self.store.finish(record, status, error=error, verified_handle=handle)
+        if status == "succeeded" and procedure.url_output:
+            # 公開した場所は、手順が記事のページで確かめた URL。登録した ID の下の
+            # 記事の形でなければ、成功とは言わない（D-083）。
+            from r10.article import article_key, article_url
+
+            seen = str((getattr(result, "outputs", None) or {}).get(procedure.url_output)
+                       or "")
+            url = article_url(seen, procedure.url_prefix.format(handle=handle)) or None
+            if handle and url:
+                key = article_key(url)
+            else:
+                status, handle, url = "outcome_unknown", "", None
+                error = {"code": "published_url_unverified", "retryable": False,
+                         "message": "公開の操作のあとで、登録したアカウントの記事の URL を"
+                                    "確かめられませんでした。公開されたかどうか、画面で"
+                                    "確かめてください（自動でやり直しません）"}
+        done = self.store.finish(record, status, error=error, verified_handle=handle,
+                                 provider_post_id=key, public_url=url)
         self.log(f"publisher {record.request_id}: {status}"
                  + (f"（{error['code']}）" if error else ""))
         return done

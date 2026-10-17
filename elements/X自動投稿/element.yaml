@@ -1,0 +1,59 @@
+name: X自動投稿
+title: X自動投稿
+outputs:
+  状態: null
+options:
+  ocr: windows
+steps:
+- say: 「0」を押す
+  click: '0'
+- say: 部品1 を押す
+  image: 部品1
+- say: 部品2 を押す
+  image: 部品2
+- say: vk58 を押す
+  key: vk58
+- say: enter を押す
+  key: enter
+- say: enter を押す
+  key: enter
+- say: 「ポストする」を押す
+  click: ポストする
+- say: 部品3 を押す
+  image: 部品3
+- say: backspace を押す
+  key: backspace
+- say: backspace を押す
+  key: backspace
+- say: backspace を押す
+  key: backspace
+- say: backspace を押す
+  key: backspace
+- say: backspace を押す
+  key: backspace
+- say: backspace を押す
+  key: backspace
+- say: 部品4 を押す
+  image: 部品4
+- say: vk54 を押す
+  key: vk54
+- say: vk45 を押す
+  key: vk45
+- say: vk53 を押す
+  key: vk53
+- say: vk55 を押す
+  key: vk55
+- say: vk54 を押す
+  key: vk54
+- say: vk4f を押す
+  key: vk4f
+- say: enter を押す
+  key: enter
+- say: 部品5 を押す
+  image: 部品5
+- say: 終わったことを確かめる
+  read:
+    状態:
+      text: （ここに画面の文字を書いてください）
+      expect:
+      - （候補を書いてください）

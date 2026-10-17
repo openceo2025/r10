@@ -45,6 +45,7 @@ from r10.loop.brain import Brain
 from r10.loop.change import changed
 from r10.loop.memory import CONFIRMED, TAUGHT, Memory, key_of
 from r10.loop.pointer import Pointer, Spot, png_of
+from r10.loop.task import TaskContext, place_context
 
 MAX_STEPS = 40
 SETTLE = 0.8  # 一手のあと、画面が落ち着くまで待つ秒
@@ -158,6 +159,7 @@ class Done:
     steps: int
     errand: str
     history: list[str] = field(default_factory=list)  # 「続き」で次の依頼に渡す流れ
+    request: str = ""  # 人の訂正を含む依頼。「続き」で元の対象へ戻らないために持つ
 
 
 @dataclass
@@ -190,6 +192,8 @@ class Agent:
     lines: list[_Line] = field(default_factory=list)
     wanted: str = ""  # モデルがいちばん最近押そうとしたもの（人が指した場所の名前にする）
     here: dict[str, tuple[int, int]] = field(default_factory=dict)  # この依頼で教わった場所
+    here_context: dict[str, tuple] = field(default_factory=dict)
+    task: TaskContext | None = field(default=None, init=False)
     earlier: list[str] = field(default_factory=list)  # 前の依頼の流れ（続きのとき）
     talk: list[str] = field(default_factory=list)  # 人とのさっきまでの話
     count: int = 0  # 記録帳の番号
@@ -200,6 +204,8 @@ class Agent:
             talk: Sequence[str] = ()) -> Done:
         errand = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.lines, self.wanted, self.here, self.count = [], "", {}, 0
+        self.here_context = {}
+        self.task = TaskContext(request)
         self.doubted = 0
         self.earlier, self.talk = list(earlier), list(talk)
         self.memory.write("request", errand=errand, text=request,
@@ -214,6 +220,8 @@ class Agent:
                     return self._end(errand, "stopped", "止めました", step)
                 step += 1
                 self.checked = None
+                revision = self.task.revision
+                current_request = self.task.render()
                 frame = self.eyes()
                 screen = self.memory.save_screen(frame.image, errand, step)
                 self.window.look(frame, None, "画面を見ています")
@@ -221,21 +229,40 @@ class Agent:
                 moved = self._screen_moved(frame)
                 if moved is False:
                     self._unchanged(errand)  # 決める前に、画面が変わっていないと伝える
-                if moved and self._finished(png, request, errand):
-                    return self._end(errand, "done", f"済みました（{request}）", step)
+                finished = moved and self._finished(png, current_request, errand)
+                verdict = self._refresh(revision, errand)
+                if verdict == HALT:
+                    return self._end(errand, "stopped", "止めました", step)
+                if verdict == RETHINK:
+                    continue
+                if finished:
+                    self._set_outcome(self._last_done(), M.WAS[0], errand)
+                    report = "済みました" if self.task.updates else f"済みました（{request}）"
+                    return self._end(errand, "done", report, step)
                 self.window.show(THINK, "次の一手を考えています")
-                thought = self.brain.decide(png, request, self.memory.tree().render(),
-                                            self._history(), self._taught(), self.talk)
+                thought = self.brain.decide(png, current_request, self.memory.tree().render(),
+                                            self._history(), self._taught(frame), self.talk)
                 move = thought.move
                 if move.points:
                     self.wanted = move.target
-                self._settle_last(move, errand, moved)
                 self.memory.write("move", errand=errand, step=step, move=move.as_json(),
-                                  raw=thought.raw, screen=screen)
-                if self.window.stopped():
+                                  raw=thought.raw, screen=screen, request_revision=revision)
+                verdict = self._refresh(revision, errand)
+                if verdict == HALT:
                     return self._end(errand, "stopped", "止めました", step)
+                if verdict == RETHINK:
+                    continue
+                self._settle_last(move, errand, moved)
                 if move.do == M.DONE:
-                    if self._really_done(png, request, errand, move.report):
+                    finished = self._really_done(png, current_request, errand, move.report)
+                    verdict = self._refresh(revision, errand)
+                    if verdict == HALT:
+                        return self._end(errand, "stopped", "止めました", step)
+                    if verdict == RETHINK:
+                        continue
+                    if finished:
+                        if self.checked and self.checked[0] and self.checked[1] >= self.finished_margin:
+                            self._set_outcome(self._last_done(), M.WAS[0], errand)
                         return self._end(errand, "done", move.report or "終わりました", step)
                     if self.window.stopped():
                         return self._end(errand, "stopped", "止めました", step)
@@ -256,13 +283,20 @@ class Agent:
                         return self._end(errand, "stopped", "止めました", step)
                     continue
                 self.window.show(ACT, move.think or move.line())
-                if move.risky and not self.window.confirm(
-                        f"取り消せない操作です。{move.line()} をしてもいいですか？"):
-                    self.lines.append(_Line(f"人が止めた: {move.line()}"))
-                    self.memory.write("refused", errand=errand, step=step, move=move.line())
-                    if not self._consult("では、どうしますか？", errand):
+                if move.risky:
+                    approved = self.window.confirm(
+                        f"取り消せない操作です。{move.line()} をしてもいいですか？")
+                    verdict = self._refresh(revision, errand)
+                    if verdict == HALT:
                         return self._end(errand, "stopped", "止めました", step)
-                    continue
+                    if verdict == RETHINK:
+                        continue
+                    if not approved:
+                        self.lines.append(_Line(f"人が止めた: {move.line()}"))
+                        self.memory.write("refused", errand=errand, step=step, move=move.line())
+                        if not self._consult("では、どうしますか？", errand):
+                            return self._end(errand, "stopped", "止めました", step)
+                        continue
                 result = self._perform(move, frame, errand, step)
                 if result == HALT or self.window.stopped():
                     return self._end(errand, "stopped", "止めました", step)
@@ -289,6 +323,7 @@ class Agent:
 
     def _perform(self, move: M.Move, frame: Frame, errand: str, step: int) -> str:
         """一手を予告して、やる。GO（やった）／SKIP（やらなかった）／HALT（止められた）。"""
+        revision = self.task.revision if self.task else 0
         spot = end = None
         at: tuple[int, int] | None = None
         if move.points:
@@ -304,6 +339,9 @@ class Agent:
                 return SKIP
         if move.do == M.SCROLL:
             at = self._scroll_at(move, frame)
+        verdict = self._refresh(revision, errand)
+        if verdict != GO:
+            return HALT if verdict == HALT else SKIP
         plan = Plan(step, move.do, said(move), move.think, at, end.point if end else None,
                     move.direction if move.do == M.SCROLL else "", move.text, move.keys,
                     amount=move.amount if move.do == M.SCROLL else 0)
@@ -318,6 +356,9 @@ class Agent:
             self.lines.append(_Line(f"人が言い直したのでやめた: {move.line()}"))
             self.memory.write("refused", errand=errand, step=step, move=move.line())
             return SKIP
+        verdict = self._refresh(revision, errand)
+        if verdict != GO:
+            return HALT if verdict == HALT else SKIP
         hands = self.hands
         if move.do == M.CLICK:
             hands.click(spot.x, spot.y)
@@ -369,8 +410,16 @@ class Agent:
         literal = pointed(target)
         if literal is not None:  # 人が指した場所を、モデルがそのまま使った
             return Spot(literal.x, literal.y, HUMAN)
-        if key_of(target) in self.here:  # この依頼の中で、人がもう教えてくれた
-            return Spot(*self.here[key_of(target)], HUMAN)
+        key = key_of(target)
+        if key in self.here:
+            revision = self.task.revision if self.task else 0
+            if self.here_context.get(key) == place_context(frame, revision):
+                return Spot(*self.here[key], HUMAN)
+            # 2026-10-06、研究の依存条件付き再利用を座標の近道へ適用する。
+            # 画面・原点・依頼が変わったら、教えた記憶は残して現在の画面から探し直す。
+            self.here.pop(key)
+            self.here_context.pop(key, None)
+            self.memory.write("stale_spot", errand=errand, target=target)
         refs = [path.read_bytes() for path in self.memory.spots_for(target)]
         self.window.show(THINK, f"{target} を探しています")
         spot = self.pointer.find(frame.image, target, origin=frame.origin, refs=refs,
@@ -425,11 +474,21 @@ class Agent:
         self.memory.write("teach", errand=errand, target=target, point=list(point), by=by,
                           how=how, text=f"{target} は {point} にある（{by}）")
         self.here[key_of(target)] = point
+        self.here_context[key_of(target)] = place_context(frame, self.task.revision if self.task else 0)
 
-    def _taught(self) -> list[str]:
+    def _taught(self, frame: Frame | None = None) -> list[str]:
         """モデルに見せる「人に教わった場所」の行。"""
-        return [f"- {entry['target']} … {tuple(entry.get('point') or ())} で{entry.get('by')}"
-                for entry in self.memory.taught()]
+        out = []
+        revision = self.task.revision if self.task else 0
+        context = place_context(frame, revision) if frame else None
+        for entry in self.memory.taught():
+            key = key_of(entry["target"])
+            if frame and key in self.here and self.here_context.get(key) == context:
+                detail = f"{self.here[key]} で{entry.get('by')}"
+            else:
+                detail = f"{entry.get('by')}。過去の絵を参考に、現在の画面から場所を探す"
+            out.append(f"- {entry['target']} … {detail}")
+        return out
 
     # -- 確かめる -------------------------------------------------------------
 
@@ -465,7 +524,8 @@ class Agent:
                           threshold=self.finished_margin)
         if not done or margin < self.finished_margin:
             return False
-        self._set_outcome(self._last_done(), M.WAS[0], errand)
+        # 2026-10-06、完了の推論中の訂正で判断を捨てても、成功の履歴だけ残る道を避ける。
+        # 依頼の版を確かめた呼び出し元で、結果を確定する。
         return True
 
     def _really_done(self, png: bytes, request: str, errand: str, report: str = "") -> bool:
@@ -584,6 +644,8 @@ class Agent:
         shown = f"人がクリックで指した場所 {answer}" if pointed(answer) else answer
         self.lines.append(_Line(f"R10 が聞いた: {question} / 人の答え: {shown}"))
         self.memory.write("answer", errand=errand, text=shown)
+        if not pointed(answer):
+            self._update_request(errand, answer, question=question)
         self.window.show(THINK, "わかりました")
         return answer
 
@@ -605,7 +667,36 @@ class Agent:
                 continue
             self.lines.append(_Line(f"人が言った: {remark}"))
             self.memory.write("heard", errand=errand, text=remark)
+            self._update_request(errand, remark)
         return True
+
+    def _update_request(self, errand: str, text: str = "", *, question: str = "") -> None:
+        if self.task is None:
+            return
+        if question:
+            self.task.answer(question, text)
+        elif text:
+            self.task.instruction(text)
+        else:
+            self.task.touched()
+        self.checked, self.doubted = None, 0
+        self.here.clear()
+        self.here_context.clear()
+        if text and not question:
+            self.wanted = ""
+        self.memory.write("request_update", errand=errand, source="human",
+                          revision=self.task.revision, text=text, question=question)
+
+    def _refresh(self, revision: int, errand: str) -> str:
+        # 2026-10-06、推論・場所探し・予告中の訂正後に、古い一手を押せる道があった。
+        # 完了と入力の直前にも窓口を読み、判断した依頼の版が変わったら捨てる。
+        if self.window.stopped() or not self._take_remarks(errand) or self.window.stopped():
+            return HALT
+        if self.task and self.task.revision != revision:
+            self.memory.write("stale_decision", errand=errand, old_revision=revision,
+                              current_revision=self.task.revision)
+            return RETHINK
+        return GO
 
     def _press_pointed(self, point: "Pointed", errand: str) -> bool:
         """**人がクリックで指した場所を、人が指した押し方で押す。** 画面と一緒に覚える。
@@ -622,6 +713,9 @@ class Agent:
                     by="人")
         if self.window.announce(plan) == HALT:
             return False
+        if self.window.stopped():
+            return False
+        self._update_request(errand)
         if verb == M.RIGHT:
             self.hands.click(point.x, point.y, button="right")
         else:
@@ -641,10 +735,12 @@ class Agent:
         return True
 
     def _end(self, errand: str, status: str, report: str, steps: int) -> Done:
-        self.memory.write("end", errand=errand, status=status, report=report, steps=steps)
+        current_request = self.task.render() if self.task else ""
+        self.memory.write("end", errand=errand, status=status, report=report, steps=steps,
+                          request=current_request)
         mood = {"done": HAPPY, "stopped": IDLE}.get(status, OOPS)
         self.window.show(mood, report)
-        return Done(status, report, steps, errand, [line.render() for line in self.lines])
+        return Done(status, report, steps, errand, [line.render() for line in self.lines], current_request)
 
 
 def said(move: M.Move) -> str:

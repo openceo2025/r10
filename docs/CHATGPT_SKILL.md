@@ -305,6 +305,10 @@ steps:
 | `verify_account` | `verify_account: "${read.アカウント.handle}"` | 画面左下の @ID が、そのアカウントかを確かめる。違えば止まる |
 | `copy` | `copy: 入力欄の中身` | いまの入力欄の中身を全部コピーして読む（`verify` で本文と照合する） |
 | `verify_posted` | `verify_posted: {text: "${input.本文}", handle: "${read.アカウント.handle}", url: "https://x.com/${read.アカウント.handle}"}` | 投稿が**載った**ことを、自分のページで確かめる。@ID・時刻（いま）・本文の書き出しがそろった投稿を探す |
+| `paste`（書式付き） | `paste: {markdown: "${input.本文}", as: 本文の文字}` | 本文の Markdown を HTML にして貼る（note の本文欄）。`as` に照合用の形が入る |
+| `copy`（書式付きの欄） | `copy: {name: 本文の中身, visible: true}` | 書式付きの欄を読む。空行・行頭の箇条書きの印だけそろえる（字は寄せない） |
+| `verify_account`（note） | `verify_account: {handle: "${read.アカウント.handle}", area: anywhere, prefix: ""}` | 設定のページに出る ID だけで照合する（note は @ID を出さない。`prefix: ""` は文字のかたまり全体が ID のものだけ拾う） |
+| `verify_article` | `verify_article: {url: "https://note.com/${read.アカウント.handle}/n/", title: "${input.題名}", as: 記事のURL}` | 公開された記事を、アドレス欄の URL とページの題名で確かめ、URL を返す（[NOTE_PUBLISHING.md](NOTE_PUBLISHING.md)） |
 | `point` | `point: "左上の黄色い丸いアイコン"` | 手元のモデルに**場所を探させて**押す（最後の手段。下記参照） |
 | `sleep` | `sleep: 2` | 固定待ち（**最後の手段**） |
 

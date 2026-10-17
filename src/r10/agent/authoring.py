@@ -110,6 +110,12 @@ steps:
   verify_account: "${read.アカウント.handle}"   画面の @ID でアカウントを照合する
   verify_posted: {text: "${input.本文}", handle: "${read.アカウント.handle}", url: "https://…"}
                                          投稿が載ったことを自分のページで確かめる
+  paste: {markdown: "${input.本文}", as: 本文の文字}   本文を書式付きで貼る（note）
+  copy: {name: 本文の中身, visible: true}    書式付きの欄を読む（空行・印をそろえる）
+  verify_account: {handle: "${read.アカウント.handle}", area: anywhere, prefix: note.com/}
+                                         note の ID（note.com/…）で照合する
+  verify_article: {url: "https://note.com/${read.アカウント.handle}/n/", title: "${input.題名}", as: 記事のURL}
+                                         公開された記事を URL とページの題名で確かめる
   sleep: 1                               なるべく使わない（wait を使う）
 
 修飾子（動詞と同じ並びに書く）:

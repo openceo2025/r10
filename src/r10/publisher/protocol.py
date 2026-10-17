@@ -71,6 +71,10 @@ class Publication:
     def text(self) -> str:
         return str(self.content.get("text") or "")
 
+    @property
+    def title(self) -> str:
+        return str(self.content.get("title") or "")
+
 
 # ---------------------------------------------------------------------------
 # 指紋
@@ -196,8 +200,22 @@ def check(raw: dict[str, Any], *, accounts_get, now: datetime | None = None) -> 
 def support(publication: Publication, *, has_procedure) -> None:
     """R10 が**いま**実行できるか。できなければ断るか、人に回す。
 
-    ``has_procedure`` は platform → そのサービスの手順（プログラム）があるか。
+    ``has_procedure`` は platform → そのサービスの手順（プログラム）を使えるなら
+    空、使えないならその理由（True / False でもよい）。
     """
+    def unready(platform: str) -> str:
+        answer = has_procedure(platform)
+        if answer is True or answer == "":
+            return ""
+        return answer if isinstance(answer, str) else \
+            f"{platform} に投稿する手順が R10 にありません"
+
+    if publication.platform == "note":
+        _note(publication)
+        problem = unready("note")
+        if problem:
+            raise Refusal("no_procedure", problem, status="manual_required", http=200)
+        return
     if publication.platform == "x":
         if publication.media:
             # 本文だけを勝手に投稿しない（依頼元の契約）。
@@ -214,13 +232,64 @@ def support(publication: Publication, *, has_procedure) -> None:
             if publication.content.get(unsupported):
                 raise Refusal("unsupported_field",
                               f"X では content.{unsupported} を使いません（送らないでください）")
-        if not has_procedure("x"):
+        if unready("x"):
             raise Refusal("no_procedure", "X に投稿する手順が R10 にありません",
                           status="manual_required", http=200)
         return
     raise Refusal("no_procedure",
                   f"{publication.platform} に投稿する手順は、R10 にまだありません",
                   status="manual_required", http=200)
+
+
+# note の記事で受け付けるもの。ほかは**黙って落とさず断る**（承認された中身の
+# 一部だけを公開しない）。
+NOTE_OPTIONS = ("note_price",)
+
+
+def _note(publication: Publication) -> None:
+    """note の記事として出せるか（D-083）。断るときは何も公開していない。"""
+    from r10 import article
+    from r10.engine import posted_head
+
+    content = publication.content
+    if not publication.title.strip():
+        raise Refusal("missing_title", "note の記事には content.title が要ります", http=400)
+    if not publication.text.strip():
+        raise Refusal("missing_text", "content.text（本文の Markdown）がありません", http=400)
+    if not posted_head(publication.title):
+        # 公開のあと、記事のページで題名を見て確かめる。読める字が無いと確かめられない。
+        raise Refusal("title_unverifiable",
+                      "題名に、画面の文字で確かめられる部分がありません（絵文字や URL だけ）")
+    if publication.media:
+        raise Refusal("media_unsupported",
+                      "note の画像はまだ扱いません（画像を上げる手順を画面で確かめるまで。"
+                      "本文だけを公開することもしません）")
+    refused = article.problems(publication.text)
+    if refused:
+        raise Refusal("media_unsupported", refused[0])
+    options = content.get("platform_options") or {}
+    if not isinstance(options, dict):
+        raise Refusal("invalid_platform_options", "platform_options はオブジェクトです",
+                      http=400)
+    price = options.get("note_price") or 0
+    if not isinstance(price, int) or isinstance(price, bool) or price < 0:
+        raise Refusal("invalid_note_price", "platform_options.note_price は 0 以上の整数（円）です",
+                      http=400)
+    if price > 0:
+        raise Refusal("paid_unsupported",
+                      "有料の記事はまだ扱いません（有料の設定を画面で確かめるまで。"
+                      "無料で公開することもしません）")
+    others = sorted(k for k in options if k.startswith("note_") and k not in NOTE_OPTIONS)
+    if others:
+        raise Refusal("unsupported_field",
+                      f"note では platform_options.{others[0]} を扱いません")
+    if content.get("tags"):
+        raise Refusal("unsupported_field",
+                      "note のハッシュタグはまだ扱いません（content.tags は空にしてください）")
+    if content.get("description"):
+        raise Refusal("unsupported_field", "note では content.description を使いません")
+    if content.get("format") not in (None, "", "markdown"):
+        raise Refusal("unsupported_field", "note の本文は Markdown（format: markdown）だけです")
 
 
 def weighted_length(text: str) -> int:

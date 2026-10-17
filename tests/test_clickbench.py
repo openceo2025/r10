@@ -246,6 +246,28 @@ def test_loadsets_line_up_side_by_side(tmp_path, monkeypatch):
     assert "いま測った" in page and "全部の問題で比べる" in page and "★" in page
 
 
+def test_choice_only_standard_points_line_up_without_json_tasks(tmp_path, monkeypatch):
+    monkeypatch.setattr(cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cb, "LOCAL", tmp_path / "no-local")
+    for stamp, complete in [("100000", True), ("110000", False)]:
+        name = f"20261005-{stamp}_native"
+        _fake_run(tmp_path, name, "native", "2026-10-05T10:00:00", quick_only=False, hit=True)
+        folder = tmp_path / name
+        data = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+        data["meta"].update(only="point", skipped_tasks=22, complete=complete)
+        rows = [json.loads(s) for s in (folder / "records.jsonl").read_text(encoding="utf-8").splitlines()]
+        rows = [r for r in rows if r["type"] == "point" and r["set"] == cb.STANDARD]
+        if not complete:
+            rows.pop()
+        (folder / "result.json").write_text(json.dumps(data), encoding="utf-8")
+        (folder / "records.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    columns = cb.lineup(cb.FULL)
+    assert len(columns) == 1 and columns[0].folder.name == "20261005-100000_native"
+    assert columns[0].summary[cb.STANDARD]["n"] == 135
+    assert "依頼" not in columns[0].summary
+    assert "指す力で測った" in cb.compare_table(cb.FULL)
+
+
 # ---------------------------------------------------------------------------
 # 済んだかの見分け・問題ごとの横並び・ブラウザで開く（D-074）
 # ---------------------------------------------------------------------------

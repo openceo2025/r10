@@ -145,12 +145,18 @@ class Judge:
                     clock: float) -> Decision:
         candidates = list(options) + ([ASK_TEXT] if allow_ask else [])
         state = "\n".join(context.lines()) if context else ""
-        got = self.backend.decide(question, candidates, state)
+        # 2026-10-05、Jev-Omniは画像・音声を受け取れるため、文字専用のTypeSafeと分けて渡す。
+        media = bool(getattr(self.backend, "native_media", False))
+        if media:
+            got = self.backend.decide(question, candidates, state,
+                                      images=tuple(images), audio=tuple(audio))
+        else:
+            got = self.backend.decide(question, candidates, state)
         scores = {name: float(got.get(name, FLOOR)) for name in candidates}
 
         # 渡せなかったものは**黙って落とさない**。落としたことが毎回
         # `reason` に出るので、あとから記録を見ても分かる。
-        lost = [what for what, given in (("画面", images), ("音", audio)) if given]
+        lost = [what for what, given in (("画面", images), ("音", audio)) if given and not media]
         note = (f"（{'と'.join(lost)}は渡していません: "
                 f"{self.describe()} は文字だけ）" if lost else "")
         if note:
@@ -158,7 +164,7 @@ class Judge:
         return self._settle(question, options, scores,
                             {name: name for name in candidates}, 1,
                             int((time.monotonic() - clock) * 1000),
-                            context=context, images=(), audio=(),
+                            context=context, images=images if media else (), audio=audio if media else (),
                             allow_ask=allow_ask, margin=margin, kind=kind,
                             note=note)
 

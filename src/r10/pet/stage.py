@@ -52,6 +52,8 @@ class Stage:
         if hidden_from_capture:
             win32.exclude_from_capture(win)
         self.win, self.canvas = win, canvas
+        self._input_hidden = False
+        self._hidden_from_capture = hidden_from_capture
         self.last_point: tuple[int, int] | None = None  # 文字の札を出す場所
 
     # -- 描く -----------------------------------------------------------------
@@ -59,10 +61,27 @@ class Stage:
     def clear(self, tag: str = "all") -> None:
         self.canvas.delete(tag)
 
+    def hide_for_input(self) -> None:
+        """承認後、実入力の前に板そのものを退避する。"""
+        # 2026-10-06、印が合っていても押せない報告。表示板を残す道を除く（D-081）。
+        self.clear()
+        self.win.withdraw()
+        self.win.update_idletasks()
+        self._input_hidden = True
+
+    def _reveal(self) -> None:
+        if self._input_hidden:
+            self.win.deiconify()
+            win32.click_through(self.win)
+            if self._hidden_from_capture:
+                win32.exclude_from_capture(self.win)
+            self._input_hidden = False
+
     def point(self, point: tuple[int, int], *, colour: str = RED, label: str = "",
               tag: str = "point") -> None:
         """押す場所の丸だけ（クリックで指したときの確かめなど）。"""
         self.clear(tag)
+        self._reveal()
         x, y = point
         self._ring(x, y, 22, colour, tag)
         self._cross(x, y, colour, tag)
@@ -72,6 +91,7 @@ class Stage:
     def plan(self, plan) -> None:
         """予告する一手（:class:`r10.loop.agent.Plan`）を、その形で描く。"""
         self.clear("plan")
+        self._reveal()
         colour = GREEN if plan.by == "人" else RED
         tag = "plan"
         point = plan.point
@@ -120,6 +140,7 @@ class Stage:
         self.clear("area")
         if box is None:
             return
+        self._reveal()
         x1, y1, x2, y2 = box
         self.canvas.create_rectangle(x1, y1, x2, y2, outline=BLUE, width=3, dash=(8, 5),
                                      tags="area")

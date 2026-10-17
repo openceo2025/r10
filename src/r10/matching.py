@@ -23,6 +23,7 @@ length-scaled thresholds
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Sequence
@@ -96,6 +97,53 @@ def contains_similarity(haystack: str, needle: str) -> float:
         if best >= 1.0:
             break
     return max(whole, best * SUBSTRING_DISCOUNT)
+
+
+def narrow(box: Box, needle: str) -> Box:
+    """The part of ``box`` that holds ``needle``, when OCR ran it into a neighbour.
+
+    note's editor has 「下書き保存」 and 「公開に進む」 side by side; Windows OCR
+    joins them into one run, 「…下書き保存公開に進む」, and the centre of that
+    run is the gap between the two buttons (実機, 2026-10-17).  When the needle
+    matched a window of the box rather than the box as a whole, return just
+    that window, its x placed by character width (full-width counts 1,
+    half-width ½).  Otherwise the box is returned unchanged.
+    """
+    raw = box.text
+    target = normalize(needle)
+    chars: list[str] = []
+    owner: list[int] = []
+    for i, ch in enumerate(raw):
+        # normalize() without its edge trim, so every character keeps its place
+        for c in unicodedata.normalize("NFKC", ch).lower():
+            if c.isspace():
+                continue
+            chars.append(c)
+            owner.append(i)
+    text = "".join(chars)
+    n = len(target)
+    if n == 0 or len(text) <= n:
+        return box
+    whole = similarity(normalize(raw), target)
+    start, best = 0, -1.0
+    for s in range(len(text) - n + 1):
+        score = similarity(text[s : s + n], target)
+        if score > best:
+            start, best = s, score
+    if best * SUBSTRING_DISCOUNT <= whole:
+        return box
+
+    def width(ch: str) -> float:
+        return 1.0 if unicodedata.east_asian_width(ch) in ("W", "F") else 0.5
+
+    widths = [width(ch) for ch in raw]
+    total = sum(widths) or 1.0
+    first, last = owner[start], owner[start + n - 1]
+    left = sum(widths[:first]) / total
+    right = sum(widths[: last + 1]) / total
+    x = box.x + int(round(box.w * left))
+    w = max(1, int(round(box.w * (right - left))))
+    return Box(raw[first : last + 1], x, box.y, w, box.h, box.conf)
 
 
 # OCR splits a heading wherever it likes: 勤務表（当月） comes back as

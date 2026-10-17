@@ -46,6 +46,7 @@ class Record:
     request_hash: str = ""
     text: str = ""  # 走らせるまでだけ持つ。終わったら消す
     text_length: int = 0
+    title: str = ""  # note の題名。本文と同じく、終わったら消す
     provider_post_id: str | None = None
     public_url: str | None = None
     error: dict[str, Any] | None = None
@@ -114,7 +115,8 @@ class Store:
                             "accepted", publication.platform, publication.account_ref,
                             content_fingerprint=publication.content_fingerprint,
                             request_hash=publication.request_hash,
-                            text=publication.text, text_length=len(publication.text))
+                            text=publication.text, text_length=len(publication.text),
+                            title=publication.title)
             return self._write(record), True
 
     def remember_refusal(self, publication: Publication, refusal: Refusal) -> Record:
@@ -122,6 +124,7 @@ class Store:
         record, fresh = self.admit(publication)
         if fresh:
             record.text = ""
+            record.title = ""
             self.finish(record, refusal.status, error=_error(refusal))
         return self.get(publication.request_id) or record
 
@@ -139,6 +142,7 @@ class Store:
             record.status = status
             record.error = error
             record.text = ""
+            record.title = ""
             record.verified_handle = verified_handle or record.verified_handle
             record.provider_post_id = provider_post_id
             record.public_url = public_url

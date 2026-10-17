@@ -20,7 +20,8 @@ r10 が最初から用意するもの（:data:`BUILTIN`）に、``loadsets/*.jso
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, fields
+import re
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -58,6 +59,12 @@ class LoadSet:
     # 値があれば、ペットはそちらを使う（D-074）
     finished_margin: float = 2.0
     builtin: bool = True
+    backend: str = "llama"
+    embedding: bool = False
+    head: str = "decision-head-f32.npz"
+    pet_compatible: bool = True
+    quantization: str = ""  # 空なら従来の部分一致。指定時は量子化名も照合する
+    preset: str = ""  # 同じモデル・量子化の中で選ぶ運用設定
 
     # -- 読み書き -------------------------------------------------------------
 
@@ -108,17 +115,37 @@ class LoadSet:
             args += ["--cache-type-v", self.cache_v]
         if self.image_max_tokens:
             args += ["--image-max-tokens", str(self.image_max_tokens)]
+        if self.embedding:
+            args += ["--embedding", "--pooling", "none", "--embd-normalize", "-1"]
         return args + list(self.extra)
 
     def resolve(self, models: Iterable | None = None):
         """この PC にあるモデル（:class:`r10.judge.server.Model`）。無ければ None。"""
         from r10.judge.server import find_models
 
-        wanted = self.model.lower()
         for model in models if models is not None else find_models():
-            if wanted in model.path.name.lower() and model.mmproj is not None:
+            if self.matches(model.path) and model.mmproj is not None:
                 return model
         return None
+
+    def matches(self, model_path: Path | str) -> bool:
+        """モデル名と、指定があれば量子化名。探索と以前の設定の復元で共用する。"""
+        name = Path(model_path).name.lower()
+        if self.model.lower() not in name:
+            return False
+        if not self.quantization:
+            return True
+        # 2026-10-06、会社PCにQ4・IQ2・IQ1を置いても同じ先頭ファイルを選んでいた。
+        # 量子化名を独立に照合し、IQ1_MとIQ1_M別名や別量子化を取り違えない（D-080）。
+        return re.search(rf"(?:^|[-_.]){re.escape(self.quantization.lower())}(?=[-.]|$)", name) is not None
+
+    @property
+    def model_label(self) -> str:
+        return f"{self.model} {self.quantization}" if self.quantization else self.model
+
+    @property
+    def menu_group(self) -> str:
+        return self.model_label if self.quantization and self.preset else ""
 
     def settings(self, model, url: str | None = None):
         """このロードセットで立ち上げるための :class:`r10.judge.server.Settings`。"""
@@ -142,22 +169,46 @@ class LoadSet:
         return Pointer(brain, method=self.pointing, style=self.style, check=self.check,
                        zooms=self.zooms, shown=self.shown)
 
+    def client(self, url, model):
+        from r10.judge.backend import JudgeUnavailable, Llama
+        if self.backend == "llama":
+            return Llama(url, timeout=self.request_timeout)
+        if self.backend == "jev-omni" and self.embedding:
+            from r10.judge.jev_omni import JevOmni
+            return JevOmni(url, head=Path(model).parent / self.head,
+                           timeout=self.request_timeout)
+        raise JudgeUnavailable(f"未対応のBackend・立ち上げ方: {self.backend}")
 
-POINTING_JA = {"direct": "座標 1 回", "zoom": "座標→拡大", "quarters": "4 分割"}
+
+POINTING_JA = {"direct": "座標 1 回", "zoom": "座標→拡大", "quarters": "4 分割", "marks": "印",
+               "quarters-fine": "4 分割（10段）"}
 
 # r10 が最初から用意する組み合わせ。数字は D-072 の実験と、2026-10-04 に調べた
 # 12GB の GPU での報告から。測り直したら、クリック性能テストの結果で選び直す。
 BUILTIN: tuple[LoadSet, ...] = (
+    # 2026-10-05、選ぶ頭を測る。JSONを書けないのでペットの献立から除く（D-077）。
+    LoadSet("jev-omni-q4-marks", "Jev-Omni Q4（印・測定専用）", "Jev-Omni-Q4_K_M",
+            backend="jev-omni", embedding=True, pet_compatible=False,
+            fit=True, context=4096, batch=2048, ubatch=1024,
+            extra=("--parallel", "1", "--cache-ram", "0", "--fit-target", "2048"),
+            pointing="marks", check=False, finished_margin=0.5),
+    LoadSet("jev-omni-q4-quarters", "Jev-Omni Q4（4分割・測定専用）", "Jev-Omni-Q4_K_M",
+            backend="jev-omni", embedding=True, pet_compatible=False,
+            fit=True, context=4096, batch=2048, ubatch=1024,
+            extra=("--parallel", "1", "--cache-ram", "0", "--fit-target", "2048"),
+            pointing="quarters", check=False, finished_margin=0.5),
     LoadSet("gemma-e4b", "gemma-4-E4B（標準）", "gemma-4-E4B-it",
             note="速い（1 問 1 秒前後）。耳あり。押す場所は苦手（D-072: 10/56）",
             gpu_layers=99, request_timeout=60.0),
     LoadSet("gemma-26b", "gemma-4-26B-A4B（標準）", "gemma-4-26B-A4B",
             note="中くらい（D-072 を正しい四角で採点し直して、拡大つきで 40/56・1 か所 5 秒）。耳なし",
             fit=True, ubatch=4096, batch=4096, context=16384),
-    LoadSet("qwen36-35b", "Qwen3.6-35B-A3B（標準）", "Qwen3.6-35B-A3B",
+    LoadSet("qwen36-35b", "Qwen3.6-35B-A3B Q4_K_M（標準）", "Qwen3.6-35B-A3B",
+            quantization="Q4_K_M", preset="標準",
             note="D-072 の実験で使った読み込み方（正しい四角で採点し直して、拡大つきで 53/56・1 か所 7 秒）。耳なし",
             fit=True, context=16384, finished_margin=1.0),
-    LoadSet("qwen36-35b-fast", "Qwen3.6-35B-A3B（速さ優先）", "Qwen3.6-35B-A3B",
+    LoadSet("qwen36-35b-fast", "Qwen3.6-35B-A3B Q4_K_M（速さ優先）", "Qwen3.6-35B-A3B",
+            quantization="Q4_K_M", preset="速さ優先",
             note="読み込みの単位を広げ、文脈の記憶を 8 ビットにし、画像を 1024px にする"
                  "（2026-10-04: 標準と同じ当たりで 37% 速かった）",
             fit=True, context=16384, ubatch=2048, batch=2048, flash_attn=True,
@@ -165,13 +216,26 @@ BUILTIN: tuple[LoadSet, ...] = (
             # 済んだかの見分け 21/21 で測ったすすめ（2026-10-04、基準 0〜1.0 のどれでも全問当たり）。
             # 測った回は runs/ に残り、別の PC へは運ばないので、既定にも入れておく
             finished_margin=0.5),
-    LoadSet("qwen36-35b-nocheck", "Qwen3.6-35B-A3B（確かめなし）", "Qwen3.6-35B-A3B",
+    LoadSet("qwen36-35b-nocheck", "Qwen3.6-35B-A3B Q4_K_M（確かめなし）", "Qwen3.6-35B-A3B",
+            quantization="Q4_K_M", preset="確かめなし",
             note="標準から、押す前の確かめ（2 回の問い合わせ）を外したもの",
             fit=True, context=16384, check=False, finished_margin=1.0),
     LoadSet("qwen38-flash", "Qwen3.8-Flash-Next（標準）", "Qwen3.8-Flash-Next",
             note="いちばん当たる（D-072 を採点し直して、座標 1 回で 56/56）が遅い（1 か所 17 秒）。耳なし",
             fit=True, context=16384, pointing="direct", start_timeout=1800.0,
             request_timeout=600.0, finished_margin=1.0),
+)
+
+# 2026-10-06、会社PCのファイル名にQwen_接頭辞があっても量子化ごとに選ぶ（D-080）。
+# 既存のQ4のidと設定は保ち、IQの測定と保存先を分ける。Q4の実測値をIQへ流用しない。
+BUILTIN += tuple(
+    replace(base, id=base.id.replace("qwen36-35b", f"qwen36-35b-{short}"),
+            name=base.name.replace("Q4_K_M", quantization), quantization=quantization,
+            finished_margin=2.0,
+            note="この量子化の当たり・時間・済んだかの差は未測定。"
+                 "運用設定はQ4と共通、済んだかの基準は未測定時の2.0。会社PCで測って選ぶ")
+    for quantization, short in (("IQ2_S", "iq2s"), ("IQ1_M", "iq1m"))
+    for base in BUILTIN if base.model == "Qwen3.6-35B-A3B" and base.quantization == "Q4_K_M"
 )
 
 
@@ -210,6 +274,5 @@ def recommended(loadsets: Iterable[LoadSet]) -> LoadSet | None:
 
 def default_for(model_path: str, loadsets: Iterable[LoadSet]) -> LoadSet | None:
     """前の r10 の設定（judge.json のモデル）に合う、いちばん先のロードセット。"""
-    name = Path(model_path or "").name.lower()
-    return next((ls for ls in loadsets if ls.model.lower() in name), None) if name else None
+    return next((ls for ls in loadsets if ls.matches(model_path)), None) if model_path else None
 

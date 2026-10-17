@@ -47,7 +47,7 @@ def test_the_menu_has_loadsets_and_the_click_test():
     labels = [i.label for i in items]
     assert labels[:2] == ["隠す", "右下に呼び戻す"] and labels[-1] == "終わる"
     heads = next(i for i in items if i.label.startswith("頭（ロードセット）"))
-    assert "Qwen3.6-35B-A3B（標準）" in heads.label
+    assert "Qwen3.6-35B-A3B Q4_K_M（標準）" in heads.label
     assert all(isinstance(c, MenuItem) for c in heads.children)
     bench = next(i for i in items if i.label == "クリック性能テスト")
     assert [c.label.split("（")[0] for c in bench.children if c.label][:4] == [
@@ -296,6 +296,27 @@ def test_a_chat_that_turns_out_to_be_work_is_taken_as_work(tmp_path, monkeypatch
     pet.brain = type("B", (), {"reply": lambda self, *a: Reply(False, "どういたしまして")})()
     pet.chat("ありがとう")
     assert pet.said[-1][0] == "どういたしまして" and len(pet.errands) == 1
+    assert pet.talk[-1] == "てるてる: どういたしまして"
+
+
+def test_character_name_matches_bubble_tray_and_model_introduction(monkeypatch):
+    from types import SimpleNamespace
+    from r10.identity import CHARACTER_NAME
+    from r10.loop.brain import DECIDE, REPLY
+    from r10.pet import tray, win32
+
+    painted = []
+    pet = SimpleNamespace(_listening=False, model="Qwen IQ1_M", paused=False,
+                          teaching=None, bubble=object(),
+                          _paint=lambda *args, **kw: painted.append(args),
+                          _show=lambda _: None, _layout=lambda: None)
+    monkeypatch.setattr(win32, "can_type", lambda *_: None)
+    Pet.say(pet, "idle", "こんにちは")
+    assert painted[0][3] == f"{CHARACTER_NAME}・Qwen IQ1_M"
+    assert CHARACTER_NAME == "てるてる" and tray.TIP == "てるてる（R10）"
+    assert "名前はてるてるです" in DECIDE and "名前はてるてるです" in REPLY
+    prompt = DECIDE.format(request="依頼", talk="", tree="", taught="", history="")
+    assert prompt.split("［頼まれたこと］", 1)[1].lstrip().startswith("依頼")
 
 
 def test_a_first_wake_picks_the_recommended_head_not_the_old_judge(monkeypatch):

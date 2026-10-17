@@ -19,12 +19,20 @@ python -m r10.cli clickbench run --loadset qwen36-35b          # 全部（244 �
 python -m r10.cli clickbench run --loadset qwen36-35b --quick  # 4 問に 1 問（済んだかは 3 問に 1 問）
 python -m r10.cli clickbench run --loadset qwen36-35b --only done  # 済んだかの見分けだけ（21 問）
 python -m r10.cli clickbench run --loadset qwen36-35b --only talk  # 話しかけの振り分けだけ（42 問）
+python -m r10.cli clickbench run --loadset qwen36-35b-iq2s-fast # IQ2_S（Q4のidとは別に記録）
+python -m r10.cli clickbench run --loadset qwen36-35b-iq1m-fast # IQ1_M（会社PCで同じ条件で比較）
+python -m r10.cli clickbench run --loadset jev-omni-q4-marks --only point # 選ぶだけの頭で指す
 python -m r10.cli clickbench run --loadset all                 # この PC の全部のロードセット
 python -m r10.cli clickbench report                            # 結果の表を開く
 ```
 
 ペットからは、通知領域の R10 のアイコンを右クリック →「クリック性能テスト」。
 結果は `runs/clickbench/`（追跡しない）に残り、`index.html` で並べて比べられます。
+
+選ぶだけのBackendは依頼のJSONを書けないので、依頼の問題を飛ばした数を記録します。
+Jev-Omniの試験手順は [docs/JEV_OMNI.md](../../docs/JEV_OMNI.md)。画像そのものを渡し、
+各判断の候補・確率・対数確率の差・時間と、各問後のGPU/RAM使用量を記録します。
+途中で判定器が使えなくなった回も保存し、回答無しを正解に数えません。
 
 ## 済んだかの見分け（D-074）
 

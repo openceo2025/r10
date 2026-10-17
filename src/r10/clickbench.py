@@ -379,11 +379,13 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
     from PIL import Image
 
     from r10.loop.pointer import png_of
+    from r10.judge.backend import JudgeUnavailable
 
     stop = stop or (lambda: False)
     total = len(items) + len(tasks) + len(dones) + len(talks)
     records: list[dict[str, Any]] = []
     pictures: dict[Path, Any] = {}
+    failed_native = False
 
     def picture(path: Path):
         if path not in pictures:
@@ -391,8 +393,23 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
         return pictures[path]
 
     _warm(brain, pointer)
+    def evidence(row):
+        trace = getattr(brain.backend, "trace", None)
+        if trace is not None:
+            row["decisions"] = list(trace)
+            trace.clear()
+            row["candidates"] = list(getattr(pointer, "last_candidates", []))
+        sampler = getattr(brain.backend, "resources", None)
+        if sampler:
+            try:
+                row["resources"] = sampler()
+            except Exception as exc:
+                row["resources_error"] = str(exc)
+    trace = getattr(brain.backend, "trace", None)
+    if trace is not None:
+        trace.clear()
     for item in items:
-        if stop():
+        if stop() or failed_native:
             break
         clock = time.perf_counter()
         error = ""
@@ -400,6 +417,7 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
             spot = pointer.find(picture(item.image), item.say)
         except Exception as exc:  # noqa: BLE001 - 1 問の失敗で全体を止めない
             spot, error = None, str(exc)[:200]
+            failed_native = isinstance(exc, JudgeUnavailable) and not getattr(brain.backend, "writes", True)
         took = time.perf_counter() - clock
         point = list(spot.point) if spot else None
         records.append({
@@ -410,10 +428,11 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
             "dist": distance(point, item.box), "sec": round(took, 2),
             "sure": None if spot is None else spot.sure, "how": spot.how if spot else "",
             "error": error})
+        evidence(records[-1])
         if progress:
             progress(len(records), total, records[-1])
     for task in tasks:
-        if stop():
+        if stop() or failed_native:
             break
         image = picture(task.image)
         clock = time.perf_counter()
@@ -435,10 +454,11 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
             "think": move.think if move else "", "point": point,
             "hit": any(inside(point, box) for box in task.boxes),
             "sec": round(took, 2), "decide_sec": round(decided, 2), "error": error})
+        evidence(records[-1])
         if progress:
             progress(len(records), total, records[-1])
     for case in dones:
-        if stop():
+        if stop() or failed_native:
             break
         clock = time.perf_counter()
         error, said_done, margin = "", False, 0.0
@@ -447,17 +467,20 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
                                                case.say, list(case.history))
         except Exception as exc:  # noqa: BLE001
             error = str(exc)[:200]
+            failed_native = isinstance(exc, JudgeUnavailable) and not getattr(brain.backend, "writes", True)
         score = margin if said_done else -margin
         records.append({
             "type": "done", "set": STANDARD, "page": case.page, "say": case.say,
             "history": list(case.history), "expected": case.done, "said": said_done,
             "margin": round(margin, 3), "score": round(score, 3),
-            "hit": said_done == case.done, "sec": round(time.perf_counter() - clock, 2),
+            # 2026-10-05、時間切れでFalseのまま残った問いを「まだ」の正解に数えていた。
+            "hit": not error and said_done == case.done, "sec": round(time.perf_counter() - clock, 2),
             "error": error})
+        evidence(records[-1])
         if progress:
             progress(len(records), total, records[-1])
     for talk in talks:
-        if stop():
+        if stop() or failed_native:
             break
         clock = time.perf_counter()
         error, choice, margin, scores = "", "", 0.0, {}
@@ -466,6 +489,7 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
             choice, margin, scores = intent.kind, intent.margin, intent.scores
         except Exception as exc:  # noqa: BLE001
             error = str(exc)[:200]
+            failed_native = isinstance(exc, JudgeUnavailable) and not getattr(brain.backend, "writes", True)
         records.append({
             "type": "talk", "set": STANDARD, "id": talk.id, "say": talk.say,
             "talk": list(talk.talk), "teaching": talk.teaching, "expected": list(talk.intents),
@@ -473,6 +497,7 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
             "scores": {k: round(v, 3) for k, v in scores.items()},
             "hit": choice in talk.intents, "sec": round(time.perf_counter() - clock, 2),
             "error": error})
+        evidence(records[-1])
         if progress:
             progress(len(records), total, records[-1])
     return records
@@ -485,6 +510,10 @@ def _warm(brain, pointer) -> None:
     from r10.loop.pointer import png_of
 
     try:
+        if not getattr(brain.backend, "writes", True):
+            brain.backend.decide("画像は空白ですか。", ["はい", "いいえ"],
+                                 images=[png_of(Image.new("RGB", (W, H), "white"), pointer.shown)])
+            return
         brain.where(png_of(Image.new("RGB", (W, H), "white"), pointer.shown), "画面の真ん中")
     except Exception:  # noqa: BLE001
         pass
@@ -526,6 +555,11 @@ def summarize(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     talks = [r for r in records if r["type"] == "talk"]
     if talks:
         out[TALK_KEY] = talk_summary(talks)
+    gaps = sorted(float(d["margin"]) for r in records for d in r.get("decisions", []))
+    if gaps:
+        out["判断の差"] = {"n": len(gaps), "min": min(gaps), "p10": _pct(gaps, 0.1),
+                           "median": statistics.median(gaps), "p90": _pct(gaps, 0.9),
+                           "max": max(gaps)}
     return out
 
 
@@ -563,21 +597,21 @@ def done_summary(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     「終わる」。正解が多い基準のうち、真ん中の値をすすめる（どちらの間違いにも寄せない）。
     """
     def correct(t: float) -> int:
-        return sum(1 for r in rows if (r["score"] >= t) == r["expected"])
+        return sum(1 for r in rows if not r.get("error") and (r["score"] >= t) == r["expected"])
 
     scores = {t: correct(t) for t in THRESHOLDS}
     best = max(scores.values())
     tops = [t for t, n in scores.items() if n == best]
     recommended = tops[len(tops) // 2]
-    finished_early = sum(1 for r in rows if r["score"] >= recommended and not r["expected"])
-    missed = sum(1 for r in rows if r["score"] < recommended and r["expected"])
+    finished_early = sum(1 for r in rows if not r.get("error") and r["score"] >= recommended and not r["expected"])
+    missed = sum(1 for r in rows if not r.get("error") and r["score"] < recommended and r["expected"])
     return {"n": len(rows), "hits": sum(1 for r in rows if r["hit"]),
             "rate": round(sum(1 for r in rows if r["hit"]) / len(rows), 3),
             "recommended": recommended, "best": best,
             "best_rate": round(best / len(rows), 3), "early": finished_early,
             "missed": missed, "sec_mean": _mean(r["sec"] for r in rows),
-            "done_scores": sorted(r["score"] for r in rows if r["expected"]),
-            "open_scores": sorted(r["score"] for r in rows if not r["expected"])}
+            "done_scores": sorted(r["score"] for r in rows if r["expected"] and not r.get("error")),
+            "open_scores": sorted(r["score"] for r in rows if not r["expected"] and not r.get("error"))}
 
 
 def recommended_margin(loadset_id: str, minimum: int = 10) -> float | None:
@@ -670,6 +704,9 @@ def measure(loadset, *, brain=None, quick_only: bool = False, which: str = "all"
         log(f"立ち上げ {time.perf_counter() - clock:.0f} 秒")
     pointer = loadset.pointer(brain)
     items, tasks = load(which)
+    skipped_tasks = 0
+    if not getattr(brain.backend, "writes", True):
+        skipped_tasks, tasks = len(tasks), []
     if quick_only:
         items, tasks = quick(items, tasks)
     dones = load_done(quick_only)
@@ -678,6 +715,8 @@ def measure(loadset, *, brain=None, quick_only: bool = False, which: str = "all"
         items, tasks, talks = [], [], []
     if only == "talk":
         items, tasks, dones = [], [], []
+    if only == "point":
+        tasks, dones, talks = [], [], []
     records = run(brain, pointer, items, tasks, dones=dones, talks=talks, progress=progress,
                   stop=stop)
     meta = {
@@ -685,8 +724,10 @@ def measure(loadset, *, brain=None, quick_only: bool = False, which: str = "all"
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now().isoformat(timespec="seconds"),
         "complete": len(records) == len(items) + len(tasks) + len(dones) + len(talks),
+        "skipped_tasks": skipped_tasks,
         "loadset": loadset.as_json(), "model": brain.describe(),
-        "command": _command(server.port() if server else 8089),
+        "command": _command(server.port() if server else int(
+            getattr(brain.backend, "url", "http://localhost:8089").rsplit(":", 1)[-1])),
         "llama_cpp": _llama_version(), "gpu": _gpu(),
         "r10": _commit(), "host": socket.gethostname(),
     }
@@ -1032,7 +1073,7 @@ def estimate_minutes(loadset_id: str, quick_only: bool) -> float | None:
     return round(seconds / 60, 1)
 
 
-def count(quick_only: bool = False, only: str = "") -> int:
+def count(quick_only: bool = False, only: str = "", *, writes: bool = True) -> int:
     items, tasks = load("all")
     if quick_only:
         items, tasks = quick(items, tasks)
@@ -1041,7 +1082,9 @@ def count(quick_only: bool = False, only: str = "") -> int:
         return len(dones)
     if only == "talk":
         return len(talks)
-    return len(items) + len(tasks) + len(dones) + len(talks)
+    if only == "point":
+        return len(items)
+    return len(items) + (len(tasks) if writes else 0) + len(dones) + len(talks)
 
 
 # ---------------------------------------------------------------------------
@@ -1105,6 +1148,7 @@ def lineup(mode: str) -> list[Column]:
     done_keys = {("done", c.page, c.say) for c in load_done(mode == QUICK)}
     talk_keys = {("talk", c.id) for c in load_talk()}
     chosen: dict[str, Column] = {}
+    partials: dict[str, Column] = {}
     dones: dict[str, list[dict[str, Any]]] = {}
     talks: dict[str, list[dict[str, Any]]] = {}
     all_runs = runs()
@@ -1115,6 +1159,9 @@ def lineup(mode: str) -> list[Column]:
         if meta.get("bench") != VERSION or not loadset_id:
             continue
         records = _records(folder)
+        if (loadset_id not in partials and meta.get("complete")
+                and (meta.get("skipped_tasks") or meta.get("only") in ("talk", "done"))):
+            partials[loadset_id] = Column(folder, meta, summarize(records), loadset_id == newest)
         if loadset_id not in dones and done_keys:
             # 済んだかの見分けは、その組でいちばん新しく測った回から（見分けだけの回でもよい）
             mine = [r for r in records if _key(r) in done_keys]
@@ -1128,9 +1175,15 @@ def lineup(mode: str) -> list[Column]:
         if loadset_id in chosen:
             continue
         records = [r for r in records if _key(r) in keys]
-        if {_key(r) for r in records} != keys:
+        expected = keys
+        if meta.get("skipped_tasks"):
+            expected = {k for k in keys if k[0] == "point" and k[1] == STANDARD}
+            records = [r for r in records if _key(r) in expected]
+        if {_key(r) for r in records} != expected:
             continue  # 足りない（途中で止めた・手早くの回を全部で比べようとした）
         chosen[loadset_id] = Column(folder, meta, summarize(records), loadset_id == newest)
+    for loadset_id, column in partials.items():
+        chosen.setdefault(loadset_id, column)
     for loadset_id, column in chosen.items():
         if loadset_id in dones:
             column.summary["済んだか"] = done_summary(dones[loadset_id])
@@ -1201,7 +1254,7 @@ def _rows(columns: Sequence[Column]) -> list[tuple[str, Callable[[dict[str, Any]
 def compare_table(mode: str) -> str:
     columns = lineup(mode)
     title = "全部の問題で比べる" if mode == FULL else "手早くの問題で比べる"
-    note = ("全部を測りきった回だけ。" if mode == FULL else
+    note = ("各列の測定範囲を測りきった回だけ。選ぶだけの頭は標準の指す力・振り分け・済んだかを並べ、未測定は —。" if mode == FULL else
             "全部を測った回も、手早くの問題（4 問に 1 問）ぶんだけで採点し直して並べる。")
     if not columns:
         return f"<h2>{title}</h2><p class='mute'>{note}まだ比べられる回がありません。</p>"
@@ -1209,7 +1262,8 @@ def compare_table(mode: str) -> str:
     for c in columns:
         ls = c.meta.get("loadset", {})
         badge = "<span class='badge'>いま測った</span><br>" if c.newest else ""
-        kind = "手早く" if c.meta.get("quick") else "全部"
+        kind = "手早く" if c.meta.get("quick") else {
+            "point": "指す力", "talk": "振り分け", "done": "済んだか"}.get(c.meta.get("only"), "全部")
         when = c.meta.get("started", "")[5:16].replace("T", " ")
         head.append(f"<th class='col'>{badge}<a href='{c.folder.name}/report.html'>"
                     f"{escape(ls.get('name', ''))}</a><br><span class='mute'>{escape(when)}・"

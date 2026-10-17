@@ -5,13 +5,16 @@
 ここでは**モデルが画面を見て場所を言う**。前に押した絵があれば「前はこう
 見えた」と添えて見せるだけで、照合はしない。
 
-探し方は 3 つ。どれが効くかはモデルで違うので、実験で決める
+既存の探し方は 3 つ。どれが効くかはモデルで違うので、実験で決める
 （``tools/pointing/try_pointing.py``、D-072）。
 
 ``direct``    画面全体を見せて、座標を 1 回言わせる
 ``zoom``      ``direct`` のあと、その周りを切り出して拡大し、もう一度言わせる。
               大きな画面の上の小さなボタンは、1 回目では数十 px ずれる
 ``quarters``  画面を 4 つに割って選ばせ、繰り返す（D-059、:mod:`r10.judge.locate`）
+
+測定専用に ``marks``（OCRの箱に番号の印）と ``quarters-fine``（10段の分割）も
+ある。文章を書けない頭をペットに入れる前の測定だけに使う（D-077）。
 
 最後に、押す点の周りに赤い丸を描いて「ここは○○ですか」と 2 択で聞く
 （:meth:`Pointer.confirm`）。2 択なので、以前の判定器の「確率で比べる」が
@@ -26,8 +29,8 @@ from typing import Any, Callable, Sequence
 
 from r10.judge.locate import Box
 
-DIRECT, ZOOM, QUARTERS = "direct", "zoom", "quarters"
-METHODS = (DIRECT, ZOOM, QUARTERS)
+DIRECT, ZOOM, QUARTERS, MARKS, QUARTERS_FINE = "direct", "zoom", "quarters", "marks", "quarters-fine"
+METHODS = (DIRECT, ZOOM, QUARTERS, MARKS, QUARTERS_FINE)
 SHOWN = 1280  # モデルに見せる絵の長辺
 ZOOM_PART = 1 / 3  # 拡大して見せる範囲（画面の幅・高さに対する割合）
 YES, NO = "はい", "いいえ"
@@ -61,6 +64,7 @@ class Pointer:
         self.zooms = max(1, int(zooms))  # 拡大して言い直させる回数（1 回ごとに 1/3 へ）
         self.shown = int(shown) or SHOWN  # モデルに見せる画像の長辺（ロードセットで変える）
         self._judge = None
+        self.last_candidates = []
 
     def find(self, image, target: str, *, origin: tuple[int, int] = (0, 0),
              refs: Sequence[bytes] = (), watch: Watch | None = None,
@@ -74,7 +78,9 @@ class Pointer:
         だいたいで足りるとき）。
         """
         watch = watch or (lambda _kind, _where: None)
-        if self.method == QUARTERS and not rough:
+        if self.method == MARKS:
+            spot = self._marks(image, target, origin)
+        elif self.method in (QUARTERS, QUARTERS_FINE) and (not rough or not getattr(self.brain.backend, "writes", True)):
             spot = self._quarters(image, target, origin)
         else:
             spot = self._direct(image, target, origin, refs, watch, rough)
@@ -111,11 +117,21 @@ class Pointer:
     def _quarters(self, image, target: str, origin) -> Spot | None:
         from r10.judge.locate import locate
 
-        found = locate(self.judge(), image, target, origin=origin)
+        # 2026-10-05、6段の区画の中心はベルの正解から2px外れた。既存設定は残し、
+        # 測定専用の細かい道だけ10段・最小8pxまで割る（D-077）。
+        detail = {"max_depth": 10, "smallest": 8} if self.method == QUARTERS_FINE else {}
+        found = locate(self.judge(), image, target, origin=origin, **detail)
         if found.point is None:
             return None
         x, y = found.point
-        return Spot(x, y, "4 分割", note=found.describe())
+        return Spot(x, y, "4 分割（細かく）" if detail else "4 分割", note=found.describe())
+
+    def _marks(self, image, target, origin):
+        from r10.judge.mark_pointer import choose_mark
+        point, candidates = choose_mark(self.judge(), image, target, shown=self.shown)
+        self.last_candidates = candidates
+        return (Spot(point[0] + origin[0], point[1] + origin[1], "印")
+                if point is not None else None)
 
     # -- 確かめる -------------------------------------------------------------
 
@@ -135,6 +151,8 @@ class Pointer:
                 f"赤い丸の真ん中にあるのは「{target}」ですか。", [YES, NO],
                 images=[png_of(picture, self.shown)], allow_ask=False, kind="押す場所の確かめ")
         except Exception:  # noqa: BLE001 - 確かめられなくても、探した点は使える
+            if not getattr(self.brain.backend, "writes", True):
+                raise
             return None
         return decision.margin if decision.choice == YES else -decision.margin
 

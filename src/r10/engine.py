@@ -34,6 +34,7 @@ from r10.matching import (
     contains_similarity,
     find,
     fused_candidates,
+    narrow,
     snap,
 )
 from r10.normalize import normalize, to_minutes, to_number
@@ -44,7 +45,7 @@ VERBS = (
     "launch", "window", "click", "click_near", "click_cell", "type", "paste",
     "key", "wait", "wait_gone", "scroll", "scroll_until", "read", "verify",
     "confirm", "sleep", "uses", "image", "judge", "point", "browser", "copy",
-    "verify_account", "verify_posted",
+    "verify_account", "verify_posted", "verify_article",
 )
 MODIFIERS = (
     "say", "timeout", "retry", "optional", "in_section", "until",
@@ -76,9 +77,17 @@ POINT_KEYS = ("what", "in_section", "unsure")
 # `browser` は**登録したアカウントのプロファイルで、URL を新しいタブに開く**（D-063）。
 BROWSER_KEYS = ("account", "url", "title", "as")
 # `copy` は**入力欄の中身を全部コピーして読む**（完全一致で確かめるため、D-063）。
-COPY_KEYS = ("name", "after")
+COPY_KEYS = ("name", "after", "visible")
+# `paste: {markdown:}` は**書式付きで貼る**（note の本文、D-083）。`as` に、貼った
+# 本文が欄に入ったときの形（照合用、r10.article.visible）を入れる。
+PASTE_KEYS = ("markdown", "as")
+# `verify_account` の形。`prefix` は ID の前に付く印（X は "@"）。空なら、文字の
+# かたまり全体が ID（note の設定のページは「note ID」の下に ID だけを出す）。
+ACCOUNT_KEYS = ("handle", "area", "prefix")
 # `verify_posted` は**投稿が載ったことを、自分のページで確かめる**（D-065）。
 POSTED_KEYS = ("text", "handle", "url")
+# `verify_article` は**公開された記事を、そのページで確かめる**（note、D-083）。
+ARTICLE_KEYS = ("url", "title", "as")
 # 人が確かめられる数に抑える。これを超える表は where で絞ってもらう。
 MAX_MARKS = 20
 DEFAULT_TIMEOUT = 10.0
@@ -607,6 +616,46 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
                 out.append(Diagnostic(
                     "error", "copy は読んだ中身を入れる名前です（例: copy: 入力欄の中身）",
                     where))
+        elif step.verb == "paste" and isinstance(step.argument, dict):
+            spec = step.argument
+            unknown = set(spec) - set(PASTE_KEYS)
+            if unknown:
+                out.append(Diagnostic(
+                    "error", f"paste の不明なキー: {', '.join(sorted(unknown))}", where))
+            if not str(spec.get("markdown") or "").strip():
+                out.append(Diagnostic(
+                    "error", 'paste は貼る文字か {markdown: "${input.本文}", as:} です', where))
+        elif step.verb == "verify_account" and isinstance(step.argument, dict):
+            spec = step.argument
+            unknown = set(spec) - set(ACCOUNT_KEYS)
+            if unknown:
+                out.append(Diagnostic(
+                    "error", f"verify_account の不明なキー: {', '.join(sorted(unknown))}",
+                    where))
+            if not str(spec.get("handle") or "").strip():
+                out.append(Diagnostic("error", "verify_account に handle がありません", where))
+            if str(spec.get("area") or "left_bottom") not in AREAS:
+                out.append(Diagnostic(
+                    "error", f"verify_account の area は {' / '.join(AREAS)} です", where))
+        elif step.verb == "verify_article":
+            spec = step.argument
+            if not isinstance(spec, dict) or not str(spec.get("url") or "").strip():
+                out.append(Diagnostic(
+                    "error", 'verify_article は {url: "https://note.com/…/n/", title:, as:} です',
+                    where))
+            else:
+                unknown = set(spec) - set(ARTICLE_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"verify_article の不明なキー: {', '.join(sorted(unknown))}",
+                        where))
+                if not str(spec.get("url")).startswith(("https://", "${")):
+                    out.append(Diagnostic(
+                        "error", "verify_article の url は https:// で始めます", where))
+                if not str(spec.get("title") or "").strip():
+                    out.append(Diagnostic(
+                        "error", "verify_article に title（ページで確かめる題名）がありません",
+                        where))
         elif step.verb == "verify_posted":
             spec = step.argument
             if not isinstance(spec, dict) or not str(spec.get("text") or "").strip():
@@ -673,6 +722,10 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
             produced.add(str(spec.get("name") if isinstance(spec, dict) else spec))
         elif step.verb == "browser" and isinstance(step.argument, dict):
             produced.add(str(step.argument.get("as") or "アカウント"))
+        elif step.verb == "verify_article" and isinstance(step.argument, dict):
+            produced.add(str(step.argument.get("as") or "記事のURL"))
+        elif step.verb == "paste" and isinstance(step.argument, dict) and step.argument.get("as"):
+            produced.add(str(step.argument["as"]))
     for name in scenario.outputs:
         if name not in produced:
             out.append(
@@ -1187,7 +1240,12 @@ class Runner:
         return "\n".join(lines)
 
     def _do_click(self, step: Step) -> str:
-        box, _ = self._require(step, step.argument, f"click {step.argument!r}")
+        result, region, _ = self._find(step, step.argument)
+        if not result.ok or result.box is None:
+            raise StepFailure(describe(step, f"click {step.argument!r}", result, region),
+                              reason=result.status.value)
+        # OCR が隣のボタンとつないで読んだら、その真ん中ではなく探した文字の所を押す
+        box = narrow(result.box, result.needle)
         x, y = box.center
         if self.dry:
             return f"解決: 「{box.text}」 ({x}, {y})"
@@ -1259,19 +1317,34 @@ class Runner:
         spec = expand_deep(step.argument, self.ctx)
         handle = str(spec.get("handle") if isinstance(spec, dict) else spec).strip()
         area = str(spec.get("area", "left_bottom")) if isinstance(spec, dict) else "left_bottom"
+        # note は @ID を出さない。設定のページに ID だけが出る（prefix: ""、D-083）
+        prefix = "@"
+        if isinstance(spec, dict) and spec.get("prefix") is not None:
+            prefix = str(spec.get("prefix"))
         handle = handle.lstrip("@")
         if not handle:
             raise StepFailure(f"✗ {step.label}: 照合する @ID がありません", reason="parse")
-        screen = self._look()
-        region = self.capture_region
-        seen = handles_in(screen.boxes, region, area)
-        if _same_handle(handle, seen):
-            return f"@{handle} を確かめました"
+        # 一致するまで読み直す。note の設定のページは、左の一覧が出てから
+        # ID の欄が遅れて出る（実機: 「お支払先」の直後に読むと ID が無かった）。
+        # 別のアカウントの ID はいくら待っても一致しないので、締め切りで止まる。
+        deadline = self.clock() + step.timeout
+        fresh = False
+        while True:
+            screen = self._look(fresh=fresh)
+            seen = handles_in(screen.boxes, self.capture_region, area, prefix)
+            if _same_handle(handle, seen, underscore=prefix != ""):
+                return f"{prefix}{handle} を確かめました"
+            if self.dry or self.clock() >= deadline:
+                break
+            self.sleeper(POLL_INTERVAL)
+            self._checkpoint()
+            fresh = True
         if self.dry:
-            return f"（dry: @{handle} は画面に見えていません。見えたもの: {seen}）"
+            return f"（dry: {prefix}{handle} は画面に見えていません。見えたもの: {seen}）"
         raise StepFailure(
-            f"✗ {step.label}: アカウントが @{handle} であることを確かめられません\n"
-            f"  画面（{AREAS.get(area, area)}）に見えた @ID: {'、'.join(seen) or 'なし'}\n"
+            f"✗ {step.label}: アカウントが {prefix}{handle} であることを確かめられません\n"
+            f"  画面（{AREAS.get(area, area)}）に見えた ID: "
+            f"{'、'.join(prefix + h for h in seen) or 'なし'}\n"
             "  違うアカウントで投稿しないよう、ここで止めました。\n"
             "  対処: 窓を広げて左下にアカウントが出るようにするか、登録した"
             "プロファイルと @ID の組み合わせを確かめてください",
@@ -1339,6 +1412,98 @@ class Runner:
             "投稿し直さず、人が画面で確かめてください",
             reason="not_confirmed")
 
+    def _do_verify_article(self, step: Step) -> str:
+        """``verify_article: {url:, title:, as:}`` — 記事が**公開された**ことを確かめる。
+
+        note で「投稿する」を押し、公開の知らせの窓を待ったあとに使う（D-083）。
+
+        1. アドレス欄の URL を読む（ctrl+l → 全部コピー → esc）。``url``
+           （``https://note.com/{note ID}/n/``）の下の記事の URL か、公開設定の
+           画面（``editor.note.com/notes/{鍵}/publish/``）になるまで待つ。note は
+           投稿しても公開設定の画面に残る（実機、2026-10-17）ので、そこでは鍵を
+           取って ``url`` + 鍵 を記事の URL とする。編集画面（``/edit/``）や、
+           問い合わせの付いた下書きのプレビューは通さない
+        2. その URL を開き、ページに**題名の書き出し**が出ることを確かめる
+        3. もう一度アドレス欄を読み、まだその URL（**登録した ID の下**）に
+           いることを確かめる。別の場所へ移されていたら成功としない
+        4. URL を ``as``（既定「記事のURL」）に入れる——Publisher に返す
+
+        確かめられなければ止まる。押したあとなので「公開したかもしれない」。
+        """
+        from r10.article import article_url, published_key
+        from r10.input import InputError
+
+        spec = expand_deep(step.argument, self.ctx)
+        prefix = str(spec.get("url") or "").strip()
+        head = posted_head(str(spec.get("title") or ""))
+        name = str(spec.get("as") or "記事のURL")
+        if not prefix.startswith("https://"):
+            raise StepFailure(f"✗ {step.label}: url は https:// で始めます", reason="parse")
+        if not head:
+            raise StepFailure(
+                f"✗ {step.label}: 題名に、画面の文字で確かめられる部分がありません",
+                reason="unverifiable")
+        if self.dry:
+            return f"（dry のため確かめません: {prefix}…）"
+
+        def address() -> str:
+            self.hands.key("ctrl+l")
+            try:
+                return self.hands.copy_all(after="escape")
+            except InputError:
+                return ""
+
+        def unconfirmed(what: str, seen: str) -> StepFailure:
+            shown = seen.strip()[:120] if seen.strip().startswith("http") else "（読めません）"
+            return StepFailure(
+                f"✗ {step.label}: {what}\n"
+                f"  待った URL: {prefix}（記事の鍵）\n"
+                f"  アドレス欄: {shown}\n"
+                "  公開したかどうか r10 には分かりません。二重に公開しないよう、自動で"
+                "やり直さず、人が画面で確かめてください",
+                reason="not_confirmed")
+
+        deadline = self.clock() + step.timeout
+        url, last = "", ""
+        while True:
+            last = address()
+            key = published_key(last)
+            url = article_url(last, prefix) or (article_url(prefix + key, prefix) if key else "")
+            if url or self.clock() >= deadline:
+                break
+            self.sleeper(POLL_INTERVAL * 2)
+            self._checkpoint()
+        if not url:
+            raise unconfirmed("公開された記事の URL を確かめられません", last)
+        self.hands.key("ctrl+l")
+        self.hands.paste(url)
+        self.hands.key("enter")
+        self.eyes.blink()
+        target = normalize(head)
+        floor = MatchPolicy().min_score(target)
+        deadline = max(deadline, self.clock() + 10.0)
+        while True:
+            screen = self._look(fresh=True)
+            scoped = screen.within(self.capture_region) if self.capture_region else screen
+            if any(contains_similarity(normalize(box.text), target) >= floor
+                   for box in fused_candidates(scoped)):
+                break
+            if self.clock() >= deadline:
+                raise StepFailure(
+                    f"✗ {step.label}: 記事のページに題名が見つかりません\n"
+                    f"  開いたページ: {url}\n"
+                    "  公開したかどうか r10 には分かりません。自動でやり直さず、人が"
+                    "画面で確かめてください",
+                    reason="not_confirmed")
+            self.sleeper(POLL_INTERVAL)
+            self._checkpoint()
+        landed = address()
+        if article_url(landed, prefix) != url:
+            raise unconfirmed(f"記事のページ（{url}）に留まっていません", landed)
+        self.reads[name] = url
+        self.ctx.reads[name] = url
+        return f"公開された記事を確かめました: {url}"
+
     def _do_copy(self, step: Step) -> str:
         """``copy: 名前`` — いまの入力欄の中身を全部コピーして ``名前`` に入れる。
 
@@ -1351,6 +1516,9 @@ class Runner:
         spec = step.argument
         name = str(spec.get("name") if isinstance(spec, dict) else spec).strip()
         after = str(spec.get("after", "end")) if isinstance(spec, dict) else "end"
+        # visible: true は書式付きの欄（note の本文）。空行・箇条書きの印を
+        # そろえてから入れる（字は寄せない、r10.article.visible）。
+        loose = bool(spec.get("visible")) if isinstance(spec, dict) else False
         if self.dry:
             return f"（dry のためコピーしません: {name}）"
         try:
@@ -1358,6 +1526,10 @@ class Runner:
         except InputError as exc:
             raise StepFailure(f"✗ {step.label}: {exc}", reason="not_found") from exc
         text = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        if loose:
+            from r10.article import visible
+
+            text = visible(text)
         self.reads[name] = text
         self.ctx.reads[name] = text
         return f"{name}: {len(text)} 文字"
@@ -1584,10 +1756,39 @@ class Runner:
         return repr(text)
 
     def _do_paste(self, step: Step) -> str:
+        if isinstance(step.argument, dict):
+            return self._do_paste_markdown(step)
         text = str(expand(step.argument, self.ctx))
         self.hands.paste(text)
         self.eyes.blink()
         return repr(text)
+
+    def _do_paste_markdown(self, step: Step) -> str:
+        """``paste: {markdown: "${input.本文}", as: 名前}`` — 書式付きで貼る（D-083）。
+
+        note の本文欄は書式付きの欄で、文字だけを貼ると見出しも箇条書きも消える。
+        本文（Markdown）を HTML にしてクリップボードに入れて貼る。``as`` には、
+        貼った本文が欄に入ったときの形（:func:`r10.article.visible`）を入れる。
+        ``copy: {name:, visible: true}`` で読んだ欄の中身と ``verify`` で比べる。
+
+        本文はログに書かない（文字数だけ）。
+        """
+        from r10 import article
+
+        spec = expand_deep(step.argument, self.ctx)
+        markdown = str(spec.get("markdown") or "")
+        name = str(spec.get("as") or "").strip()
+        refused = article.problems(markdown)
+        if refused:
+            raise StepFailure(f"✗ {step.label}: {refused[0]}", reason="unsupported")
+        fragment, text = article.render(markdown)
+        if name:
+            expected = article.visible(text)
+            self.reads[name] = expected
+            self.ctx.reads[name] = expected
+        self.hands.paste_html(fragment, text)
+        self.eyes.blink()
+        return f"<本文 {len(markdown)} 文字を書式付きで貼りました>"
 
     def _do_key(self, step: Step) -> str:
         combo = str(expand(step.argument, self.ctx))
@@ -2200,6 +2401,8 @@ class Runner:
             return Status.OK, self._do_verify_account(step)
         if verb == "verify_posted":
             return Status.OK, self._do_verify_posted(step)
+        if verb == "verify_article":
+            return Status.OK, self._do_verify_article(step)
         if verb == "click_near":
             return Status.OK, self._do_click_near(step)
         if verb == "click_cell":
@@ -2225,26 +2428,74 @@ class Runner:
 
 AREAS = {"left_bottom": "左下", "anywhere": "窓全体"}
 _HANDLE = re.compile(r"@([A-Za-z0-9_]{1,30})")
+_BARE_HANDLE = re.compile(r"^([A-Za-z0-9_]{3,30})$")
 # OCR が取り違える字だけを寄せる。これ以外の違いは違うアカウントとみなす。
 _LOOKALIKE = str.maketrans({"0": "o", "1": "l", "i": "l"})
 
 
-def handles_in(boxes, region, area: str = "left_bottom") -> list[str]:
-    """画面の文字から @ID を拾う。``area`` の中の箱だけ。"""
+def handles_in(boxes, region, area: str = "left_bottom", prefix: str = "@") -> list[str]:
+    """画面の文字から ID を拾う。``area`` の中の箱だけ。
+
+    ``prefix`` は ID の前に付く印。X は ``@``。空なら、文字のかたまり**全体**が
+    ID の形のときだけ拾う（note の設定のページ。実測で「note ID」の下に
+    「joyous_fenne1522」とだけ読めた）。文の中の英数字は拾わない。OCR は同じ ID
+    を「joyous」「fenne1522」と _ で割って読むこともあったので、同じ行で隣り
+    合う ID の形のかたまりは _ でつないだものも拾う。
+    """
+    if prefix == "":
+        return _bare_handles(boxes)
+    if prefix == "@":
+        pattern = _HANDLE
+    else:
+        pattern = re.compile(
+            re.escape(prefix.replace(" ", "")) + r"([A-Za-z0-9_]{1,30})", re.IGNORECASE)
     out: list[str] = []
     for box in boxes:
         if region is not None and area == "left_bottom":
             if box.x > region.x + region.w * 0.35 or box.y < region.y + region.h * 0.6:
                 continue
-        for found in _HANDLE.findall(box.text.replace(" ", "")):
+        for found in pattern.findall(box.text.replace(" ", "")):
             if found not in out:
                 out.append(found)
     return out
 
 
-def _same_handle(expected: str, seen: list[str]) -> bool:
-    key = expected.lower().translate(_LOOKALIKE)
-    return any(token.lower().translate(_LOOKALIKE) == key for token in seen)
+def _bare_handles(boxes) -> list[str]:
+    """文字のかたまり全体が ID の形のものを拾い、同じ行で隣り合うものはつなぐ。"""
+    tokens = sorted((b for b in boxes if _BARE_HANDLE.match(b.text.replace(" ", ""))),
+                    key=lambda b: (b.y, b.x))
+    out: list[str] = []
+    run: list = []
+
+    def flush() -> None:
+        if len(run) > 1:
+            joined = "_".join(b.text.replace(" ", "") for b in run)
+            if joined not in out:
+                out.append(joined)
+        run.clear()
+
+    for box in tokens:
+        text = box.text.replace(" ", "")
+        if text not in out:
+            out.append(text)
+        if run:
+            last = run[-1]
+            same_line = abs((box.y + box.h / 2) - (last.y + last.h / 2)) <= max(box.h, last.h) / 2
+            near = 0 <= box.x - (last.x + last.w) <= max(box.h, last.h) * 2
+            if not (same_line and near):
+                flush()
+        run.append(box)
+    flush()
+    return out
+
+
+def _same_handle(expected: str, seen: list[str], *, underscore: bool = True) -> bool:
+    """``underscore=False`` は _ を見ない（OCR が _ を落とす・割り目にする note の ID）。"""
+    def key(text: str) -> str:
+        text = text.lower().translate(_LOOKALIKE)
+        return text if underscore else text.replace("_", "")
+
+    return any(key(token) == key(expected) for token in seen)
 
 
 # ---------------------------------------------------------------------------
