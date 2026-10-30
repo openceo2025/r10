@@ -48,6 +48,9 @@ class Record:
     text_length: int = 0
     title: str = ""  # note の題名。本文と同じく、終わったら消す
     existing_draft: dict[str, Any] = field(default_factory=dict)
+    # 画像 1 枚の指し方（D-086）。中身は持たない。走らせる直前に確かめて写した先が media_copy
+    media: list[dict[str, Any]] = field(default_factory=list)
+    media_copy: str = ""
     expected_handle: str = ""
     resume_hint: dict[str, Any] = field(default_factory=dict)
     owner_authorization: dict[str, Any] = field(default_factory=dict)
@@ -126,6 +129,7 @@ class Store:
                             text=publication.text, text_length=len(publication.text),
                             title=publication.title,
                             existing_draft=publication.content.get("existing_draft") or {},
+                            media=[dict(item) for item in publication.media],
                             expected_handle=publication.expected_handle,
                             owner_authorization=publication.owner_authorization)
             if publication.owner_authorization:
@@ -133,6 +137,18 @@ class Store:
                 # executor. A lost/corrupt queue file can never spend it again.
                 record.owner_decision_id = self.owner_ledger.claim(record, publication.owner_authorization)
             return self._write(record), True
+
+    def keep_media(self, record: Record, data: bytes) -> Path:
+        """確かめた画像のバイト列を、この記録の横に写す（走らせる手順はこれを使う）。"""
+        item = record.media[0]
+        suffix = ".png" if item["mime_type"] == "image/png" else ".jpg"
+        folder = self.where / "media"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{record.request_id}{suffix}"
+        scratch = path.with_suffix(suffix + ".tmp")
+        scratch.write_bytes(data)
+        scratch.replace(path)
+        return path
 
     def remember_refusal(self, publication: Publication, refusal: Refusal) -> Record:
         """受け付けたうえで人に回す／断るものも、記録として残す（冪等のため）。"""

@@ -144,21 +144,33 @@ def test_content_that_does_not_match_the_approved_fingerprint_is_refused(desk):
     assert code == 422 and answer["error"]["code"] == "content_fingerprint_mismatch"
 
 
+IMAGE_ITEM = {"asset_id": "a1", "filename": "a.png", "mime_type": "image/png",
+              "size_bytes": 10, "sha256": "a" * 64, "rights_confirmed": True,
+              "role": "attachment", "path": "C:/images/a.png"}
+
+
 def test_a_media_hash_that_differs_is_refused(desk):
     """メディアの sha256 は指紋に入る。すり替わったら一致しない。"""
-    item = {"asset_id": "a1", "filename": "a.png", "mime_type": "image/png",
-            "size_bytes": 10, "sha256": "aa", "rights_confirmed": True}
+    item = dict(IMAGE_ITEM)
     body = request(media=[item])
     body["execution"]["content_fingerprint"] = protocol.content_fingerprint(
-        body["content"], [dict(item, sha256="bb")])
+        body["content"], [dict(item, sha256="b" * 64)])
     code, answer = send(desk, body)
     assert answer["error"]["code"] == "content_fingerprint_mismatch"
 
 
-def test_x_with_media_is_refused_rather_than_posting_the_text_alone(desk):
-    item = {"asset_id": "a1", "filename": "a.png", "mime_type": "image/png",
-            "size_bytes": 10, "sha256": "aa", "rights_confirmed": True}
-    body = request(media=[item])
+def test_x_with_an_image_but_no_image_procedure_goes_to_a_person_not_text_alone(desk):
+    """画像の手順が無ければ、本文だけを投稿せず人に回す（D-086）。"""
+    body = request(media=[dict(IMAGE_ITEM)])
+    body["execution"]["content_fingerprint"] = protocol.content_fingerprint(
+        body["content"], body["media"])
+    code, answer = send(desk, body)
+    assert code == 200 and answer["status"] == "manual_required"
+    assert answer["error"]["code"] == "no_procedure" and desk.store.waiting() == []
+
+
+def test_x_with_two_images_is_refused_rather_than_dropping_one(desk):
+    body = request(media=[dict(IMAGE_ITEM), dict(IMAGE_ITEM, asset_id="a2")])
     body["execution"]["content_fingerprint"] = protocol.content_fingerprint(
         body["content"], body["media"])
     code, answer = send(desk, body)

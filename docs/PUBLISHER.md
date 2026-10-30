@@ -112,7 +112,7 @@ Publisher で最終承認したあとで、R10 に「いま投稿して」と頼
       "required": ["destination.account_ref", "content.text",
                    "execution.content_fingerprint", "execution.package_fingerprint",
                    "execution.approved_at"],
-      "media": {"supported": false, "reason": "メディア添付の手順を確かめるまで受け付けません"},
+      "media": {"supported": false, "status": "manual_required", "reason": "x の手順（elements/x/画像つきで投稿する）は、まだ実機で確かめていません（…）", "screen_verified": false, "max_items": 1, "roles": ["attachment"], "mime_types": ["image/jpeg", "image/png"], "max_bytes": 5242880, "fields": ["asset_id", "…"]},
       "limits": {"text_weighted_length": 280, "long_post_option": "platform_options.x_long_post"},
       "accounts": [{"account_ref": "x-openceo", "handle": "openceo2025", "status": "registered"}],
       "auth": {"method": "chrome_profile", "note": "R10 は資格情報を持たない。…"}
@@ -139,7 +139,7 @@ note は、手順（`elements/note/公開する`）が**「使える」になっ
                "execution.content_fingerprint", "execution.package_fingerprint",
                "execution.approved_at"],
   "text_format": {"format": "markdown", "supports": ["# / ## 大見出し", "### 小見出し", "…"]},
-  "media": {"supported": false, "reason": "画像を上げる手順を画面で確かめるまで受け付けません"},
+  "media": {"supported": false, "status": "manual_required", "roles": ["header"], "…": "X と同じ形（D-086）"},
   "paid":  {"supported": false, "option": "platform_options.note_price", "reason": "…"},
   "tags":  {"supported": false},
   "result": {"public_url": "https://note.com/{note ID}/n/{記事の鍵}", "provider_post_id": "記事の鍵"},
@@ -172,13 +172,38 @@ note は、手順（`elements/note/公開する`）が**「使える」になっ
 | `content_fingerprint_mismatch` | 受け取った中身から計算した指紋が `content_fingerprint` と違う（承認された中身ではない） |
 | `approval_in_future` | `approved_at` が未来 |
 | `approval_unverifiable` | `approval_proof.scheme` が `none` 以外（合意した検証方式が無い） |
-| `media_unsupported` | X でメディアが付いている。**本文だけを勝手に投稿しない** |
+| `media_unsupported` | 画像が 2 枚以上・PNG/JPEG 以外・役目（`role`）がサービスと合わない・保存済みの下書きの公開に画像が付いている。**画像を落として本文だけを投稿しない**（D-086） |
+| `media_rights_unconfirmed` | `media.rights_confirmed` が `true` でない |
+| `media_too_large` | 画像が 5MB を超える |
+| `media_missing` / `media_changed` | `media.path` のファイルが読めない／大きさ・sha256・先頭の形が依頼と違う（承認のあとで差し替わった） |
 | `text_too_long` | X の重み付き文字数が 280 を超える（`platform_options.x_long_post: true` で外せる） |
 | `unsupported_field` | X に `title` / `description` が付いている。note に `tags`（空でない）・`description`・Markdown 以外の `format`・知らない `platform_options.note_*` が付いている |
 | `paid_unsupported` | note で `platform_options.note_price` が 1 以上（有料はまだ扱わない。**無料で出すこともしない**） |
 | `title_unverifiable` | note の題名に、画面の文字で確かめられる字が無い（絵文字・URL だけ）。公開のあと記事のページで題名を見て確かめるため |
 
-note でメディアが付いている・本文に画像（`![…](…)`）があるときも `media_unsupported`。
+note の本文に画像（`![…](…)`）があるときも `media_unsupported`。
+
+#### 画像 1 枚（D-086）
+
+X は投稿に付ける 1 枚（`role: attachment`）、note は新しい記事の見出し画像 1 枚
+（`role: header`）だけを受け付ける。中身は依頼に入れず、同じ PC のファイルを指す。
+項目は次の 8 つちょうど（ほかの項目があれば `invalid_media`）。`media` も指紋に入る（§4）。
+
+```json
+"media": [{"asset_id": "20261029-openceo-mind-atlas.x.image", "filename": "x-card.png",
+           "mime_type": "image/png", "size_bytes": 706695, "sha256": "<64 桁の小文字>",
+           "rights_confirmed": true, "role": "attachment",
+           "path": "C:\\Users\\…\\images\\x-card.png"}]
+```
+
+R10 は受け付けたときと走らせる直前に、ファイルの大きさ・sha256・先頭の形を確かめ、
+走らせる直前に `%LOCALAPPDATA%10\publisher\media\` へ写して、手順にはその写しを
+渡す。画像のある依頼だけ `programs/X/画像つきで投稿する` ／
+`programs/note/見出し画像つきで公開する` を走らせ、画像の無い依頼は今までどおり。
+どちらも「使える」になるまでは `manual_required`。最初の 1 回は管理画面を
+`python studio.py --image-canary` で開いたときだけ走る。`capabilities` の
+`media` は `{"supported", "status": "ready" | "image_canary" | "manual_required",
+"reason", "screen_verified", "max_items": 1, "roles", "mime_types", "max_bytes", "fields"}`。
 
 #### note の依頼
 
@@ -206,7 +231,8 @@ X と同じ形で、`content` に題名と本文（Markdown）を入れる。指
 | `content.text` | 要る。Markdown の小さな部分集合（[NOTE_PUBLISHING.md](NOTE_PUBLISHING.md)）。書式付きで貼る |
 | `content.format` | 省くか `markdown` |
 | `platform_options.note_price` | 省くか 0（無料）。1 以上は `paid_unsupported` |
-| `content.tags` / `media` | 空。付いていれば断る |
+| `content.tags` | 空。付いていれば断る |
+| `media` | 空か、見出し画像 1 枚（上の「画像 1 枚」） |
 | `expected_handle` | note ID（`https://note.com/{note ID}`） |
 
 ### `GET /api/v1/publisher/publications/{request_id}`

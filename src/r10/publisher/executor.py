@@ -72,13 +72,32 @@ EXISTING_NOTE = Procedure(
     program="note/保存済みの下書きを公開する", element="note.保存済みの下書きを公開する",
     element_file="note/保存済みの下書きを公開する", commit=("click", "投稿する"),
     ready_required=True, url_output="記事のURL", url_prefix="https://note.com/{handle}/n/")
+# 画像 1 枚つきの依頼の手順（D-086）。画像の無い手順はそのまま残し、画像が
+# あるときだけこちらを走らせる。どちらも実機で「使える」になるまで走らせない。
+WITH_IMAGE = {
+    "x": Procedure(program="X/画像つきで投稿する", element="x.画像つきで投稿する",
+                   element_file="x/画像つきで投稿する", ready_required=True),
+    "note": Procedure(program="note/見出し画像つきで公開する",
+                      element="note.見出し画像つきで公開する",
+                      element_file="note/見出し画像つきで公開する", commit=("click", "投稿する"),
+                      ready_required=True, url_output="記事のURL",
+                      url_prefix="https://note.com/{handle}/n/"),
+}
 # 失敗の理由のうち、**何も送っていないなら**もう一度頼んでよいもの。
 RETRYABLE = ("wrong_window", "timeout", "not_found")
 
 
-def procedure_problem(root: Path, platform: str, *, existing: bool = False) -> str:
+def procedure_for(platform: str, *, existing: bool = False,
+                  media: bool = False) -> Procedure | None:
+    if platform == "note" and existing:
+        return EXISTING_NOTE
+    return (WITH_IMAGE if media else PROCEDURES).get(platform)
+
+
+def procedure_problem(root: Path, platform: str, *, existing: bool = False,
+                      media: bool = False) -> str:
     """そのサービスの手順を、いま Publisher の依頼で走らせられない理由（無ければ空）。"""
-    procedure = EXISTING_NOTE if platform == "note" and existing else PROCEDURES.get(platform)
+    procedure = procedure_for(platform, existing=existing, media=media)
     if procedure is None or not (root / "programs" / procedure.program / "program.r10").exists():
         return f"{platform} に投稿する手順が R10 にありません"
     if procedure.ready_required:
@@ -98,6 +117,13 @@ def has_procedure(root: Path, platform: str) -> bool:
 
 def inputs_for(record: Record) -> dict[str, Any]:
     inputs = {"アカウント": record.account_ref, "本文": record.text}
+    if record.media_copy:
+        # 走らせる直前に確かめて R10 の記録の横に写した画像。元のファイルは使わない。
+        copy = Path(record.media_copy)
+        inputs["見出し画像" if record.platform == "note" else "画像"] = str(copy)
+        inputs["確認の画像"] = str(copy.with_name(f"{record.request_id}-before.png"))
+        if record.platform == "note":
+            inputs["公開の画像"] = str(copy.with_name(f"{record.request_id}-after.png"))
     if record.platform == "note":
         inputs["題名"] = record.title
         if record.existing_draft:
@@ -168,7 +194,8 @@ class Desk:
                  accounts_for: Callable[[str], list] | None = None,
                  wake: Callable[[], None] | None = None,
                  log: Callable[[str], None] | None = None,
-                 owner_issuer=None, existing_note_canary: bool = False):
+                 owner_issuer=None, existing_note_canary: bool = False,
+                 image_canary: bool = False):
         from r10 import accounts
 
         self.root = Path(root)
@@ -182,6 +209,10 @@ class Desk:
         # needs no pinned issuer: Publisher has verified the owner's request
         # (OpenCEO ADR 0100 / Publisher ADR 0047), and R10 trusts this PC.
         self._existing_note_canary = existing_note_canary
+        # The first runs of the with-image procedures (D-086), started on purpose
+        # with --image-canary. Every content/account/image guard still runs, and
+        # nothing is promoted to ready by the flag itself.
+        self.image_canary = image_canary
         if owner_issuer is not None:
             self.store.owner_ledger.require_issuer(owner_issuer)
 
@@ -196,8 +227,14 @@ class Desk:
 
     # -- 受け口から --------------------------------------------------------
 
-    def procedure_problem(self, platform: str, *, existing: bool = False) -> str:
-        problem = procedure_problem(self.root, platform, existing=existing)
+    def procedure_problem(self, platform: str, *, existing: bool = False,
+                          media: bool = False) -> str:
+        problem = procedure_problem(self.root, platform, existing=existing, media=media)
+        procedure = procedure_for(platform, existing=existing, media=media)
+        if (problem and media and not existing and self.image_canary and procedure
+                and (self.root / "programs" / procedure.program / "program.r10").is_file()
+                and (self.root / "elements" / procedure.element_file / "element.yaml").is_file()):
+            return ""
         if (problem and platform == "note" and existing and self.existing_note_canary
                 and (self.root / "programs" / EXISTING_NOTE.program / "program.r10").is_file()
                 and (self.root / "elements" / EXISTING_NOTE.element_file / "element.yaml").is_file()):
@@ -226,13 +263,16 @@ class Desk:
         try:
             protocol.support(publication,
                              has_procedure=lambda p: self.procedure_problem(
-                                 p, existing=bool(publication.content.get("existing_draft"))))
+                                 p, existing=bool(publication.content.get("existing_draft")),
+                                 media=bool(publication.media)))
         except Refusal as refusal:
             if refusal.status == "manual_required":
                 record = self.store.remember_refusal(publication, refusal)
                 self.log(f"publisher {publication.request_id}: manual_required（{refusal.code}）")
                 return 200, record.public()
             raise
+        for item in publication.media:
+            protocol.read_media(item)  # A missing or changed image is refused now, not queued.
         record, _fresh = self.store.admit(publication)
         self.log(f"publisher {record.request_id}: 受け付けました（{record.platform}・"
                  f"{record.account_ref}・本文 {record.text_length} 文字・"
@@ -257,6 +297,19 @@ class Desk:
             return result
         return record.public() if record is not None else None
 
+    def _media_capability(self, platform: str) -> dict[str, Any]:
+        """画像 1 枚を受け付けるか（D-086）。手順が使えないなら、その理由を返す。"""
+        problem = self.procedure_problem(platform, media=True)
+        verified = not procedure_problem(self.root, platform, media=True)
+        return {"supported": not problem,
+                "status": "ready" if verified else "image_canary" if not problem
+                          else "manual_required",
+                "reason": problem or None, "screen_verified": verified,
+                "max_items": 1, "roles": [protocol.MEDIA_ROLES[platform]],
+                "mime_types": sorted(protocol.IMAGE_TYPES),
+                "max_bytes": protocol.IMAGE_MAX_BYTES,
+                "fields": list(protocol.MEDIA_KEYS)}
+
     def capabilities(self) -> dict[str, Any]:
         platforms: dict[str, Any] = {}
         for platform in protocol.PLATFORMS:
@@ -276,8 +329,7 @@ class Desk:
                                                  "- 箇条書き", "1. 番号付き", "> 引用",
                                                  "``` コード", "---", "**太字**", "`コード`",
                                                  "[文字](https://…)"]},
-                    "media": {"supported": False,
-                              "reason": "画像を上げる手順を画面で確かめるまで受け付けません"},
+                    "media": self._media_capability("note"),
                     "paid": {"supported": False, "option": "platform_options.note_price",
                              "reason": "有料の設定を画面で確かめるまで受け付けません"},
                     "tags": {"supported": False},
@@ -295,8 +347,7 @@ class Desk:
                     "required": ["destination.account_ref", "content.text",
                                  "execution.content_fingerprint",
                                  "execution.package_fingerprint", "execution.approved_at"],
-                    "media": {"supported": False,
-                              "reason": "メディア添付の手順を確かめるまで受け付けません"},
+                    "media": self._media_capability("x"),
                     "limits": {"text_weighted_length": protocol.X_LIMIT,
                                "long_post_option": "platform_options.x_long_post"},
                     "accounts": registered,
@@ -385,10 +436,12 @@ class Desk:
                 self.store.finish(record, "failed", error={
                     "code": refusal.code, "retryable": False, "message": refusal.message})
                 return None
-        procedure = EXISTING_NOTE if record.existing_draft else PROCEDURES.get(record.platform)
+        procedure = procedure_for(record.platform, existing=bool(record.existing_draft),
+                                  media=bool(record.media))
         account = self.accounts_get(record.account_ref)
         if procedure is None or self.procedure_problem(record.platform,
-                                                       existing=bool(record.existing_draft)):
+                                                       existing=bool(record.existing_draft),
+                                                       media=bool(record.media)):
             self.store.finish(record, "manual_required", error={
                 "code": "no_procedure", "retryable": False,
                 "message": f"{record.platform} に投稿する手順が R10 にありません"})
@@ -409,6 +462,16 @@ class Desk:
 
             try:
                 record.resume_hint = runtime_resume(self.root, record.existing_draft, record.text)
+            except Refusal as refusal:
+                self.store.finish(record, "failed", error={
+                    "code": refusal.code, "retryable": False, "message": refusal.message})
+                return None
+        if record.media:
+            # Check the approved bytes once more and run from R10's own copy, so
+            # a file replaced after this point cannot reach the post.
+            try:
+                record.media_copy = str(self.store.keep_media(record, protocol.read_media(
+                    record.media[0])))
             except Refusal as refusal:
                 self.store.finish(record, "failed", error={
                     "code": refusal.code, "retryable": False, "message": refusal.message})

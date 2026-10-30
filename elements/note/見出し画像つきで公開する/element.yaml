@@ -1,0 +1,199 @@
+# note に見出し画像つきの記事を公開する（D-086）。elements/note/公開する と同じ公開の
+# 手順に、D-084 の見出し画像の手順をはさんだもの。画像の無い記事は今までどおり
+# elements/note/公開する を走らせる（こちらは Publisher が画像 1 枚を付けたときだけ）。
+#
+# 見出し画像の部分は、2026-10-22 に社長の承認のうえ openceo（Profile 5）と morusuko で
+# 通した手順（ナオの控え室 note/test-2026-10-22/note-publish-with-header.yaml）と同じ。
+# morusuko は公開まで全 40 手、openceo は「投稿する」まで通った（そのあと止まったのは、
+# はじめての投稿の画面で記事の鍵を取れなかったため。見出し画像は入っていた）。
+#   ・見出し画像は題名の上の灰色の絵＋のアイコン（画像部品 note-header-icon）から
+#   ・メニューの「画像をアップロード」は OCR が揺れるので「画像をアッ」の 1 つ目
+#   ・ファイルの窓には絶対パスを貼る（choose_file）。R10 が確かめて写した画像を渡す
+#   ・切り抜きは 1280×670 ならそのまま。「保存」はボタンの絵（note-crop-save）で押す
+#   ・画像部品は note の拡大率 100% のもの。拡大率の違うプロファイルでは当たらず、
+#     「投稿する」の前で止まる（何も公開しない）
+# 一つの実行として Publisher から通したことはまだ無いので「下書き」。最初の 1 回は
+# R10 を --image-canary で起動したときだけ走る（D-086）。
+name: note.見出し画像つきで公開する
+title: note に見出し画像つきの記事を公開する（登録したアカウントで、題名と本文を確かめてから）
+status: 下書き
+description: |
+  登録したアカウントの Chrome で、新しいタブに note の設定のページを開き、
+  note ID でアカウントを照合する。同じタブで新しい記事を開き、題名と本文を貼って
+  欄の中身が 1 文字も違わないことを確かめ、題名の上に見出し画像を設定して画面を残す。
+  下書き保存して「保存しました」を確かめてから公開に進んで投稿し、記事の URL が
+  登録した ID の下の記事で、そのページに題名が出ていることを確かめて URL を返す。
+  公開ページの画面を残し、最後に開いたタブだけを閉じる。
+
+inputs:
+  アカウント:
+  題名:
+  本文:
+  見出し画像:
+  確認の画像:
+  公開の画像:
+
+outputs:
+  記事のURL:
+
+options:
+  ocr: windows
+
+steps:
+  - say: 公開するアカウントの Chrome で、note の設定のページを新しいタブに開く
+    browser:
+      account: "${input.アカウント}"
+      url: https://note.com/settings/account
+      title: note
+    timeout: 20
+
+  - say: 設定のページが出るまで待つ（「ポイント管理」か「お支払先」。OCR が 2 つに読むので 1 つ目）
+    wait:
+      text: ["ポイント管理", "お支払先"]
+      occurrence: 1
+    timeout: 20
+
+  - say: ログインしているのが、公開するアカウントか確かめる（「note ID」の下の ID）
+    verify_account:
+      handle: "${read.アカウント.handle}"
+      area: anywhere
+      prefix: ""
+
+  - say: 同じタブで新しい記事を開く
+    key: ctrl+l
+
+  - say: 新しい記事の URL を入れる（editor.note.com/notes/{鍵}/edit/ に移る）
+    paste: https://note.com/notes/new
+
+  - say: 開く
+    key: enter
+
+  - say: 題名の欄が出るまで待つ（空の題名欄の文字）
+    wait: 記事タイトル
+    timeout: 30
+
+  - say: 題名の欄を押す
+    click: 記事タイトル
+
+  - say: 題名を貼る
+    paste: "${input.題名}"
+
+  - say: 題名の欄の中身を全部コピーして読む
+    copy: 題名の中身
+
+  - say: 題名の欄の中身が題名と 1 文字も違わないか確かめる
+    verify:
+      題名の中身: "${input.題名}"
+
+  - say: 本文の欄に移る（題名の欄で Enter）
+    key: enter
+
+  - say: 本文を書式付きで貼る（見出し・箇条書き・リンクを残す）
+    paste:
+      markdown: "${input.本文}"
+      as: 本文の文字
+
+  - say: 本文の欄の中身を全部コピーして読む（空行と箇条書きの印はそろえる）
+    copy:
+      name: 本文の中身
+      visible: true
+
+  - say: 本文の欄の中身が本文と 1 文字も違わないか確かめる
+    verify:
+      本文の中身: "${read.本文の文字}"
+
+  - say: 先頭に戻る
+    key: ctrl+home
+
+  - say: 画面が落ち着くのを待つ
+    sleep: 2
+
+  - say: ホイールを上へ回して題名の上まで戻す（行き過ぎても先頭で止まる）
+    scroll:
+      direction: up
+      amount: 30
+
+  - say: 画面が落ち着くのを待つ
+    sleep: 1
+
+  - say: 題名の上の「見出し画像」のアイコン（灰色の絵＋）を押す
+    image: note-header-icon
+    timeout: 20
+
+  - say: メニューが開くのを待つ
+    sleep: 2
+
+  - say: メニューの「画像をアップロード」を押す（OCR は「画像をアップロ-」などと揺れるので、どの日も 1 つの箱に読めた「画像をアッ」の 1 つ目。2026-10-22）
+    click:
+      text: 画像をアッ
+      occurrence: 1
+
+  - say: ファイル選択の窓で、見出し画像を選ぶ（R10 が確かめて写した画像の絶対パス）
+    choose_file: "${input.見出し画像}"
+
+  - say: 切り抜きの窓が出るのを待つ（「キャンセル」が見えたら出ている）
+    wait:
+      text: キャンセル
+      occurrence: 1
+    timeout: 20
+
+  - say: 切り抜きの窓に絵が読み込まれるのを待つ
+    sleep: 5
+
+  - say: 切り抜きはそのままで「保存」を押す（ボタンの絵で探す）
+    image: note-crop-save
+    timeout: 20
+
+  - say: 切り抜きの窓が閉じるのを待つ
+    wait_gone:
+      text: キャンセル
+      occurrence: 1
+    timeout: 10
+
+  - say: 見出し画像のアップロードが済むのを待つ（読み込み中の「…」は文字にも絵にも掴めない）
+    sleep: 15
+
+  - say: 画面を残す（見出し画像が題名の上に横長で入ったか）
+    shot: "${input.確認の画像}"
+
+  - say: 下書き保存する（ここで止まっても、書いたものは下書きに残る）
+    click: 下書き保存
+
+  - say: 保存が済むのを待つ（確認が取れないときは止まる。P5）
+    wait: 保存しました
+    timeout: 10
+
+  - say: 公開する前に人に確かめる（Publisher で承認済みの依頼では省く）
+    confirm: "${read.アカウント.label}（note.com/${read.アカウント.handle}）で、見出し画像つきの次の記事を公開します。\n\n題名: ${input.題名}"
+
+  - say: 公開の設定に進む
+    click: 公開に進む
+
+  - say: 公開の設定が出るまで待つ（記事タイプは「無料」、ハッシュタグの欄は空のまま）
+    wait: 投稿する
+    timeout: 20
+
+  - say: 投稿する（ここから先は取り消せない）
+    click: 投稿する
+
+  - say: 公開の知らせの窓を待つ（言葉は日によって違うので、一部のどれかで待つ）
+    wait:
+      text: ["公開されました", "シェアしてみましょう", "おつかれさまでした", "届きますように"]
+      occurrence: 1
+    timeout: 30
+
+  - say: アドレス欄から記事の URL を作って開き、そのページで題名とアドレスを確かめる
+    verify_article:
+      url: "https://note.com/${read.アカウント.handle}/n/"
+      title: "${input.題名}"
+      as: 記事のURL
+    timeout: 60
+
+  - say: 公開ページの絵が読み込まれるのを待つ
+    sleep: 4
+
+  - say: 公開ページを残す（見出し画像・題名・本文・アカウントを目で確かめる）
+    shot: "${input.公開の画像}"
+
+  - say: 開いたタブを閉じる（確認が出たら「離れる」）
+    close_tab:

@@ -592,11 +592,20 @@ def test_what_note_cannot_do_yet_is_refused_rather_than_dropped(desk, change, co
     assert desk.store.waiting() == []
 
 
-def test_note_with_media_is_refused(desk):
+def test_note_with_an_attachment_image_is_refused(desk):
+    """note で扱う画像は見出し画像（role: header）だけ（D-086）。"""
+    item = {"asset_id": "a1", "filename": "a.png", "mime_type": "image/png",
+            "size_bytes": 10, "sha256": "a" * 64, "rights_confirmed": True,
+            "role": "attachment", "path": "C:/images/a.png"}
+    got, answer = send(desk, request(media=[item]))
+    assert got == 422 and answer["error"]["code"] == "media_unsupported"
+
+
+def test_note_with_media_in_the_old_shape_is_refused(desk):
     item = {"asset_id": "a1", "filename": "a.png", "mime_type": "image/png",
             "size_bytes": 10, "sha256": "aa", "rights_confirmed": True}
     got, answer = send(desk, request(media=[item]))
-    assert got == 422 and answer["error"]["code"] == "media_unsupported"
+    assert got == 400 and answer["error"]["code"] == "invalid_media"
 
 
 def test_an_x_account_cannot_take_a_note_article(desk):

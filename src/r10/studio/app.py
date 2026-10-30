@@ -1745,7 +1745,8 @@ class Studio(tk.Tk):
 
     # -- Publisher の受け口（D-064） -----------------------------------------
 
-    def start_publisher(self, owner_issuer=None, existing_note_canary: bool = False) -> None:
+    def start_publisher(self, owner_issuer=None, existing_note_canary: bool = False,
+                        image_canary: bool = False) -> None:
         """Publisher からの依頼を 127.0.0.1 で受け付け始める。"""
         from r10.publisher import server as publisher_server
         from r10.publisher.executor import Desk
@@ -1755,6 +1756,7 @@ class Studio(tk.Tk):
             self.desk = Desk(self.workspace.root,
                          owner_issuer=owner_issuer,
                          existing_note_canary=existing_note_canary,
+                         image_canary=image_canary,
                          wake=lambda: self.after(0, self._publish_soon),
                          log=lambda message: self.after(0, lambda: self.trail.add(
                              "note", message)))
@@ -3177,7 +3179,8 @@ class Result(tk.Toplevel):
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     root = Path(argv[0]) if argv and not argv[0].startswith("-") else Path.cwd()
-    from r10.publisher.owner_receipt import startup_canary, startup_issuer
+    from r10.publisher.owner_receipt import (startup_canary, startup_image_canary,
+                                              startup_issuer)
 
     try:
         owner_issuer = startup_issuer(argv)
@@ -3194,7 +3197,8 @@ def main(argv: list[str] | None = None) -> int:
         print("selftest ok")
         return 0
     # 普段は pin なし（同じ PC の Publisher を信頼する。OpenCEO ADR 0100）。
-    app.start_publisher(owner_issuer, existing_note_canary=startup_canary(argv))
+    app.start_publisher(owner_issuer, existing_note_canary=startup_canary(argv),
+                        image_canary=startup_image_canary(argv))
     app.start_timer()  # 予定の点検は、画面が開いている間だけ動く
     app.mainloop()
     return 0

@@ -138,6 +138,11 @@ def startup_canary(argv: list[str]) -> bool:
                for one in argv)
 
 
+def startup_image_canary(argv: list[str]) -> bool:
+    """`--image-canary`: run the with-image procedures (D-086) before they are ready."""
+    return "--image-canary" in argv
+
+
 def startup_issuer(argv: list[str]) -> OwnerIssuer | None:
     """Explicit owner-controlled startup only; never called from a posting API."""
     import argparse

@@ -36,6 +36,16 @@ MAX_BYTES = 256 * 1024
 X_LIMIT = 280
 X_LIGHT = ((0, 4351), (8192, 8205), (8208, 8223), (8242, 8247))
 URL = re.compile(r"https?://\S+")
+# 画像は 1 依頼に 1 枚だけ（D-086）。X は投稿に付ける 1 枚、note は見出し画像。
+# 中身は依頼に入れず、同じ PC のファイルを path と sha256 で指す。
+MEDIA_KEYS = ("asset_id", "filename", "mime_type", "size_bytes", "sha256",
+              "rights_confirmed", "role", "path")
+MEDIA_ROLES = {"x": "attachment", "note": "header"}
+IMAGE_TYPES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+# X の画像の上限は 5MB。note も同じ上限で受ける（大きい見出し画像は要らない）。
+IMAGE_MAX_BYTES = 5 * 1024 * 1024
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 class Refusal(Exception):
@@ -147,6 +157,7 @@ def check(raw: dict[str, Any], *, accounts_get, now: datetime | None = None,
     media = raw.get("media") or []
     if not isinstance(media, list) or not all(isinstance(m, dict) for m in media):
         raise Refusal("invalid_media", "media はオブジェクトの配列です", http=400)
+    check_media(media)
 
     platform = str(destination.get("platform") or "")
     if platform not in PLATFORMS:
@@ -235,10 +246,11 @@ def support(publication: Publication, *, has_procedure) -> None:
             raise Refusal("no_procedure", problem, status="manual_required", http=200)
         return
     if publication.platform == "x":
-        if publication.media:
+        if publication.media and publication.media[0]["role"] != MEDIA_ROLES["x"]:
             # 本文だけを勝手に投稿しない（依頼元の契約）。
             raise Refusal("media_unsupported",
-                          "X のメディア添付にはまだ対応していません（本文だけの投稿はしません）")
+                          "X に付けられるのは投稿の画像 1 枚（role: attachment）だけです"
+                          "（本文だけの投稿はしません）")
         text = publication.text
         if not text.strip():
             raise Refusal("missing_text", "content.text がありません", http=400)
@@ -250,8 +262,10 @@ def support(publication: Publication, *, has_procedure) -> None:
             if publication.content.get(unsupported):
                 raise Refusal("unsupported_field",
                               f"X では content.{unsupported} を使いません（送らないでください）")
-        if unready("x"):
-            raise Refusal("no_procedure", "X に投稿する手順が R10 にありません",
+        problem = unready("x")
+        if problem:
+            raise Refusal("no_procedure", problem if publication.media else
+                          "X に投稿する手順が R10 にありません",
                           status="manual_required", http=200)
         return
     raise Refusal("no_procedure",
@@ -278,10 +292,12 @@ def _note(publication: Publication) -> None:
         # 公開のあと、記事のページで題名を見て確かめる。読める字が無いと確かめられない。
         raise Refusal("title_unverifiable",
                       "題名に、画面の文字で確かめられる部分がありません（絵文字や URL だけ）")
-    if publication.media:
+    if publication.media and (publication.media[0]["role"] != MEDIA_ROLES["note"]
+                              or content.get("existing_draft")):
         raise Refusal("media_unsupported",
-                      "note の画像はまだ扱いません（画像を上げる手順を画面で確かめるまで。"
-                      "本文だけを公開することもしません）")
+                      "note で扱う画像は、新しい記事の見出し画像 1 枚（role: header）だけです"
+                      "（保存済みの下書きの公開では画像を変えません。本文だけを公開することも"
+                      "しません）")
     refused = article.problems(publication.text)
     if refused:
         raise Refusal("media_unsupported", refused[0])
@@ -308,6 +324,59 @@ def _note(publication: Publication) -> None:
         raise Refusal("unsupported_field", "note では content.description を使いません")
     if content.get("format") not in (None, "", "markdown"):
         raise Refusal("unsupported_field", "note の本文は Markdown（format: markdown）だけです")
+
+
+def check_media(media: list[dict[str, Any]]) -> None:
+    """画像の指し方を確かめる（D-086）。ファイルの中身は走らせる側が確かめる。
+
+    1 依頼に 1 枚。形が違えば、黙って外さず断る（画像を落として本文だけを
+    出さない）。
+    """
+    if not media:
+        return
+    if len(media) > 1:
+        raise Refusal("media_unsupported", "画像は 1 依頼に 1 枚だけです")
+    item = media[0]
+    if set(item) != set(MEDIA_KEYS):
+        raise Refusal("invalid_media", "media の項目は " + "・".join(MEDIA_KEYS) + " です",
+                      http=400)
+    if item["mime_type"] not in IMAGE_TYPES:
+        raise Refusal("media_unsupported", "画像は PNG か JPEG だけです")
+    if item["role"] not in MEDIA_ROLES.values():
+        raise Refusal("media_unsupported", "media.role は attachment（X）か header（note）です")
+    if item["rights_confirmed"] is not True:
+        raise Refusal("media_rights_unconfirmed", "画像を使ってよいことが確かめられていません")
+    size = item["size_bytes"]
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise Refusal("invalid_media", "media.size_bytes は正の整数です", http=400)
+    if size > IMAGE_MAX_BYTES:
+        raise Refusal("media_too_large", f"画像は {IMAGE_MAX_BYTES} バイトまでです")
+    if not isinstance(item["sha256"], str) or not SHA256.match(item["sha256"]):
+        raise Refusal("invalid_media", "media.sha256 は 64 桁の小文字の 16 進です", http=400)
+    path = item["path"]
+    if not isinstance(path, str) or not WINDOWS_ABSOLUTE.match(path):
+        raise Refusal("invalid_media", "media.path は同じ PC のファイルの絶対パスです", http=400)
+
+
+def read_media(item: dict[str, Any]) -> bytes:
+    """指された画像を読み、承認された大きさ・sha256・形と同じか確かめる。
+
+    走らせる前（受け付けたときと、走らせる直前）に呼ぶ。違えば断る——承認の
+    あとで差し替わった画像を出さない。
+    """
+    import hashlib
+    from pathlib import Path
+
+    try:
+        data = Path(item["path"]).read_bytes()
+    except OSError:
+        raise Refusal("media_missing", "画像のファイルが読めません（投稿していません）") from None
+    if (len(data) != item["size_bytes"]
+            or hashlib.sha256(data).hexdigest() != item["sha256"]
+            or not data.startswith(IMAGE_TYPES[item["mime_type"]])):
+        raise Refusal("media_changed",
+                      "画像のファイルが、承認された画像と違います（投稿していません）")
+    return data
 
 
 def weighted_length(text: str) -> int:
