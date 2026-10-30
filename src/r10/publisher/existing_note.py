@@ -45,22 +45,65 @@ def check_resume(resume: Any, edit_url: str) -> dict:
     return resume
 
 
+def manifest_path(root: Path) -> Path:
+    return root / "runs" / "note-resume-manifest.json"
+
+
 def runtime_resume(root: Path, reference: dict, text: str) -> dict:
     """Local execution state never changes the approved body or draft reference."""
     from r10 import article
 
     try:
-        manifest = json.loads((root / "runs" / "note-resume-manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path(root).read_text(encoding="utf-8"))
         if manifest["schema_version"] != "r10.note_resume.v1":
             raise ValueError("version")
         entry = manifest["drafts"][reference["note_key"]]
         expected_sha = hashlib.sha256(article.expected(text).encode("utf-8")).hexdigest()
         if entry["edit_url"] != reference["edit_url"] or entry["expected_sha256"] != expected_sha:
             raise ValueError("reference/body")
+        if entry["state"] == "published":
+            raise Refusal("invalid_resume_manifest", "この下書きは公開済みと記録されています。もう一度は公開しません")
         if entry["state"] == "stopped":
-            return check_resume(entry.get("resume"), reference["edit_url"])
+            resume = check_resume(entry.get("resume"), reference["edit_url"])
+            # Only a tab left on this draft's own editor is worth reusing. A
+            # run that stopped earlier (on the account settings page) left a
+            # window that may since show any page; reusing it stopped the
+            # 2026-10-30 run with wrong_window. Take the normal route instead:
+            # the registered profile, opened once.
+            return resume if resume["current_url"] == reference["edit_url"] else {}
         if entry["state"] == "saved" and not entry.get("resume"):
             return {}
         raise ValueError("state")
     except (OSError, ValueError, TypeError, KeyError):
         raise Refusal("invalid_resume_manifest", "同じ記事と本文の再開情報を確認できません。新しいタブは開きません") from None
+
+
+def mark_published(root: Path, reference: dict) -> bool:
+    """Record a verified publication so the draft is never resumed or published again.
+
+    Only the one entry changes: its state becomes ``published`` and its resume
+    window is dropped. The file is replaced whole, never left half written.
+    Returns False when there is no matching entry to update.
+    """
+    import os
+    import tempfile
+
+    path = manifest_path(root)
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        entry = manifest["drafts"][reference["note_key"]]
+        if manifest["schema_version"] != "r10.note_resume.v1" or entry["edit_url"] != reference["edit_url"]:
+            return False
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    entry["state"] = "published"
+    entry.pop("resume", None)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(manifest, stream, ensure_ascii=False, indent=2)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+    return True

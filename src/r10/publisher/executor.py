@@ -440,8 +440,22 @@ class Desk:
                          "message": "公開の操作のあとで、登録したアカウントの記事の URL を"
                                     "確かめられませんでした。公開されたかどうか、画面で"
                                     "確かめてください（自動でやり直しません）"}
+        reference = record.existing_draft
         done = self.store.finish(record, status, error=error, verified_handle=handle,
                                  provider_post_id=key, public_url=url)
         self.log(f"publisher {record.request_id}: {status}"
                  + (f"（{error['code']}）" if error else ""))
+        if status == "succeeded" and reference and key:
+            # The draft is now an article: never resume or publish it again.
+            # A bookkeeping failure here does not undo a verified publication.
+            from r10.publisher.existing_note import mark_published
+
+            try:
+                marked = mark_published(self.root, reference)
+            except OSError as exc:
+                self.log(f"publisher {record.request_id}: 再開情報を公開済みにできませんでした（{exc}）")
+            else:
+                if not marked:
+                    self.log(f"publisher {record.request_id}: 再開情報に {reference['note_key']} が"
+                             "見つからず、公開済みと書けませんでした")
         return done

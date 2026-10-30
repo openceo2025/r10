@@ -375,6 +375,76 @@ def test_bad_runtime_manifest_stops_without_falling_back_to_a_new_tab(tmp_path, 
     assert record.error["code"] == "invalid_resume_manifest"
 
 
+def test_a_run_stopped_on_the_settings_page_takes_the_normal_route(tmp_path):
+    # 2026-10-30 job-0cae0abaa180: the window left on the account settings page
+    # was still open but showed another page, so resuming it stopped with
+    # wrong_window. Only a tab on this draft's own editor is reused.
+    desk = make_desk(tmp_path, ready=True)
+    path = desk.root / "runs" / "note-resume-manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["drafts"][KEY]["resume"] = {
+        "window_title": "アカウント設定｜note（ノート） - Google Chrome",
+        "current_url": "https://note.com/settings/account"}
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    desk.submit(json.dumps(package()).encode())
+    record = desk.next()
+    assert desk.begin(record) == EXISTING_NOTE
+    inputs = inputs_for(record)
+    assert inputs["ウィンドウ"] == "" and inputs["現在URL"] == ""
+
+
+def manifest_entry(desk):
+    path = desk.root / "runs" / "note-resume-manifest.json"
+    return json.loads(path.read_text(encoding="utf-8"))["drafts"][KEY]
+
+
+def test_a_verified_publication_marks_the_draft_published_and_drops_its_resume(tmp_path):
+    from r10.publisher.existing_note import runtime_resume
+
+    desk = make_desk(tmp_path, ready=True)
+    desk.submit(json.dumps(package()).encode())
+    record = desk.next()
+    assert desk.begin(record) == EXISTING_NOTE
+    finished = desk.end(record, SimpleNamespace(status="ok", outputs={"記事のURL": PUBLIC}),
+                        EXISTING_NOTE)
+    assert finished.status == "succeeded" and finished.public_url == PUBLIC
+    entry = manifest_entry(desk)
+    assert entry["state"] == "published" and "resume" not in entry
+    assert entry["edit_url"] == EDIT and len(entry["expected_sha256"]) == 64
+    with pytest.raises(protocol.Refusal) as error:
+        runtime_resume(desk.root, REFERENCE, package()["content"]["text"])
+    assert error.value.code == "invalid_resume_manifest"
+    assert not list((desk.root / "runs").glob("*.tmp"))
+
+
+def test_an_unverified_publication_leaves_the_resume_record_alone(tmp_path):
+    desk = make_desk(tmp_path, ready=True)
+    desk.submit(json.dumps(package()).encode())
+    record = desk.next()
+    desk.begin(record)
+    other = PUBLIC.replace(KEY, "n3230b3162c76")
+    desk.end(record, SimpleNamespace(status="ok", outputs={"記事のURL": other}), EXISTING_NOTE)
+    entry = manifest_entry(desk)
+    assert entry["state"] == "stopped" and entry["resume"] == RESUME
+
+
+def test_a_publication_without_a_resume_entry_is_still_a_success(tmp_path):
+    from r10.publisher.existing_note import mark_published
+
+    desk = make_desk(tmp_path, ready=True)
+    desk.submit(json.dumps(package()).encode())
+    record = desk.next()
+    desk.begin(record)
+    path = desk.root / "runs" / "note-resume-manifest.json"
+    path.write_text(json.dumps({"schema_version": "r10.note_resume.v1", "drafts": {}}),
+                    encoding="utf-8")
+    finished = desk.end(record, SimpleNamespace(status="ok", outputs={"記事のURL": PUBLIC}),
+                        EXISTING_NOTE)
+    assert finished.status == "succeeded"
+    assert json.loads(path.read_text(encoding="utf-8"))["drafts"] == {}
+    assert mark_published(tmp_path / "nowhere", REFERENCE) is False
+
+
 def test_startup_canary_runs_the_unready_procedure_without_a_pin(tmp_path):
     # OpenCEO ADR 0100: Publisher verifies the owner's request; R10 trusts this
     # PC. The explicit startup canary lets the first saved-draft run start.

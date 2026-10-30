@@ -28,8 +28,14 @@
 停止した窓の `window_title` / `current_url` は承認後にも変わる実行状態のため、
 Publisher の依頼には入れない。`runs/note-resume-manifest.json`（`r10.note_resume.v1`）に
 記事キーごとの状態・編集URL・照合用本文の SHA-256 と保存する。実行直前にこの3つを照合し、
-stopped なら `resume` が必須。現在URLが異なる、窓が取得できない、manifest が欠ける場合は
-新しいタブを開かずに停止する。saved と確認できる記事だけ、登録プロファイルにタブを1つ開く。
+stopped なら `resume` が必須。manifest が欠ける・食い違う場合は新しいタブを開かずに停止する。
+再開するのは、`resume.current_url` がその記事の編集 URL のときだけ。その窓が開いていて
+アドレスが違えば停止し、窓がもう無ければ登録プロファイルにタブを1つ開く。
+`resume.current_url` がアカウント設定など編集 URL 以外なら再開せず、saved と同じく
+登録プロファイルにタブを1つ開く（2026-10-30 job-0cae0abaa180: 設定ページで止まった窓が
+別のページのまま残り、再開に入って wrong_window で止まった）。
+公開して記事の URL まで確かめたら、その記事の state を `published` にして `resume` を消す。
+published の記事は、もう一度依頼が来ても再開も公開もしない。
 
 単一の実行要素で、窓の監視を維持したまま次を順に行う。
 
