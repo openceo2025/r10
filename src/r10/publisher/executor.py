@@ -68,13 +68,17 @@ PROCEDURES = {
                       ready_required=True, url_output="記事のURL",
                       url_prefix="https://note.com/{handle}/n/"),
 }
+EXISTING_NOTE = Procedure(
+    program="note/保存済みの下書きを公開する", element="note.保存済みの下書きを公開する",
+    element_file="note/保存済みの下書きを公開する", commit=("click", "投稿する"),
+    ready_required=True, url_output="記事のURL", url_prefix="https://note.com/{handle}/n/")
 # 失敗の理由のうち、**何も送っていないなら**もう一度頼んでよいもの。
 RETRYABLE = ("wrong_window", "timeout", "not_found")
 
 
-def procedure_problem(root: Path, platform: str) -> str:
+def procedure_problem(root: Path, platform: str, *, existing: bool = False) -> str:
     """そのサービスの手順を、いま Publisher の依頼で走らせられない理由（無ければ空）。"""
-    procedure = PROCEDURES.get(platform)
+    procedure = EXISTING_NOTE if platform == "note" and existing else PROCEDURES.get(platform)
     if procedure is None or not (root / "programs" / procedure.program / "program.r10").exists():
         return f"{platform} に投稿する手順が R10 にありません"
     if procedure.ready_required:
@@ -96,6 +100,19 @@ def inputs_for(record: Record) -> dict[str, Any]:
     inputs = {"アカウント": record.account_ref, "本文": record.text}
     if record.platform == "note":
         inputs["題名"] = record.title
+        if record.existing_draft:
+            from r10 import article
+
+            ref = record.existing_draft
+            resume = record.resume_hint
+            inputs.update({"ハンドル": record.expected_handle,
+                           "下書きのURL": ref["edit_url"],
+                           "公開設定URL": ref["edit_url"].replace("/edit/", "/publish/"),
+                           "公開URL": f"https://note.com/{record.expected_handle}/n/{ref['note_key']}",
+                           "本文の形": article.expected(record.text),
+                           "題名の目印": ref["title_marker"], "本文の目印": ref["body_marker"],
+                           "ウィンドウ": resume.get("window_title", ""),
+                           "現在URL": resume.get("current_url", "")})
     return inputs
 
 
@@ -150,7 +167,8 @@ class Desk:
                  accounts_get: Callable[[str], Any] | None = None,
                  accounts_for: Callable[[str], list] | None = None,
                  wake: Callable[[], None] | None = None,
-                 log: Callable[[str], None] | None = None):
+                 log: Callable[[str], None] | None = None,
+                 owner_issuer=None, existing_note_canary: bool = False):
         from r10 import accounts
 
         self.root = Path(root)
@@ -159,10 +177,38 @@ class Desk:
         self.accounts_for = accounts_for or accounts.for_platform
         self.wake = wake or (lambda: None)
         self.log = log or (lambda _m: None)
+        self.owner_issuer = owner_issuer
+        # The first run of the saved-draft procedure, started on purpose. It
+        # needs no pinned issuer: Publisher has verified the owner's request
+        # (OpenCEO ADR 0100 / Publisher ADR 0047), and R10 trusts this PC.
+        self._existing_note_canary = existing_note_canary
+        if owner_issuer is not None:
+            self.store.owner_ledger.require_issuer(owner_issuer)
+
+    @property
+    def existing_note_canary(self) -> bool:
+        return self._existing_note_canary or bool(
+            self.owner_issuer is not None and self.owner_issuer.existing_note_canary)
+
+    @existing_note_canary.setter
+    def existing_note_canary(self, on: bool) -> None:
+        self._existing_note_canary = on
 
     # -- 受け口から --------------------------------------------------------
 
+    def procedure_problem(self, platform: str, *, existing: bool = False) -> str:
+        problem = procedure_problem(self.root, platform, existing=existing)
+        if (problem and platform == "note" and existing and self.existing_note_canary
+                and (self.root / "programs" / EXISTING_NOTE.program / "program.r10").is_file()
+                and (self.root / "elements" / EXISTING_NOTE.element_file / "element.yaml").is_file()):
+            # Explicit startup trial; no readiness record is promoted and every
+            # content/account/note-key guard still runs.
+            return ""
+        return problem
+
     def submit(self, body: bytes) -> tuple[int, dict[str, Any]]:
+        if self.owner_issuer is not None:
+            self.store.owner_ledger.require_issuer(self.owner_issuer)
         raw = protocol.parse(body)
         request_id = str(raw.get("request_id") or "")
         # **同じ request_id の再送は、中身を確かめ直す前に見る。** 受け付けたあと
@@ -175,10 +221,12 @@ class Desk:
                                   "同じ request_id で、中身の違う依頼がすでに届いています",
                                   http=409)
                 return 200, known.public()
-        publication = protocol.check(raw, accounts_get=self.accounts_get)
+        publication = protocol.check(raw, accounts_get=self.accounts_get,
+                                     owner_issuer=self.owner_issuer)
         try:
             protocol.support(publication,
-                             has_procedure=lambda p: procedure_problem(self.root, p))
+                             has_procedure=lambda p: self.procedure_problem(
+                                 p, existing=bool(publication.content.get("existing_draft"))))
         except Refusal as refusal:
             if refusal.status == "manual_required":
                 record = self.store.remember_refusal(publication, refusal)
@@ -194,6 +242,19 @@ class Desk:
 
     def status(self, request_id: str) -> dict[str, Any] | None:
         record = self.store.get(request_id)
+        if record is not None and not (record.owner_authorization or record.owner_decision_id):
+            return record.public()  # Independent Sites lane never needs owner-ledger health.
+        ledger = self.store.owner_ledger.get(request_id)
+        if ledger:
+            import json
+
+            result = json.loads(ledger["public_json"])
+            if result["status"] not in protocol.FINAL and (
+                    record is None or record.status != result["status"]):
+                result.update(status="outcome_unknown", error={
+                    "code": "owner_queue_missing", "retryable": False,
+                    "message": "受領済み依頼のキューがありません。再送せず照合してください"})
+            return result
         return record.public() if record is not None else None
 
     def capabilities(self) -> dict[str, Any]:
@@ -249,7 +310,21 @@ class Desk:
                     "reason": problem or f"{platform} に投稿する手順が R10 にまだありません",
                     "accounts": registered,
                 }
+        existing_problem = self.procedure_problem("note", existing=True)
+        canary = self.existing_note_canary
+        platforms["note"]["existing_draft"] = {
+            "supported": not existing_problem,
+            "status": "owner_canary" if canary and not existing_problem else
+                      "ready" if not existing_problem else "manual_required",
+            "reason": existing_problem or None,
+            "screen_verified": not procedure_problem(self.root, "note", existing=True),
+            "mode": "publish_existing_draft",
+        }
+        if not existing_problem:
+            platforms["note"].setdefault("operations", []).append("publish_existing_draft")
         return {"protocol_version": protocol.VERSION, "platforms": platforms,
+                "approval_proof": self.owner_issuer.capabilities() if self.owner_issuer else
+                                  {"schemes": ["none"]},
                 "execution": {"async": True,
                               "runs_when": "R10 の管理画面が開いていて、ほかの実行・依頼・"
                                            "録画が無いとき（画面を占有するので 1 件ずつ）"},
@@ -259,14 +334,61 @@ class Desk:
 
     def next(self) -> Record | None:
         waiting = self.store.waiting()
-        return waiting[0] if waiting else None
+        for record in waiting:
+            owned = bool(record.owner_authorization or record.owner_decision_id)
+            # Keep other authority lanes untouched, rather than irreversibly
+            # failing their queued requests during an exclusive owner trial.
+            if owned != (self.owner_issuer is not None):
+                continue
+            if owned:
+                try:
+                    import json
+
+                    row = self.store.owner_ledger.get(record.request_id)
+                    if not row or json.loads(row["public_json"])["status"] != "accepted":
+                        continue
+                    payload = json.loads(record.owner_authorization["approval_proof"]["receipt"]["payload"])
+                    if payload["fingerprint"] != self.owner_issuer.review_fingerprint:
+                        continue
+                except (KeyError, TypeError, ValueError):
+                    continue
+            return record
+        return None
 
     def begin(self, record: Record) -> Procedure | None:
         """走らせる直前にもう一度確かめる。だめなら記録を閉じて None。"""
+        owned = bool(record.owner_authorization or record.owner_decision_id)
+        if owned != (self.owner_issuer is not None):
+            return None  # Another lane's pending request remains pending.
+        if self.owner_issuer is not None:
+            self.store.owner_ledger.require_issuer(self.owner_issuer)
         self.store.move(record, "validating")
-        procedure = PROCEDURES.get(record.platform)
+        if record.owner_authorization or self.owner_issuer is not None:
+            try:
+                if self.owner_issuer is None:
+                    raise Refusal("owner_receipt_invalid", "本人決定の信頼登録がありません")
+                protocol.check(record.owner_authorization, accounts_get=self.accounts_get,
+                               owner_issuer=self.owner_issuer)
+                self.store.owner_ledger.check(record)
+                # Queue-file changes cannot replace the authorized input.
+                signed = record.owner_authorization
+                if (protocol.request_hash(signed) != record.request_hash
+                        or signed["request_id"] != record.request_id
+                        or signed["content"]["text"] != record.text
+                        or signed["content"].get("title", "") != record.title
+                        or signed["content"].get("existing_draft", {}) != record.existing_draft
+                        or signed["destination"]["account_ref"] != record.account_ref
+                        or signed["destination"]["platform"] != record.platform
+                        or signed["destination"]["expected_handle"] != record.expected_handle):
+                    raise Refusal("owner_receipt_invalid", "待機中の依頼が本人決定と違います")
+            except Refusal as refusal:
+                self.store.finish(record, "failed", error={
+                    "code": refusal.code, "retryable": False, "message": refusal.message})
+                return None
+        procedure = EXISTING_NOTE if record.existing_draft else PROCEDURES.get(record.platform)
         account = self.accounts_get(record.account_ref)
-        if procedure is None or not has_procedure(self.root, record.platform):
+        if procedure is None or self.procedure_problem(record.platform,
+                                                       existing=bool(record.existing_draft)):
             self.store.finish(record, "manual_required", error={
                 "code": "no_procedure", "retryable": False,
                 "message": f"{record.platform} に投稿する手順が R10 にありません"})
@@ -276,6 +398,21 @@ class Desk:
                 "code": "unknown_account_ref", "retryable": False,
                 "message": "account_ref の登録がなくなっていました（投稿していません）"})
             return None
+        if record.existing_draft and (not record.expected_handle or
+                                     account.handle != record.expected_handle):
+            self.store.finish(record, "failed", error={
+                "code": "handle_mismatch", "retryable": False,
+                "message": "承認時のnote IDと登録が一致しません（投稿していません）"})
+            return None
+        if record.existing_draft:
+            from r10.publisher.existing_note import runtime_resume
+
+            try:
+                record.resume_hint = runtime_resume(self.root, record.existing_draft, record.text)
+            except Refusal as refusal:
+                self.store.finish(record, "failed", error={
+                    "code": refusal.code, "retryable": False, "message": refusal.message})
+                return None
         record.verified_handle = ""
         self.store.move(record, "publishing")
         return procedure
@@ -294,7 +431,8 @@ class Desk:
             seen = str((getattr(result, "outputs", None) or {}).get(procedure.url_output)
                        or "")
             url = article_url(seen, procedure.url_prefix.format(handle=handle)) or None
-            if handle and url:
+            if handle and url and (not record.existing_draft or
+                                   article_key(url) == record.existing_draft["note_key"]):
                 key = article_key(url)
             else:
                 status, handle, url = "outcome_unknown", "", None

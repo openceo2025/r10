@@ -47,6 +47,11 @@ class Record:
     text: str = ""  # 走らせるまでだけ持つ。終わったら消す
     text_length: int = 0
     title: str = ""  # note の題名。本文と同じく、終わったら消す
+    existing_draft: dict[str, Any] = field(default_factory=dict)
+    expected_handle: str = ""
+    resume_hint: dict[str, Any] = field(default_factory=dict)
+    owner_authorization: dict[str, Any] = field(default_factory=dict)
+    owner_decision_id: str = ""
     provider_post_id: str | None = None
     public_url: str | None = None
     error: dict[str, Any] | None = None
@@ -74,6 +79,9 @@ class Store:
     def __init__(self, where: Path | None = None):
         self.where = Path(where or folder())
         self._lock = threading.Lock()
+        from r10.publisher.owner_ledger import OwnerLedger
+
+        self.owner_ledger = OwnerLedger(self.where / "owner-receipts.sqlite3")
 
     def path(self, request_id: str) -> Path:
         return self.where / f"{request_id}.json"
@@ -116,7 +124,14 @@ class Store:
                             content_fingerprint=publication.content_fingerprint,
                             request_hash=publication.request_hash,
                             text=publication.text, text_length=len(publication.text),
-                            title=publication.title)
+                            title=publication.title,
+                            existing_draft=publication.content.get("existing_draft") or {},
+                            expected_handle=publication.expected_handle,
+                            owner_authorization=publication.owner_authorization)
+            if publication.owner_authorization:
+                # Commit the one-use claim BEFORE queue creation or waking the
+                # executor. A lost/corrupt queue file can never spend it again.
+                record.owner_decision_id = self.owner_ledger.claim(record, publication.owner_authorization)
             return self._write(record), True
 
     def remember_refusal(self, publication: Publication, refusal: Refusal) -> Record:
@@ -125,12 +140,15 @@ class Store:
         if fresh:
             record.text = ""
             record.title = ""
+            record.owner_authorization = {}
             self.finish(record, refusal.status, error=_error(refusal))
         return self.get(publication.request_id) or record
 
     def move(self, record: Record, status: str) -> Record:
         with self._lock:
             record.status = status
+            if record.owner_decision_id:
+                self.owner_ledger.update(record)
             return self._write(record)
 
     def finish(self, record: Record, status: str, *, error: dict[str, Any] | None = None,
@@ -143,10 +161,13 @@ class Store:
             record.error = error
             record.text = ""
             record.title = ""
+            record.owner_authorization = {}
             record.verified_handle = verified_handle or record.verified_handle
             record.provider_post_id = provider_post_id
             record.public_url = public_url
             record.completed_at = _now()
+            if record.owner_decision_id:
+                self.owner_ledger.update(record)
             return self._write(record)
 
     def waiting(self) -> list[Record]:
@@ -166,6 +187,22 @@ class Store:
         for path in self.where.glob("*.json"):
             record = self.get(path.stem)
             if record is not None and record.status in ("validating", "publishing"):
+                if record.owner_decision_id:
+                    row = self.owner_ledger.check(record)
+                    public = json.loads(row["public_json"])
+                    if public["status"] in FINAL:
+                        # Ledger finish committed before queue replacement.
+                        # Restore the observed result, never downgrade/re-send.
+                        record.status = public["status"]
+                        record.error = public["error"]
+                        record.public_url = public["public_url"]
+                        record.provider_post_id = public["provider_post_id"]
+                        record.completed_at = public["completed_at"]
+                        record.verified_handle = public["destination"]["verified_handle"] or ""
+                        record.text = record.title = ""
+                        record.owner_authorization = {}
+                        self._write(record)
+                        continue
                 out.append(self.finish(record, "outcome_unknown", error={
                     "code": "interrupted", "retryable": False,
                     "message": "実行中に R10 が止まりました。投稿されたかどうか、"

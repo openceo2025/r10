@@ -1,0 +1,67 @@
+# 復旧時の検証専用。公開・本文書き込み・タブ新規作成は行わない。
+# 設定画面で止まった同じタブから、ID→下書きURL→題名→本文を照合する。
+name: note.保存済みの下書きを照合する
+title: 設定画面で止まったタブから保存済み記事を照合する（公開しない）
+status: 下書き
+inputs:
+  ウィンドウ:
+  ハンドル:
+  下書きのURL:
+  題名:
+  本文の形:
+  題名の目印:
+  本文の目印:
+options:
+  ocr: windows
+  window: "${input.ウィンドウ}"
+steps:
+  - say: 設定画面のアドレス欄を読む
+    key: ctrl+l
+  - copy: 設定URL
+  - say: 設定ページから再開していることを確かめる
+    verify:
+      設定URL: https://note.com/settings/account
+  - key: escape
+  - say: 設定画面の描画を待つ。OCRが分割しても読める別の目印を使う
+    wait:
+      text: ["ポイント管理", "お支払先"]
+      occurrence: 1
+    timeout: 20
+  - say: ログイン中のnote IDを照合する
+    verify_account:
+      handle: "${input.ハンドル}"
+      prefix: ""
+      area: anywhere
+    timeout: 30
+  - key: ctrl+l
+  - paste: "${input.下書きのURL}"
+  - key: enter
+  - say: 下書き本文の描画を待つ
+    wait:
+      text: "${input.本文の目印}"
+      occurrence: 1
+    timeout: 30
+  - say: 対象記事のURLをコピーする
+    key: ctrl+l
+  - copy: 下書きURL
+  - say: 同じ記事の編集画面か確かめる
+    verify:
+      下書きURL: "${input.下書きのURL}"
+  - key: escape
+  - say: 左の見出し一覧とタブ見出しを避けて題名欄を押す
+    click:
+      text: "${input.題名の目印}"
+      in_section: 下書き保存
+      until: "${input.本文の目印}"
+      occurrence: 1
+  - copy: 題名の中身
+  - verify:
+      題名の中身: "${input.題名}"
+  - click:
+      text: "${input.本文の目印}"
+      occurrence: 1
+  - copy:
+      name: 本文の中身
+      visible: true
+  - verify:
+      本文の中身: "${input.本文の形}"

@@ -1,5 +1,60 @@
 # Publisher → R10 投稿実行プロトコル（R10 側の実装）
 
+## 会話の本人決定（D-085、ローカル実装）
+
+[OWNER_RECEIPT.md](OWNER_RECEIPT.md) の起動時pinを指定した場合だけ、
+`openceo-ed25519-v1`署名を検証する。鍵digestと1レビューの指紋を別々に照合し、
+本文・宛先・件数・既存記事・期限・安定IDを結び付ける。このモードでは従来の
+`none`も拒否する。社員のAPIや環境変数から自己登録できる経路はない。
+信頼登録・実稼働反映・実機readinessは未実施。以下の`none`の説明は従来の通常起動用。
+
+## 既存 note 下書きの引継ぎ（2026-10-28 追加）
+
+`execution.mode: publish_existing_draft` と `content.existing_draft` を同時に指定する。
+既存の `execute_now` はこれまでの新規作成用。参照を黙って無視して新規作成しない。
+
+```json
+"existing_draft": {
+  "note_key": "n5a679c2af292",
+  "edit_url": "https://editor.note.com/notes/n5a679c2af292/edit/",
+  "title_marker": "マンホ-ルの蓋は",
+  "body_marker": "雨上がりの道"
+}
+```
+
+`expected_handle` は必須。記事キー・編集 URL・目印はすべて
+`content_fingerprint` に含み、別記事・別本文への差し替えを拒否する。
+
+停止した窓の `window_title` / `current_url` は承認後にも変わる実行状態のため、
+Publisher の依頼には入れない。`runs/note-resume-manifest.json`（`r10.note_resume.v1`）に
+記事キーごとの状態・編集URL・照合用本文の SHA-256 と保存する。実行直前にこの3つを照合し、
+stopped なら `resume` が必須。現在URLが異なる、窓が取得できない、manifest が欠ける場合は
+新しいタブを開かずに停止する。saved と確認できる記事だけ、登録プロファイルにタブを1つ開く。
+
+単一の実行要素で、窓の監視を維持したまま次を順に行う。
+
+1. 登録プロファイルまたは停止した同じタブで、設定 URL と note ID を照合。
+2. 同じタブの正確な公開 URL で、明示的なページ未検出表示を2回読み、題名がないことを確認。
+3. 編集 URL・題名・承認済み Markdown から導いた本文を照合。本文の貼り直しや新規記事作成はしない。
+4. 公開設定 URL を記事キーまで照合し、「投稿する」は一度だけ押す。
+5. 公開通知、登録 ID 配下の公開ページ、題名、元の記事キーまで確認してタブを閉じる。
+
+新経路は **実機未検証** のため `elements/note/保存済みの下書きを公開する` を
+`下書き` に保っている。模擬テストだけで `使える` に変えない。
+`GET capabilities` の `platforms.note.existing_draft.supported` が false なら、
+Publisher は投稿台帳への記録や POST をする前に停止する。
+R10 も未検証時は `manual_required` を返し、従来の新規作成へ回避しない。
+
+引継ぎ提案の準備は `tools/prepare_note_handoff.py`。明示した旧記事ディレクトリだけを読み、
+公開済みを除外し、題名・本文・照合用本文・URL・目印・証拠ファイルの SHA を対応付ける。
+元の進捗・記事は変更せず、登録・承認・公開も行わない。出典の取得日は実際の確認記録から渡す。
+停止済みなのに再開先がない記事、本文不一致（new-year-card を含む）は提案から除外する。
+
+旧承認の証拠は参考資料であり、Sites 本文 OK を偽って付けない。
+正式登録は Publisher の handoff 経路を使い、公開は会社の `publisher_publish` のみ。
+
+---
+
 OpenCEO Publisher が投稿の中身・投稿先・アカウント・実行時刻を確定し、人が
 Publisher で最終承認したあとで、R10 に「いま投稿して」と頼むための受け口。
 **R10 は実行担当**で、中身を作らない・直さない・訳さない・投稿先を推し量らない。

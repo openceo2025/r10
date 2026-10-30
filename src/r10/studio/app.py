@@ -1745,15 +1745,28 @@ class Studio(tk.Tk):
 
     # -- Publisher の受け口（D-064） -----------------------------------------
 
-    def start_publisher(self) -> None:
+    def start_publisher(self, owner_issuer=None, existing_note_canary: bool = False) -> None:
         """Publisher からの依頼を 127.0.0.1 で受け付け始める。"""
         from r10.publisher import server as publisher_server
         from r10.publisher.executor import Desk
+        from r10.publisher.protocol import Refusal
 
-        self.desk = Desk(self.workspace.root,
+        try:
+            self.desk = Desk(self.workspace.root,
+                         owner_issuer=owner_issuer,
+                         existing_note_canary=existing_note_canary,
                          wake=lambda: self.after(0, self._publish_soon),
                          log=lambda message: self.after(0, lambda: self.trail.add(
                              "note", message)))
+        except Refusal:
+            if owner_issuer is None:
+                raise
+            self.desk = None
+            self._publication = None
+            self.publisher = None
+            self.publisher_state = "Publisher の受け口: 本人が登録した使用台帳を確認できません"
+            self.trail.add("failed", self.publisher_state)
+            return
         self._publication = None
         self.publisher_state = "Publisher の受け口: 止まっています"
         for record in self.desk.store.recover():
@@ -3164,6 +3177,13 @@ class Result(tk.Toplevel):
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     root = Path(argv[0]) if argv and not argv[0].startswith("-") else Path.cwd()
+    from r10.publisher.owner_receipt import startup_canary, startup_issuer
+
+    try:
+        owner_issuer = startup_issuer(argv)
+    except (OSError, ValueError):
+        print("本人決定の信頼設定が一致しません。受け口は起動していません。", file=sys.stderr)
+        return 2
     enable_dpi()
     app = Studio(root)
     if "--selftest" in argv:
@@ -3173,7 +3193,8 @@ def main(argv: list[str] | None = None) -> int:
         app.destroy()
         print("selftest ok")
         return 0
-    app.start_publisher()  # Publisher の受け口も、画面が開いている間だけ（D-064）
+    # 普段は pin なし（同じ PC の Publisher を信頼する。OpenCEO ADR 0100）。
+    app.start_publisher(owner_issuer, existing_note_canary=startup_canary(argv))
     app.start_timer()  # 予定の点検は、画面が開いている間だけ動く
     app.mainloop()
     return 0

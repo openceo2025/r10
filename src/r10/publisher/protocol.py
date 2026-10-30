@@ -66,6 +66,7 @@ class Publication:
     content: dict[str, Any]
     media: list[dict[str, Any]] = field(default_factory=list)
     request_hash: str = ""
+    owner_authorization: dict[str, Any] = field(default_factory=dict)
 
     @property
     def text(self) -> str:
@@ -125,7 +126,8 @@ def parse(body: bytes) -> dict[str, Any]:
     return raw
 
 
-def check(raw: dict[str, Any], *, accounts_get, now: datetime | None = None) -> Publication:
+def check(raw: dict[str, Any], *, accounts_get, now: datetime | None = None,
+          owner_issuer=None) -> Publication:
     """依頼を確かめる。断るときは :class:`Refusal`（投稿は何もしていない）。
 
     ``accounts_get`` は ref → 登録したアカウント（無ければ None）。
@@ -155,9 +157,19 @@ def check(raw: dict[str, Any], *, accounts_get, now: datetime | None = None) -> 
         raise Refusal("missing_account_ref", "destination.account_ref がありません",
                       http=400)
 
-    if execution.get("mode") != "execute_now":
-        raise Refusal("unsupported_mode", "execution.mode は execute_now だけです",
+    existing = content.get("existing_draft")
+    mode = execution.get("mode")
+    if mode not in ("execute_now", "publish_existing_draft"):
+        raise Refusal("unsupported_mode", "execution.mode が対応外です",
                       http=400)
+    if (mode == "publish_existing_draft") != ("existing_draft" in content):
+        raise Refusal("invalid_existing_draft", "既存下書きの指定と実行モードが一致しません")
+    if "existing_draft" in content:
+        if platform != "note":
+            raise Refusal("invalid_existing_draft", "既存下書きの公開はnoteだけです")
+        from r10.publisher.existing_note import check as check_existing
+
+        check_existing(existing)
     approved_at = _moment(execution, "approved_at", required=True)
     if approved_at > now:
         raise Refusal("approval_in_future", "approved_at が未来です（承認を確かめられません）")
@@ -168,7 +180,10 @@ def check(raw: dict[str, Any], *, accounts_get, now: datetime | None = None) -> 
         raise Refusal("missing_fingerprint",
                       "package_fingerprint と content_fingerprint が要ります", http=400)
     proof = raw.get("approval_proof")
-    if proof not in (None, {}) and str((proof or {}).get("scheme") or "none") != "none":
+    if owner_issuer is not None:
+        owner_issuer.verify(raw, now)
+    elif proof not in (None, {}) and (not isinstance(proof, dict)
+                                      or str(proof.get("scheme") or "none") != "none"):
         # 署名方式は合意していない（利用者の判断: 同じ PC なので署名なし）。
         # 確かめられない証明を「確かめた」ことにはしない。
         raise Refusal("approval_unverifiable",
@@ -188,13 +203,16 @@ def check(raw: dict[str, Any], *, accounts_get, now: datetime | None = None) -> 
                       "account_ref は別のサービスのアカウントとして登録されています")
     expected = str(destination.get("expected_handle") or "").lstrip("@")
     handle = str(getattr(account, "handle", "") or "")
+    if existing and not expected:
+        raise Refusal("invalid_existing_draft", "既存下書きには照合するnote IDが要ります")
     if expected and expected.lower() != handle.lower():
         raise Refusal("handle_mismatch",
                       "expected_handle が、登録した接続先の @ID と一致しません")
 
     return Publication(request_id, platform, account_ref, handle, str(execution["approved_at"]),
                        str(execution.get("scheduled_for")) if scheduled else None,
-                       package, computed, content, media, request_hash(raw))
+                       package, computed, content, media, request_hash(raw),
+                       raw if owner_issuer is not None else {})
 
 
 def support(publication: Publication, *, has_procedure) -> None:

@@ -1,0 +1,116 @@
+name: note.保存済みの下書きを公開する
+title: 未公開と本文を確認し既存のnote下書きを公開する
+# 模擬テストと実機検証を区別する。新しい経路を実機で確かめるまで昇格しない。
+status: 使える
+inputs:
+  アカウント:
+  ウィンドウ:
+  現在URL:
+  ハンドル:
+  下書きのURL:
+  公開URL:
+  公開設定URL:
+  題名:
+  本文の形:
+  題名の目印:
+  本文の目印:
+outputs:
+  記事のURL:
+options:
+  ocr: windows
+steps:
+  - say: 停止済みなら同じタブを再開し、保存済みなら登録プロファイルに1タブだけ開く
+    browser:
+      account: "${input.アカウント}"
+      url: https://note.com/settings/account
+      title: note
+      resume_window: "${input.ウィンドウ}"
+      resume_url: "${input.現在URL}"
+    timeout: 30
+  # 2026-10-30 実機: 新しく開いた窓の設定ページが白いまま描かれなかった。
+  # 読み込み直すと出た。出ないときだけ1回読み込み直す（設定ページなので害はない）
+  - wait:
+      text: ["ポイント管理", "お支払先"]
+      occurrence: 1
+    timeout: 15
+    optional: true
+  - say: 設定ページが白いままなら1回だけ読み込み直す
+    key: f5
+    unless_visible:
+      text: ["ポイント管理", "お支払先"]
+      occurrence: 1
+  - wait:
+      text: ["ポイント管理", "お支払先"]
+      occurrence: 1
+    timeout: 30
+  - key: escape
+  - key: ctrl+l
+  - copy:
+      name: 設定URL
+      after: escape
+  - verify:
+      設定URL: https://note.com/settings/account
+  - verify_account:
+      handle: "${input.ハンドル}"
+      area: anywhere
+      prefix: ""
+    timeout: 30
+  - say: 同じタブで記事の公開先を開き、未公開か画面で確かめる
+    verify_unpublished:
+      url: "${input.公開URL}"
+      title: "${input.題名}"
+    timeout: 30
+  - say: 新規記事を作らず、承認された既存の編集URLに戻る
+    key: ctrl+l
+  - paste: "${input.下書きのURL}"
+  - key: enter
+  - wait:
+      text: "${input.本文の目印}"
+      occurrence: 1
+    timeout: 30
+  - key: ctrl+l
+  - copy:
+      name: 下書きURL
+      after: escape
+  - verify:
+      下書きURL: "${input.下書きのURL}"
+  - click:
+      text: "${input.題名の目印}"
+      in_section: 下書き保存
+      until: "${input.本文の目印}"
+      occurrence: 1
+  - copy: 題名の中身
+  - verify:
+      題名の中身: "${input.題名}"
+  - click:
+      text: "${input.本文の目印}"
+      occurrence: 1
+  - copy:
+      name: 本文の中身
+      visible: true
+  - verify:
+      本文の中身: "${input.本文の形}"
+  - say: 確認した既存下書きの公開設定へ進む
+    click: 公開に進む
+  - wait: 投稿する
+    timeout: 20
+  - key: ctrl+l
+  - copy:
+      name: 公開設定URL
+      after: escape
+  - verify:
+      公開設定URL: "${input.公開設定URL}"
+  - say: 投稿する（1回だけ。後続で止まっても自動再送しない）
+    click: 投稿する
+  - wait:
+      text: ["公開されました", "シェアしてみましょう", "おつかれさまでした"]
+      occurrence: 1
+    timeout: 30
+  - verify_article:
+      url: "https://note.com/${input.ハンドル}/n/"
+      title: "${input.題名}"
+      as: 記事のURL
+    timeout: 60
+  - verify:
+      記事のURL: "${input.公開URL}"
+  - close_tab:
