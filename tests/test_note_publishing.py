@@ -377,7 +377,7 @@ def test_the_note_skill_checks_account_and_content_before_the_irreversible_click
     checks = [i for i, v in enumerate(verbs) if v == "verify"]
     assert len(checks) == 2 and max(checks) < draft < verbs.index("confirm") < publish
     assert publish < verbs.index("verify_article") < len(verbs) - 1
-    assert str(scenario.steps[-1].argument) == "ctrl+w"
+    assert scenario.steps[-1].verb == "close_tab"
     assert PROCEDURES["note"].commit_step(NOTE_SKILL.parents[3]) == publish + 1
 
 
@@ -414,9 +414,68 @@ def test_the_note_skill_waits_for_the_published_notice_on_the_settings_screen():
     publish = next(i for i, s in enumerate(steps)
                    if s.verb == "click" and str(s.argument) == "投稿する")
     notice = steps[publish + 1]
-    assert notice.verb == "wait" and "記事をシェアしてみましょう" in notice.argument
+    assert notice.verb == "wait" and not notice.modifiers.get("optional")
     assert steps[publish + 2].verb == "verify_article"
     assert all("【推測】" not in str(s.modifiers.get("say", "")) for s in steps)
+
+
+def _skill_step(tmp_path, index, screen):
+    """スキルの 1 手だけを、差し替えた画面で走らせる。"""
+    step = load_scenario(NOTE_SKILL).steps[index]
+    text = (f"name: t.note\ntitle: t\nsteps:\n  - {step.verb}: "
+            f"{json.dumps(step.argument, ensure_ascii=False)}\n    timeout: 1\n")
+    return _run(tmp_path, text, screen=screen)[0]
+
+
+def _notice(steps):
+    return next(i for i, s in enumerate(steps)
+                if s.verb == "click" and str(s.argument) == "投稿する") + 1
+
+
+# 実機の知らせの窓（日によって言葉が違う）と、投稿する前の公開設定の画面
+NOTICES = {
+    "2026-10-17": [Box("記事をシェアしてみましょう", 860, 650, 200, 20),
+                   Box("にっちさん、執筆おつかれさまでした！", 840, 690, 240, 16)],
+    "2026-10-18": [Box("記事が公開されました", 864, 650, 178, 20),
+                   Box("2日連続投稿！", 906, 680, 92, 16),
+                   Box("創作が継続できていてすごい！", 855, 700, 194, 16)],
+    "OCR が 2 つに読む": [Box("記事が公開されました", 864, 650, 178, 20),
+                         Box("記事が公開されました", 864, 663, 178, 20)],
+}
+PUBLISH_SCREEN = [Box("公開設定 | note", 786, 12, 90, 14), Box("キャンセル", 30, 102, 60, 16),
+                  Box("投稿する", 1828, 102, 50, 16), Box("公開設定", 528, 215, 72, 20),
+                  Box("ハッシュタグ", 528, 260, 96, 18), Box("記事タイプ", 528, 305, 80, 18),
+                  Box("記事の追加", 528, 349, 80, 18), Box("クーポン", 528, 393, 64, 18),
+                  Box("詳細設定", 528, 437, 64, 18), Box("ハッシュタグを追加する", 808, 255, 176, 18)]
+
+
+@needs_note_skill
+@pytest.mark.parametrize("day", list(NOTICES))
+def test_the_published_notice_is_seen_whatever_words_note_chose(tmp_path, day):
+    """実機（2026-10-18）: 2 本目の知らせは「記事が公開されました」で、待つ言葉に無く止まった。"""
+    steps = load_scenario(NOTE_SKILL).steps
+    result = _skill_step(tmp_path, _notice(steps), PUBLISH_SCREEN + NOTICES[day])
+    assert result.ok, result.failed[0].detail if result.failed else ""
+
+
+@needs_note_skill
+def test_the_publish_screen_before_posting_is_not_taken_for_the_notice(tmp_path):
+    steps = load_scenario(NOTE_SKILL).steps
+    result = _skill_step(tmp_path, _notice(steps), PUBLISH_SCREEN)
+    assert not result.ok and result.failed[0].reason == "timeout"
+
+
+@needs_note_skill
+@pytest.mark.parametrize("seen", [
+    [Box("ポイント管理", 545, 448, 96, 18)],
+    [Box("お支払先", 545, 528, 64, 18), Box("お支払先", 545, 541, 64, 18)],  # 実測 2026-10-18
+    [Box("ポイント管理", 545, 448, 96, 18), Box("ポイント管理", 545, 461, 96, 18)],
+])
+def test_the_settings_page_is_seen_even_when_ocr_reads_a_word_twice(tmp_path, seen):
+    steps = load_scenario(NOTE_SKILL).steps
+    account = next(i for i, s in enumerate(steps) if s.verb == "verify_account")
+    result = _skill_step(tmp_path, account - 1, seen)
+    assert result.ok, result.failed[0].detail if result.failed else ""
 
 
 @needs_note_skill

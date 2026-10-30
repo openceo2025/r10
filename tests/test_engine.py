@@ -15,6 +15,7 @@ import pytest
 
 from r10.engine import (
     Runner,
+    Scenario,
     ScenarioError,
     Status,
     Step,
@@ -341,6 +342,442 @@ def test_ascii_typing_is_recorded():
     hands = Hands(dry=True)
     hands.type_text("9/5")
     assert hands.actions == [("type", "9/5")]
+
+
+def test_paste_image_is_recorded_with_its_path(tmp_path: Path):
+    image = tmp_path / "挿絵.png"
+    image.write_bytes(b"dry run: the file is checked but never opened")
+    path = write(tmp_path, "with-image.yaml", f"""
+name: note.image
+title: 画像を貼る
+steps:
+  - say: 本文の先頭に挿絵を貼る
+    paste_image: "{image.as_posix()}"
+""")
+    runner, hands = build(lambda n: [])
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok, [o.detail for o in result.failed]
+    assert hands.actions == [("paste_image", str(image))]
+
+
+def test_paste_image_resolves_a_relative_path_next_to_the_scenario(tmp_path: Path):
+    image = tmp_path / "illustrations" / "escalator.png"
+    image.parent.mkdir()
+    image.write_bytes(b"dry run")
+    path = write(tmp_path, "with-image.yaml", """
+name: note.image
+title: 画像を貼る
+steps:
+  - say: 手順のファイルの隣の画像を貼る
+    paste_image: {path: illustrations/escalator.png}
+""")
+    runner, hands = build(lambda n: [])
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok, [o.detail for o in result.failed]
+    assert hands.actions == [("paste_image", str(image))]
+
+
+def test_paste_image_refuses_a_missing_file(tmp_path: Path):
+    path = write(tmp_path, "with-image.yaml", """
+name: note.image
+title: 画像を貼る
+steps:
+  - say: 無い画像を貼る
+    paste_image: illustrations/missing.png
+""")
+    runner, hands = build(lambda n: [])
+
+    result = runner.run(load_scenario(path))
+
+    assert not result.ok
+    assert result.failed[0].reason == "not_found"
+    assert "ありません" in result.failed[0].detail
+    assert hands.actions == []
+
+
+def test_paste_image_needs_a_path():
+    scenario = Scenario(
+        "note.image", "画像を貼る", "", {}, {}, {},
+        [
+            Step("paste_image", {"path": ""}, {}, 1),
+            Step("paste_image", "", {}, 2),
+            Step("paste_image", {"file": "x.png"}, {}, 3),
+        ],
+    )
+    messages = [d.message for d in validate(scenario) if d.severity == "error"]
+    assert any("パス" in message for message in messages)
+    assert any("不明なキー: file" in message for message in messages)
+
+
+# --- タブを閉じる（close_tab）とファイルを選ぶ（choose_file） -----------------
+
+
+def _browser_window():
+    from r10.window import WindowInfo
+    return WindowInfo(11, "記事編集 | note", (0, 0, 800, 600))
+
+
+def _dialog_window():
+    from r10.window import WindowInfo
+    return WindowInfo(22, "このサイトを離れますか？", (100, 100, 500, 300))
+
+
+def test_close_tab_closes_when_no_confirm_dialog_appears(tmp_path: Path, monkeypatch):
+    from r10 import window as win
+
+    browser = _browser_window()
+    monkeypatch.setattr(win, "list_windows", lambda: [browser])
+    monkeypatch.setattr(win, "activate", lambda info, **kw: info)
+    path = write(tmp_path, "close.yaml", """
+name: note.close
+title: タブを閉じる
+steps:
+  - say: タブを閉じる
+    close_tab:
+""")
+    runner, hands = build(lambda n: [])
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok, [o.detail for o in result.failed]
+    assert hands.actions == [("key", "ctrl+w")]
+    assert "確認は出なかった" in result.outcomes[0].detail
+
+
+def test_close_tab_presses_leave_inside_the_confirm_dialog(tmp_path: Path,
+                                                           monkeypatch):
+    from r10 import window as win
+
+    browser, dialog = _browser_window(), _dialog_window()
+    state = {"closed": False}
+
+    def list_windows():
+        return [browser] if state["closed"] else [browser, dialog]
+
+    monkeypatch.setattr(win, "list_windows", list_windows)
+    monkeypatch.setattr(win, "activate", lambda info, **kw: info)
+    monkeypatch.setattr(win, "foreground_handle", lambda: dialog.handle)
+    path = write(tmp_path, "close.yaml", """
+name: note.close
+title: タブを閉じる
+steps:
+  - say: タブを閉じる（離れる確認が出る）
+    close_tab:
+""")
+    runner, hands = build(lambda n: [
+        Box("このサイトを離れますか？", 150, 130, 200, 20),
+        Box("キャンセル", 300, 220, 80, 24),
+        Box("離れる", 420, 220, 60, 24),
+    ])
+    original = hands.click
+
+    def click(x, y, **kwargs):
+        state["closed"] = True
+        original(x, y, **kwargs)
+
+    hands.click = click
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok, [o.detail for o in result.failed]
+    assert hands.actions == [("key", "ctrl+w"), ("click", (450, 232, 1))]
+    assert "「離れる」" in result.outcomes[0].detail
+
+
+def test_close_tab_presses_the_real_chrome_leave_button(tmp_path: Path,
+                                                        monkeypatch):
+    """Chrome の日本語の確認では、ボタンは「このページを離れる」（2026-10-19）。"""
+    from r10 import window as win
+
+    browser, dialog = _browser_window(), _dialog_window()
+    state = {"closed": False}
+
+    def list_windows():
+        return [browser] if state["closed"] else [browser, dialog]
+
+    monkeypatch.setattr(win, "list_windows", list_windows)
+    monkeypatch.setattr(win, "activate", lambda info, **kw: info)
+    monkeypatch.setattr(win, "foreground_handle", lambda: dialog.handle)
+    path = write(tmp_path, "close.yaml", """
+name: note.close
+title: タブを閉じる
+steps:
+  - say: タブを閉じる（このページを離れる）
+    close_tab:
+""")
+    runner, hands = build(lambda n: [
+        Box("このサイトを離れますか?", 150, 130, 200, 20),
+        Box("行った変更が保存されない可能性があります。", 150, 170, 260, 20),
+        Box("キャンセル", 300, 220, 80, 24),
+        Box("このページを離れる", 400, 220, 140, 24),
+    ])
+    original = hands.click
+
+    def click(x, y, **kwargs):
+        state["closed"] = True
+        original(x, y, **kwargs)
+
+    hands.click = click
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok, [o.detail for o in result.failed]
+    assert hands.actions == [("key", "ctrl+w"), ("click", (470, 232, 1))]
+    assert "「このページを離れる」" in result.outcomes[0].detail
+
+
+def test_close_tab_stops_without_escape_when_leave_is_missing(tmp_path: Path,
+                                                              monkeypatch):
+    from r10 import window as win
+
+    browser, dialog = _browser_window(), _dialog_window()
+    monkeypatch.setattr(win, "list_windows", lambda: [browser, dialog])
+    monkeypatch.setattr(win, "activate", lambda info, **kw: info)
+    monkeypatch.setattr(win, "foreground_handle", lambda: dialog.handle)
+    path = write(tmp_path, "close.yaml", """
+name: note.close
+title: タブを閉じる
+steps:
+  - say: タブを閉じる（離れるが読めない）
+    close_tab:
+""")
+    runner, hands = build(lambda n: [
+        Box("このサイトを離れますか？", 150, 130, 200, 20),
+        Box("キャンセル", 300, 220, 80, 24),
+    ])
+
+    result = runner.run(load_scenario(path))
+
+    assert not result.ok
+    assert result.failed[0].reason == "not_found"
+    assert "タブは開いたまま" in result.failed[0].detail
+    assert hands.actions == [("key", "ctrl+w")]  # Escape は押さない
+
+
+def test_close_tab_in_dry_mode_touches_nothing(tmp_path: Path, monkeypatch):
+    from r10 import window as win
+
+    called: list[str] = []
+    monkeypatch.setattr(win, "list_windows", lambda: called.append("list") or [])
+    path = write(tmp_path, "close.yaml", """
+name: note.close
+title: タブを閉じる
+steps:
+  - say: タブを閉じる
+    close_tab:
+""")
+    runner, hands = build(lambda n: [], dry=True)
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok
+    assert hands.actions == []
+    assert called == []
+    assert "dry" in result.outcomes[0].detail
+
+
+def test_choose_file_pastes_the_path_into_the_native_dialog(tmp_path: Path,
+                                                            monkeypatch):
+    from r10 import window as win
+
+    image = tmp_path / "headers" / "escalator.png"
+    image.parent.mkdir()
+    image.write_bytes(b"dry run: the file is checked but never opened")
+    browser, dialog = _browser_window(), win.WindowInfo(
+        33, "ファイルを開く", (100, 100, 600, 400))
+    calls = {"n": 0}
+
+    def list_windows():
+        calls["n"] += 1
+        return [dialog] if calls["n"] == 1 else []
+
+    monkeypatch.setattr(win, "foreground_handle", lambda: dialog.handle)
+    monkeypatch.setattr(win, "title_of", lambda handle: dialog.title)
+    monkeypatch.setattr(win, "list_windows", list_windows)
+    monkeypatch.setattr(win, "activate", lambda info, **kw: info)
+    runner, hands = build(lambda n: [])
+    runner.window_handle = browser.handle
+    runner.window_title = browser.title
+    runner.capture_region = browser.region
+    step = Step("choose_file", "headers/escalator.png", {}, 1,
+                file=tmp_path / "choose.yaml")
+
+    status, detail = runner._dispatch(step)
+
+    assert status is Status.OK, detail
+    assert hands.actions == [
+        ("key", "alt+n"), ("key", "ctrl+a"), ("paste", str(image)),
+        ("key", "enter"),
+    ]
+    # 直前のブラウザの窓と撮る範囲に戻っている
+    assert runner.window_handle == browser.handle
+    assert runner.capture_region == browser.region
+
+
+def test_choose_file_pastes_an_absolute_path_even_from_a_relative_scenario(
+        tmp_path: Path, monkeypatch):
+    """窓は自分のフォルダを基準にパスを解くので、相対パスは絶対にして貼る。
+
+    2026-10-19 の実機で、相対パスのまま貼って「パスが存在しません」で
+    止まった（窓は別のフォルダを見ていた）。
+    """
+    from r10 import window as win
+
+    image = tmp_path / "headers" / "escalator.png"
+    image.parent.mkdir()
+    image.write_bytes(b"dry run: the file is checked but never opened")
+    browser, dialog = _browser_window(), win.WindowInfo(
+        33, "ファイルを開く", (100, 100, 600, 400))
+    calls = {"n": 0}
+
+    def list_windows():
+        calls["n"] += 1
+        return [dialog] if calls["n"] == 1 else []
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(win, "foreground_handle", lambda: dialog.handle)
+    monkeypatch.setattr(win, "title_of", lambda handle: dialog.title)
+    monkeypatch.setattr(win, "list_windows", list_windows)
+    monkeypatch.setattr(win, "activate", lambda info, **kw: info)
+    runner, hands = build(lambda n: [])
+    step = Step("choose_file", "headers/escalator.png", {}, 1,
+                file=Path("choose.yaml"))
+
+    status, detail = runner._dispatch(step)
+
+    assert status is Status.OK, detail
+    pasted = next(action for action in hands.actions if action[0] == "paste")
+    assert Path(pasted[1]).is_absolute()
+    assert Path(pasted[1]) == image.resolve()
+
+
+def test_choose_file_refuses_when_the_front_window_is_not_a_file_dialog(
+        tmp_path: Path, monkeypatch):
+    from r10 import window as win
+
+    image = tmp_path / "header.png"
+    image.write_bytes(b"dry run")
+    browser = _browser_window()
+    monkeypatch.setattr(win, "foreground_handle", lambda: browser.handle)
+    monkeypatch.setattr(win, "title_of", lambda handle: browser.title)
+    monkeypatch.setattr(win, "list_windows", lambda: [browser])
+    path = write(tmp_path, "choose.yaml", """
+name: note.choose
+title: ファイルを選ぶ
+steps:
+  - say: 見出し画像を選ぶ
+    choose_file: header.png
+""")
+    runner, hands = build(lambda n: [])
+
+    result = runner.run(load_scenario(path))
+
+    assert not result.ok
+    assert result.failed[0].reason == "wrong_window"
+    assert "ファイル選択のダイアログではありません" in result.failed[0].detail
+    assert hands.actions == []  # 推測でキーを送らない
+
+
+def test_choose_file_refuses_a_missing_file(tmp_path: Path):
+    path = write(tmp_path, "choose.yaml", """
+name: note.choose
+title: ファイルを選ぶ
+steps:
+  - say: 無い画像を選ぶ
+    choose_file: illustrations/missing.png
+""")
+    runner, hands = build(lambda n: [])
+
+    result = runner.run(load_scenario(path))
+
+    assert not result.ok
+    assert result.failed[0].reason == "not_found"
+    assert hands.actions == []
+
+
+def test_choose_file_in_dry_mode_touches_nothing(tmp_path: Path, monkeypatch):
+    from r10 import window as win
+
+    image = tmp_path / "header.png"
+    image.write_bytes(b"dry run")
+    called: list[str] = []
+    monkeypatch.setattr(win, "list_windows", lambda: called.append("list") or [])
+    path = write(tmp_path, "choose.yaml", """
+name: note.choose
+title: ファイルを選ぶ
+steps:
+  - say: 見出し画像を選ぶ
+    choose_file: header.png
+""")
+    runner, hands = build(lambda n: [], dry=True)
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok
+    assert hands.actions == []
+    assert called == []
+    assert "dry" in result.outcomes[0].detail
+
+
+def test_shot_saves_the_current_screen_beside_the_scenario(tmp_path: Path):
+    from PIL import Image
+
+    path = write(tmp_path, "shot.yaml", """
+name: note.shot
+title: 画面を残す
+steps:
+  - say: いまの画面を残す
+    shot: check/画面.png
+""")
+    runner, hands = build(lambda n: [])
+    runner.eyes.capturer = lambda region: Frame(
+        Image.new("RGB", (800, 600), "white"), (0, 0))
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok, result.failed[0].detail if result.failed else result
+    out = tmp_path / "check" / "画面.png"
+    with Image.open(out) as image:
+        assert image.size == (800, 600)
+
+
+def test_shot_in_dry_mode_writes_nothing(tmp_path: Path):
+    path = write(tmp_path, "shot.yaml", """
+name: note.shot
+title: 画面を残す
+steps:
+  - say: いまの画面を残す
+    shot: check/画面.png
+""")
+    runner, hands = build(lambda n: [], dry=True)
+
+    result = runner.run(load_scenario(path))
+
+    assert result.ok
+    assert not (tmp_path / "check" / "画面.png").exists()
+    assert "dry" in result.outcomes[0].detail
+
+
+def test_the_new_verbs_check_their_arguments():
+    scenario = Scenario(
+        "note.close", "閉じる", "", {}, {}, {},
+        [
+            Step("close_tab", "ctrl+w", {}, 1),
+            Step("choose_file", "", {}, 2),
+            Step("choose_file", {"file": "x.png"}, {}, 3),
+            Step("shot", "", {}, 4),
+            Step("shot", {"file": "x.png"}, {}, 5),
+        ],
+    )
+    messages = [d.message for d in validate(scenario) if d.severity == "error"]
+    assert any("close_tab は引数を取りません" in message for message in messages)
+    assert any("パス" in message for message in messages)
+    assert any("不明なキー: file" in message for message in messages)
+
 
 
 # --- 狙った窓が前に無ければ手を出さない -------------------------------------

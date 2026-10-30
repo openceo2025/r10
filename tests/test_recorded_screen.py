@@ -221,6 +221,12 @@ def run_element(boxes) -> "RunResult":
         activate_windows=False,
         now=datetime(2026, 9, 6),
     )
+    # The recorded screen has no live window. A missing default window now
+    # stops a run before any input (see test_existing_note's
+    # test_window_selection_failure_stops_before_sending_any_input), so stand
+    # in for it here; this test
+    # is about reading the recorded page, not about finding the window.
+    runner._do_window = lambda step: "recorded screen"
     return runner.run(load_scenario(ELEMENT))
 
 

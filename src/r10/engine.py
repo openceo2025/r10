@@ -16,6 +16,7 @@ Two behaviours here are load-bearing rather than incidental:
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import unicodedata
@@ -43,9 +44,10 @@ from r10.variables import Context, VariableError, expand, expand_deep
 
 VERBS = (
     "launch", "window", "click", "click_near", "click_cell", "type", "paste",
+    "paste_image", "close_tab", "choose_file", "shot",
     "key", "wait", "wait_gone", "scroll", "scroll_until", "read", "verify",
     "confirm", "sleep", "uses", "image", "judge", "point", "browser", "copy",
-    "verify_account", "verify_posted", "verify_article",
+    "verify_account", "verify_posted", "verify_article", "verify_unpublished",
 )
 MODIFIERS = (
     "say", "timeout", "retry", "optional", "in_section", "until",
@@ -75,12 +77,41 @@ ROWS_KEYS = ("in_table", "columns", "where", "in_section", "until")
 # `point` は**判定器に場所を探させて押す**（画面を 4 分割して選ばせる、D-059）。
 POINT_KEYS = ("what", "in_section", "unsure")
 # `browser` は**登録したアカウントのプロファイルで、URL を新しいタブに開く**（D-063）。
-BROWSER_KEYS = ("account", "url", "title", "as")
+BROWSER_KEYS = ("account", "url", "title", "as", "resume_window", "resume_url")
 # `copy` は**入力欄の中身を全部コピーして読む**（完全一致で確かめるため、D-063）。
 COPY_KEYS = ("name", "after", "visible")
 # `paste: {markdown:}` は**書式付きで貼る**（note の本文、D-083）。`as` に、貼った
 # 本文が欄に入ったときの形（照合用、r10.article.visible）を入れる。
 PASTE_KEYS = ("markdown", "as")
+# `paste_image` は**画像をクリップボード経由で貼る**（note の本文、D-083）。
+# 引数はパスそのもの、または {path: ...}。パスは手順を書いたファイルのフォルダが基点。
+PASTE_IMAGE_KEYS = ("path",)
+# `choose_file` は**Windows のファイル選択の窓で、決まったファイルを選ぶ**（D-084）。
+# `paste_image` と同じく、相対パスは手順を書いたファイルのフォルダが基点。
+CHOOSE_FILE_KEYS = ("path",)
+# `shot` は**いま見えている画面を PNG に残す**（D-084）。1記事=1回の実行の中で
+# 見出し画像や本文を目で確かめるため。パスの基点は `choose_file` と同じ。
+SHOT_KEYS = ("path",)
+# `close_tab` は**いまのタブを閉じる**。閉じる確認が出たら「離れる」を押す（D-084）。
+# 確認の窓を待つ既定の秒数。`timeout` で変えられる。
+CLOSE_TAB_TIMEOUT = 5.0
+# 確認の窓が出てから、ボタンを読むまでに待つ秒数。窓は滑り込んでくるので、
+# すぐ読むと位置がずれて押し損ねる（2026-10-19 の実機）。
+DIALOG_SETTLE = 0.6
+# Chrome の「このサイトを離れますか？」の窓の題名。英語版も見る。
+LEAVE_DIALOG_TITLES = (
+    "このサイトを離れますか",
+    "サイトを離れますか",
+    "leave site",
+    "leave this site",
+)
+# 確認の窓で押すボタン。本文中の語と取り違えないよう、窓の中だけを読む。
+# Chrome の日本語の確認では、ボタンは「このページを離れる」（2026-10-19 の実機）。
+# 「離れる」だけを探すと見つからず、正しいボタンの前で止まってしまう。
+LEAVE_LABELS = ("離れる", "このページを離れる", "leave")
+# Windows のファイル選択の窓の題名。`開く` だけでは「OpenAI」のような題名に
+# 当たるので、題名そのもの・「ファイルを開く」・「ファイルを選択」に限る。
+FILE_DIALOG_TITLES = ("ファイルを開く", "ファイルを選択", "open", "開く")
 # `verify_account` の形。`prefix` は ID の前に付く印（X は "@"）。空なら、文字の
 # かたまり全体が ID（note の設定のページは「note ID」の下に ID だけを出す）。
 ACCOUNT_KEYS = ("handle", "area", "prefix")
@@ -625,6 +656,52 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
             if not str(spec.get("markdown") or "").strip():
                 out.append(Diagnostic(
                     "error", 'paste は貼る文字か {markdown: "${input.本文}", as:} です', where))
+        elif step.verb == "paste_image":
+            spec = step.argument
+            if isinstance(spec, dict):
+                unknown = set(spec) - set(PASTE_IMAGE_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"paste_image の不明なキー: {', '.join(sorted(unknown))}",
+                        where))
+                spec = spec.get("path")
+            if not isinstance(spec, str) or not spec.strip():
+                out.append(Diagnostic(
+                    "error",
+                    "paste_image は画像のパスです（例: paste_image: 挿絵.png、"
+                    'または {path: "${input.挿絵}"}）', where))
+        elif step.verb == "choose_file":
+            spec = step.argument
+            if isinstance(spec, dict):
+                unknown = set(spec) - set(CHOOSE_FILE_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"choose_file の不明なキー: {', '.join(sorted(unknown))}",
+                        where))
+                spec = spec.get("path")
+            if not isinstance(spec, str) or not spec.strip():
+                out.append(Diagnostic(
+                    "error",
+                    "choose_file はファイルのパスです（例: choose_file: 見出し.png、"
+                    'または {path: "${input.見出し画像}"}）', where))
+        elif step.verb == "shot":
+            spec = step.argument
+            if isinstance(spec, dict):
+                unknown = set(spec) - set(SHOT_KEYS)
+                if unknown:
+                    out.append(Diagnostic(
+                        "error", f"shot の不明なキー: {', '.join(sorted(unknown))}",
+                        where))
+                spec = spec.get("path")
+            if not isinstance(spec, str) or not spec.strip():
+                out.append(Diagnostic(
+                    "error",
+                    "shot は保存する画像のパスです（例: shot: 確認.png、"
+                    'または {path: "${input.確認の画像}"}）', where))
+        elif step.verb == "close_tab":
+            if step.argument not in (None, "", {}):
+                out.append(Diagnostic(
+                    "error", "close_tab は引数を取りません（例: close_tab:）", where))
         elif step.verb == "verify_account" and isinstance(step.argument, dict):
             spec = step.argument
             unknown = set(spec) - set(ACCOUNT_KEYS)
@@ -637,7 +714,7 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
             if str(spec.get("area") or "left_bottom") not in AREAS:
                 out.append(Diagnostic(
                     "error", f"verify_account の area は {' / '.join(AREAS)} です", where))
-        elif step.verb == "verify_article":
+        elif step.verb in ("verify_article", "verify_unpublished"):
             spec = step.argument
             if not isinstance(spec, dict) or not str(spec.get("url") or "").strip():
                 out.append(Diagnostic(
@@ -838,6 +915,47 @@ def default_confirm(message: str) -> bool:  # pragma: no cover - interactive
 
 def default_ask(label: str) -> str:  # pragma: no cover - interactive
     return input(f"[入力] {label}: ").strip()
+
+
+def leave_dialog_in(windows: Any) -> Any:
+    """一覧から「このサイトを離れますか？」の窓を選ぶ。無ければ None。
+
+    題名の一部で見る。Chrome の窓は日本語版と英語版で題名が違う。
+    """
+    for window in windows or ():
+        title = normalize(str(getattr(window, "title", "") or ""))
+        if any(normalize(needle) in title for needle in LEAVE_DIALOG_TITLES):
+            return window
+    return None
+
+
+def leave_button_in(boxes: Any) -> Any:
+    """OCR の箱から「離れる」のボタンを選ぶ。無ければ None。
+
+    同じ語が複数読めたときは、いちばん下（ボタンの並び）の、いちばん右を選ぶ。
+    確認の窓の中だけを読む前提なので、本文の「離れる」は入ってこない。
+    """
+    wanted = {normalize(label) for label in LEAVE_LABELS}
+    hits = [box for box in boxes or () if normalize(str(box.text or "")) in wanted]
+    if not hits:
+        return None
+    return max(hits, key=lambda box: (box.y, box.x))
+
+
+def is_file_dialog_title(title: str) -> bool:
+    """前面の窓が Windows のファイル選択の窓か。
+
+    ``開く`` を部分一致で見ると「OpenAI」のような題名にも当たる。日本語の
+    題名は「ファイルを開く」「ファイルを選択」を含むもの、英語は題名そのものが
+    ``Open`` のものだけを認める。
+    """
+    text = normalize(title)
+    if not text:
+        return False
+    if any(normalize(needle) in text
+           for needle in ("ファイルを開く", "ファイルを選択")):
+        return True
+    return text in ("open", "開く")
 
 
 class Runner:
@@ -1285,6 +1403,37 @@ class Runner:
         self.ctx.reads[name] = account.as_read()
         if self.dry:
             return f"（dry のため開きません: {account.choice} で {url}）"
+        resume_window = str(spec.get("resume_window") or "")
+        resume_url = str(spec.get("resume_url") or "")
+        resume = bool(resume_window or resume_url)
+        if resume:
+            if not resume_window or not resume_url:
+                raise StepFailure("再開する窓とURLの両方が要ります", reason="parse")
+            # The stopped window may have been closed since (it was, on
+            # 2026-10-29). Then there is no tab to reuse: open the registered
+            # profile once, as for a saved draft. A window that is still there
+            # is always reused, and stops here if it shows another page.
+            if self._grab_window(resume_window, 3.0)[0] is None:
+                resume = False
+                self.log(f"  再開する窓「{resume_window}」がもう無いので、"
+                         "登録したプロファイルで1つだけ開きます")
+        if resume:
+            self._do_window(Step("window", resume_window, step.modifiers, step.index))
+            from r10.input import InputError
+
+            self.hands.key("ctrl+l")
+            try:
+                seen = self.hands.copy_all(after="escape").strip()
+            except InputError:
+                seen = ""
+            if seen != resume_url:
+                raise StepFailure("再開元のURLが違います。新しいタブを開かず停止しました",
+                                  reason="wrong_window")
+            self.hands.key("ctrl+l")
+            self.hands.paste(url)
+            self.hands.key("enter")
+            self.eyes.blink()
+            return f"{account.choice} の既存タブを再開しました（アカウントは続く画面で照合）"
         try:
             info = accounts.open_window(account, url, hint=hint,
                                         timeout=max(step.timeout, 15.0),
@@ -1341,6 +1490,8 @@ class Runner:
             fresh = True
         if self.dry:
             return f"（dry: {prefix}{handle} は画面に見えていません。見えたもの: {seen}）"
+        if prefix == "" and area == "anywhere" and self._verify_note_settings_id(handle, step):
+            return f"{handle} をnote設定のID欄と正確なURLで確かめました"
         raise StepFailure(
             f"✗ {step.label}: アカウントが {prefix}{handle} であることを確かめられません\n"
             f"  画面（{AREAS.get(area, area)}）に見えた ID: "
@@ -1349,6 +1500,32 @@ class Runner:
             "  対処: 窓を広げて左下にアカウントが出るようにするか、登録した"
             "プロファイルと @ID の組み合わせを確かめてください",
             reason="wrong_account")
+
+    def _verify_note_settings_id(self, handle: str, step: Step) -> bool:
+        """Keyboard-copy fallback for a misread note ID, never a fuzzy match.
+
+        Read the exact settings URL before and after; only the single `note ID`
+        field counts. An expected ID elsewhere in the page is not evidence.
+        """
+        from r10.input import InputError
+
+        url = "https://note.com/settings/account"
+        try:
+            self.hands.key("escape escape")
+            self.hands.key("ctrl+l")
+            if self.hands.copy_all(after="escape").strip() != url:
+                return False
+            # Dismiss both IME/suggestions and address focus. Do not click
+            # settings labels: note makes the entire setting row a link.
+            self.hands.key("escape escape")
+            text = self.hands.copy_all(after="escape").replace("\r\n", "\n")
+            fields = re.findall(r"(?:^|\n)note ID[ \t]*\n(?:[ \t]*\n)*([^\s]+)[ \t]*(?=\n|$)", text)
+            if fields != [handle]:
+                return False
+            self.hands.key("ctrl+l")
+            return self.hands.copy_all(after="escape").strip() == url
+        except (InputError, StepFailure):
+            return False
 
     def _do_verify_posted(self, step: Step) -> str:
         """``verify_posted: {text:, handle:, url:}`` — 投稿が**載った**ことを確かめる。
@@ -1411,6 +1588,62 @@ class Runner:
             "  送ったかどうか r10 には分かりません。二重に投稿しないよう、自動で"
             "投稿し直さず、人が画面で確かめてください",
             reason="not_confirmed")
+
+    def _do_verify_unpublished(self, step: Step) -> str:
+        """同じ記事のURLで404か、note自身の公開前バナーを確認する。"""
+        from r10.input import InputError
+
+        spec = expand_deep(step.argument, self.ctx)
+        url = str(spec.get("url") or "")
+        head = posted_head(str(spec.get("title") or ""))
+        if not re.fullmatch(r"https://note\.com/[A-Za-z0-9_]+/n/n[0-9a-f]{12}", url) or not head:
+            raise StepFailure("未公開確認のURLまたは題名が不正です", reason="parse")
+        if self.dry:
+            return "（dry のため未公開を確かめません）"
+        self.hands.key("ctrl+l")
+        self.hands.paste(url)
+        self.hands.key("enter")
+        self.eyes.blink()
+        target = normalize(head)
+        floor = MatchPolicy().min_score(target)
+        missing = {normalize(s) for s in (
+            "ページが見つかりません", "ページが見つかりませんでした",
+            "お探しのページが見つかりませんでした", "お探しのページは見つかりませんでした")}
+        deadline = self.clock() + step.timeout
+        confirmations = 0
+        while True:
+            screen = self._look(fresh=True)
+            scoped = screen.within(self.capture_region) if self.capture_region else screen
+            # The tab strip itself names the article while loading. Never count
+            # its title as body content; a missing-page claim must appear below it.
+            top = (self.capture_region.y if self.capture_region else 0) + 90
+            candidates = [box for box in fused_candidates(scoped) if box.y >= top]
+            # Logged-in authors see the draft, including its title, at the same
+            # URL. Only note's exact banner in the header area proves that case;
+            # an article body merely mentioning drafts is not evidence.
+            draft_banner = any(normalize(box.text) == normalize("これは公開前の下書きです。")
+                               and box.y <= top + 210 for box in candidates)
+            if not draft_banner and any(contains_similarity(normalize(box.text), target) >= floor
+                                        for box in candidates):
+                raise StepFailure("公開URLに題名が出ています。再投稿せず照合してください",
+                                  reason="already_published")
+            confirmations = confirmations + 1 if draft_banner or any(
+                normalize(b.text) in missing for b in candidates) else 0
+            if confirmations >= 2:
+                break
+            if self.clock() >= deadline:
+                raise StepFailure("未公開を画面で確認できません。自動再送しません",
+                                  reason="publication_unverified")
+            self.sleeper(POLL_INTERVAL)
+            self._checkpoint()
+        self.hands.key("ctrl+l")
+        try:
+            landed = self.hands.copy_all(after="escape").strip()
+        except InputError:
+            landed = ""
+        if landed != url:
+            raise StepFailure("未公開確認中にURLが違っています", reason="publication_unverified")
+        return "承認された記事キーの公開URLで未公開を確認しました"
 
     def _do_verify_article(self, step: Step) -> str:
         """``verify_article: {url:, title:, as:}`` — 記事が**公開された**ことを確かめる。
@@ -1485,6 +1718,10 @@ class Runner:
         while True:
             screen = self._look(fresh=True)
             scoped = screen.within(self.capture_region) if self.capture_region else screen
+            top = (self.capture_region.y if self.capture_region else 0) + 90
+            if any(normalize(box.text) == normalize("これは公開前の下書きです。")
+                   and top <= box.y <= top + 210 for box in fused_candidates(scoped)):
+                raise unconfirmed("記事に公開前の下書き表示があります", url)
             if any(contains_similarity(normalize(box.text), target) >= floor
                    for box in fused_candidates(scoped)):
                 break
@@ -1789,6 +2026,268 @@ class Runner:
         self.hands.paste_html(fragment, text)
         self.eyes.blink()
         return f"<本文 {len(markdown)} 文字を書式付きで貼りました>"
+
+    def _do_paste_image(self, step: Step) -> str:
+        """``paste_image: パス`` — 画像をクリップボード経由で貼る。
+
+        パスは変数を展開し、相対パスなら**その手順を書いたファイルのフォルダ**
+        から見る（画像部品と同じ規則）。無ければ not_found で止まる。画像の
+        中身はログに出さず、名前だけを出す。
+        """
+        spec = expand_deep(step.argument, self.ctx)
+        raw = spec.get("path") if isinstance(spec, dict) else spec
+        text = str(raw or "").strip()
+        if not text:
+            raise StepFailure(
+                f"✗ {step.label}: paste_image のパスが空です", reason="not_found")
+        path = Path(os.path.expandvars(os.path.expanduser(text)))
+        if not path.is_absolute():
+            folder = self._part_folder(step)
+            if folder is not None:
+                path = folder / path
+        if not path.is_file():
+            raise StepFailure(
+                f"✗ {step.label}: 貼る画像「{text}」がありません\n"
+                f"  探した場所: {path}\n"
+                "  対処: パスを確かめるか、先に画像を作ってください",
+                reason="not_found")
+        self.hands.paste_image(str(path))
+        self.eyes.blink()
+        return f"<画像 {path.name} を貼りました>"
+
+    def _do_close_tab(self, step: Step) -> str:
+        """``close_tab:`` — いまのタブを閉じる。確認が出たら「離れる」を押す。
+
+        以前は ``ctrl+w`` のあと Escape を押していた。Escape は「このサイトを
+        離れますか？」の窓を閉じるだけで、**タブは閉じない**。だから編集の
+        タブが残り、次の記事の作業で同じ下書きのタブが増えていった（D-084）。
+
+        確認の窓はトップレベルの窓として出る。窓を掴んでから、その窓の中だけを
+        OCR する。本文にも「離れる」は出うるが、窓の外は読まないので取り違え
+        ない。見つからない・押せないときは Escape でごまかさず、タブを開いた
+        まま止まる。**保存が済んだことを確かめた場面でだけ使う。**
+        """
+        if self.dry:
+            return "（dry のため ctrl+w を送りません）"
+        from r10 import window as win
+
+        timeout = float(step.modifiers.get("timeout", CLOSE_TAB_TIMEOUT))
+        saved = (self.window_handle, self.window_title, self.capture_region,
+                 self.hands.guard)
+        reclaim = False
+        try:
+            self.hands.key("ctrl+w")
+            self.eyes.blink()
+            dialog = self._wait_for_leave_dialog(timeout)
+            if dialog is None:
+                reclaim = True
+                return "確認は出なかった（タブを閉じました）"
+            dialog = win.activate(dialog)
+            self.window_handle = dialog.handle
+            self.window_title = dialog.title
+            self.capture_region = dialog.region
+            self.hands.guard = self._guard_for_pressing
+            # 窓は出た直後まだ滑り込んでいる。すぐ読むとボタンの位置が数 px
+            # ずれていて、押しても反応しないことがあった（2026-10-19 の実機）。
+            # 落ち着いてから読む。
+            self.sleeper(DIALOG_SETTLE)
+            button = self._leave_button(step)
+            self.hands.click(*button.center)
+            self.eyes.blink()
+            self._wait_for_window_gone(
+                step, dialog.handle, timeout,
+                "「離れる」を押しましたが、確認の窓が消えません。タブは開いたままです")
+            reclaim = True
+            return f"確認の窓で「{button.text}」を押してタブを閉じました"
+        finally:
+            self.window_handle, self.window_title, self.capture_region, \
+                self.hands.guard = saved
+            # 失敗したときは前面を奪い返さない（確認の窓を閉じてしまわないため）。
+            if reclaim:
+                self._reclaim_window()
+
+    def _wait_for_leave_dialog(self, timeout: float):
+        """「このサイトを離れますか？」の窓が出るまで待つ。出なければ None。"""
+        from r10 import window as win
+
+        deadline = self.clock() + timeout
+        while True:
+            dialog = leave_dialog_in(win.list_windows())
+            if dialog is not None:
+                return dialog
+            if self.clock() >= deadline:
+                return None
+            self.sleeper(POLL_INTERVAL)
+
+    def _leave_button(self, step: Step):
+        """確認の窓の中だけを読み、「離れる」のボタンを返す。無ければ止まる。
+
+        本文にも「離れる」は出うる。だから窓の矩形だけを撮る。同じ語が複数
+        読めたときは、いちばん下（ボタンの並び）の、いちばん右を選ぶ。
+        """
+        screen = self._look(fresh=True)
+        button = leave_button_in(screen.boxes)
+        if button is None:
+            seen = "、".join(f"「{b.text}」" for b in screen.boxes[:12]) or "（文字なし）"
+            raise StepFailure(
+                f"✗ {step.label}: 閉じる確認の窓は出ましたが、「離れる」が"
+                "見つかりません\n"
+                f"  窓で読めた文字: {seen}\n"
+                "  タブは開いたままです。押さずに止めました（Escape では閉じません）",
+                reason="not_found",
+            )
+        return button
+
+    def _wait_for_window_gone(self, step: Step, handle: int, timeout: float,
+                              message: str) -> None:
+        """その窓が一覧から消えるまで待つ。消えなければ止まる。"""
+        from r10 import window as win
+
+        deadline = self.clock() + timeout
+        while True:
+            if not any(w.handle == handle for w in win.list_windows()):
+                return
+            if self.clock() >= deadline:
+                raise StepFailure(f"✗ {step.label}: {message}", reason="timeout")
+            self.sleeper(POLL_INTERVAL)
+
+    def _wait_for_file_dialog(self, step: Step, win):
+        """ファイル選択の窓が前面に出て、掴めるようになるまで待つ。
+
+        押した直後は窓の表示が遅れることがある。待つのは**前面の窓の題名**だけで、
+        キーは送らない。違う窓のままなら、推測で打たずに ``wrong_window`` で止まる。
+        """
+        deadline = self.clock() + step.timeout
+        title = ""
+        while True:
+            handle = win.foreground_handle()
+            title = win.title_of(handle)
+            if is_file_dialog_title(title):
+                dialog = next(
+                    (w for w in win.list_windows() if w.handle == handle), None)
+                if dialog is not None:
+                    return dialog
+            if self.clock() >= deadline:
+                break
+            self.sleeper(POLL_INTERVAL)
+        if is_file_dialog_title(title):
+            raise StepFailure(
+                f"✗ {step.label}: 前面のファイル選択の窓を掴めませんでした\n"
+                f"  前面の窓: 「{title}」\n"
+                "  推測でキーは送っていません",
+                reason="wrong_window",
+            )
+        raise StepFailure(
+            f"✗ {step.label}: 前面の窓はファイル選択のダイアログでは"
+            "ありません\n"
+            f"  前面の窓: 「{title or '（不明）'}」\n"
+            "  対処: ファイルを選ぶボタンを押して、ダイアログが出てから"
+            "実行してください\n"
+            "  推測でキーは送っていません",
+            reason="wrong_window",
+        )
+
+    def _do_choose_file(self, step: Step) -> str:
+        """``choose_file: パス`` — Windows の「ファイルを開く」の窓で選ぶ。
+
+        画像を本文に貼るのではなく、note の見出し画像のように**ファイル選択の
+        窓から選ばせる**画面のため（D-084）。前面の窓がファイル選択の窓で
+        なければ、推測でキーを送らずに止まる。選び終わったら、直前のブラウザの
+        窓と撮る範囲を復元して、続きの手順が同じ窓に打てるようにする。
+
+        相対パスは ``paste_image`` と同じく、手順を書いたファイルのフォルダが基点。
+        """
+        spec = expand_deep(step.argument, self.ctx)
+        raw = spec.get("path") if isinstance(spec, dict) else spec
+        text = str(raw or "").strip()
+        if not text:
+            raise StepFailure(
+                f"✗ {step.label}: choose_file のパスが空です", reason="not_found")
+        path = Path(os.path.expandvars(os.path.expanduser(text)))
+        if not path.is_absolute():
+            folder = self._part_folder(step)
+            if folder is not None:
+                path = folder / path
+        # ファイル選択の窓は**その窓が見ているフォルダ**を基準にパスを解く。
+        # 相対パスのまま渡すと、別のフォルダを見ていて「パスが存在しません」で
+        # 止まる（2026-10-19 の実機）。窓には絶対パスを貼る。
+        path = path.resolve()
+        if not path.is_file():
+            raise StepFailure(
+                f"✗ {step.label}: 選ぶファイル「{text}」がありません\n"
+                f"  探した場所: {path}\n"
+                "  対処: パスを確かめるか、先に画像を作ってください",
+                reason="not_found")
+        if self.dry:
+            return f"（dry のためファイルを選びません: {path.name}）"
+
+        from r10 import window as win
+
+        dialog = self._wait_for_file_dialog(step, win)
+        title = dialog.title
+
+        saved = (self.window_handle, self.window_title, self.capture_region,
+                 self.hands.guard)
+        reclaim = False
+        try:
+            dialog = win.activate(dialog)
+            self.window_handle = dialog.handle
+            self.window_title = dialog.title
+            self.capture_region = dialog.region
+            self.hands.guard = self._guard_for_pressing
+            # Alt+N は Windows のファイル選択の「ファイル名(N):」に移る。
+            # 欄に残っている文字があっても混ざらないよう、貼る前に全部選ぶ。
+            self.hands.key("alt+n")
+            self.hands.key("ctrl+a")
+            self.hands.paste(str(path))
+            self.hands.key("enter")
+            self.eyes.blink()
+            self._wait_for_window_gone(
+                step, dialog.handle, step.timeout,
+                "ファイルを選びましたが、ファイル選択の窓が消えません")
+            reclaim = True
+            return f"ファイル「{path.name}」を選びました"
+        finally:
+            self.window_handle, self.window_title, self.capture_region, \
+                self.hands.guard = saved
+            if reclaim:
+                self._reclaim_window()
+
+
+    def _do_shot(self, step: Step) -> str:
+        """``shot: パス`` — いま見えている画面を PNG に残す。
+
+        1記事=1回の実行で「設定した見出し画像が題名の上に横長で入っている」
+        「本文が変わっていない」を目で確かめるため（D-084）。撮る範囲は
+        いまの窓（ガード付き）。相対パスは手順を書いたファイルのフォルダが基点。
+        """
+        spec = expand_deep(step.argument, self.ctx)
+        raw = spec.get("path") if isinstance(spec, dict) else spec
+        text = str(raw or "").strip()
+        if not text:
+            raise StepFailure(
+                f"✗ {step.label}: shot のパスが空です", reason="not_found")
+        path = Path(os.path.expandvars(os.path.expanduser(text)))
+        if not path.is_absolute():
+            folder = self._part_folder(step)
+            if folder is not None:
+                path = folder / path
+        path = path.resolve()
+        if self.dry:
+            return f"（dry のため撮りません: {path.name}）"
+        frame = self._frame(step)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            frame.image.save(path)
+        except OSError as error:
+            raise StepFailure(
+                f"✗ {step.label}: 画面を保存できません\n"
+                f"  保存先: {path}\n"
+                f"  理由: {error}",
+                reason="error",
+            ) from error
+        width, height = frame.image.size
+        return f"画面を保存しました: {path}（{width}×{height}）"
 
     def _do_key(self, step: Step) -> str:
         combo = str(expand(step.argument, self.ctx))
@@ -2188,10 +2687,13 @@ class Runner:
 
         default_window = scenario.options.get("window")
         if default_window and not self.dry:
+            window_step = Step("window", default_window, {"say": "既定のウィンドウ"}, 0)
             try:
-                self._do_window(Step("window", default_window, {"say": "既定のウィンドウ"}, 0))
+                self._do_window(window_step)
             except StepFailure as exc:
                 self.log(str(exc))
+                return RunResult(False, [StepOutcome(window_step, Status.FAILED, str(exc),
+                                                     0.0, reason=exc.reason)], {}, {}, diagnostics)
 
         for step in steps:
             started = self.clock()
@@ -2403,6 +2905,8 @@ class Runner:
             return Status.OK, self._do_verify_posted(step)
         if verb == "verify_article":
             return Status.OK, self._do_verify_article(step)
+        if verb == "verify_unpublished":
+            return Status.OK, self._do_verify_unpublished(step)
         if verb == "click_near":
             return Status.OK, self._do_click_near(step)
         if verb == "click_cell":
@@ -2413,6 +2917,14 @@ class Runner:
             return Status.OK, self._do_type(step)
         if verb == "paste":
             return Status.OK, self._do_paste(step)
+        if verb == "paste_image":
+            return Status.OK, self._do_paste_image(step)
+        if verb == "choose_file":
+            return Status.OK, self._do_choose_file(step)
+        if verb == "shot":
+            return Status.OK, self._do_shot(step)
+        if verb == "close_tab":
+            return Status.OK, self._do_close_tab(step)
         if verb == "key":
             return Status.OK, self._do_key(step)
         if verb == "scroll":

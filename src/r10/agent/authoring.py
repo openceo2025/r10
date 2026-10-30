@@ -93,6 +93,10 @@ steps:
   image: "部品名"                        撮ってある絵を押す
   type: "打つ文字"                       打つ
   paste: "貼る文字"                      貼る
+  paste_image: "画像のパス"               画像を貼る（note の本文など）
+  close_tab:                              タブを閉じる（「離れる」の確認が出たら押す）
+  choose_file: "画像のパス"               ファイル選択の窓で、そのファイルを選ぶ
+  shot: "確認.png"                        いまの画面を PNG に残す（目で確かめる）
   key: "ctrl+t"                          キーを押す
   wait: "出るまで待つ文字"
   wait_gone: "消えるまで待つ文字"
@@ -116,6 +120,8 @@ steps:
                                          note の ID（note.com/…）で照合する
   verify_article: {url: "https://note.com/${read.アカウント.handle}/n/", title: "${input.題名}", as: 記事のURL}
                                          公開された記事を URL とページの題名で確かめる
+  verify_unpublished: {url: "${input.公開URL}", title: "${input.題名}"}
+                                         既存記事の未公開表示を確かめる。一度でも公開済みなら止める
   sleep: 1                               なるべく使わない（wait を使う）
 
 修飾子（動詞と同じ並びに書く）:

@@ -201,6 +201,54 @@ class Hands:
         time.sleep(0.05)
         _gui().hotkey("ctrl", "v")
 
+    def paste_image(self, path: str) -> None:
+        """画像をクリップボード経由で貼る（note の本文などへ）。
+
+        PNG を CF_DIB（と、分かるアプリ向けに "PNG" 形式）でクリップボードに
+        入れて ctrl+v を送る。ブラウザの本文欄はファイル選択を開かずに貼れる。
+        パスは日本語のまま渡してよい（クリップボードに入れるのは中身だけで、
+        ファイル名は使わない）。
+
+        画像の中身はログに出さない。出すのはパスだけ。
+        """
+        self._record("paste_image", path)
+        if self.dry:
+            return
+        _gui()  # テスト中ならここで止まる（クリップボードにも触らない）
+
+        import io
+
+        from PIL import Image
+
+        import win32clipboard
+
+        with Image.open(path) as opened:
+            image = opened.convert("RGB")
+            buf = io.BytesIO()
+            image.save(buf, "BMP")
+            dib = buf.getvalue()[14:]  # BITMAPFILEHEADER を外すと CF_DIB になる
+            buf = io.BytesIO()
+            image.save(buf, "PNG")
+            png = buf.getvalue()
+
+        for attempt in range(10):  # 別のアプリが開いていると、少し待てば空く
+            try:
+                win32clipboard.OpenClipboard()
+                break
+            except Exception:  # noqa: BLE001 - pywintypes.error
+                if attempt == 9:
+                    raise InputError("クリップボードを開けませんでした") from None
+                time.sleep(0.05)
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib)
+            win32clipboard.SetClipboardData(
+                win32clipboard.RegisterClipboardFormat("PNG"), png)
+        finally:
+            win32clipboard.CloseClipboard()
+        time.sleep(0.05)
+        _gui().hotkey("ctrl", "v")
+
     def copy_all(self, *, after: str = "end") -> str:
         """いま入力の入っている欄の中身を**全部**コピーして返す（ctrl+a → ctrl+c）。
 
@@ -243,3 +291,7 @@ class Hands:
                 gui.press(parts[0])
             else:
                 gui.hotkey(*parts)
+            if parts == ["ctrl", "l"]:
+                # Chrome moves focus asynchronously. Copying immediately can
+                # select the page body instead of the address (live 2026-10-29).
+                time.sleep(0.25)
