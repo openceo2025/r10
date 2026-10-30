@@ -153,6 +153,44 @@ def secrets_of(record: Record) -> tuple[str, ...]:
     return tuple(dict.fromkeys(t for t in out if t))
 
 
+def _own(where: dict[str, Any], procedure: Procedure, root: Path) -> bool:
+    """この記録が、戻れない一手のある実行要素のものか。
+
+    名前は ``name:``（note.公開する）でも、プログラムの中の呼び名（.ref の
+    名前、公開する）でも来る。2026-10-30 まで呼び名だけを ``name:`` と比べて
+    いたので一致せず、「投稿する」を押したあとの失敗を「押す前」と記録した。
+    名前のどちらかか、実行要素の場所が合えば、その実行要素とみなす。
+    """
+    if procedure.element in (where.get("element"), where.get("element_name")):
+        return True
+    folder = where.get("folder")
+    if not folder:
+        return False
+    try:
+        return Path(folder).resolve() == (root / "elements" / procedure.element_file).resolve()
+    except OSError:
+        return False
+
+
+def committed(result, procedure: Procedure, root: Path) -> bool:
+    """戻れない一手（note の「投稿する」、X の Ctrl+Enter）を打ちかけたか。
+
+    **手を出し始めた手順の記録で見る。** 止まった手順の理由（照合の失敗・時間
+    切れなど）には左右されない。記録の無い結果（古い形）は、止まった場所が
+    一手より後かで見る。
+    """
+    commit = procedure.commit_step(root)
+    verb, argument = procedure.commit
+    for mark in getattr(result, "begun", None) or ():
+        if _own(mark, procedure, root) and (
+                int(mark.get("step") or 0) >= commit
+                or (mark.get("verb") == verb
+                    and str(mark.get("argument", "")).strip() == argument)):
+            return True
+    failure = dict(getattr(result, "failure", {}) or {})
+    return bool(failure) and _own(failure, procedure, root)         and int(failure.get("step") or 0) >= commit
+
+
 def outcome(result, procedure: Procedure, root: Path) -> tuple[str, dict[str, Any] | None]:
     """走らせた結果を、プロトコルの状態に直す。**分からないものを成功と言わない。**"""
     status = getattr(result, "status", "")
@@ -164,9 +202,7 @@ def outcome(result, procedure: Procedure, root: Path) -> tuple[str, dict[str, An
         return "outcome_unknown", {
             "code": "stopped_by_operator", "retryable": False,
             "message": "実行中に人が止めました。投稿されたかどうか、画面で確かめてください"}
-    sent = (failure.get("element") == procedure.element
-            and int(failure.get("step") or 0) >= procedure.commit_step(root))
-    if sent:
+    if committed(result, procedure, root):
         return "outcome_unknown", {
             "code": "sent_but_unconfirmed", "retryable": False,
             "message": "投稿の操作のあとで、送信できたことを確かめられませんでした。"

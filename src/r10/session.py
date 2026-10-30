@@ -49,6 +49,10 @@ class RunResult:
     # （docs/AGENT_PLAN.md の 4〜6）。element / folder / file / step / verb /
     # argument / say / reason / detail。止まっていなければ空。
     failure: dict[str, Any] = field(default_factory=dict)
+    # 手を出し始めた手順（実行要素の name / folder / step / verb、key と click は
+    # argument も）。止まった場所とは別に、**戻れない一手を打ちかけたか**をここで
+    # 見る（Publisher の結果の判定、D-064）。
+    begun: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -168,6 +172,7 @@ class Session:
         self.redact = tuple(redact)  # ログに書かない文字（D-064）
         self.steps_done = 0
         self.failure: dict[str, Any] = {}
+        self.begun: list[dict[str, Any]] = []
         self.steps_total = 0
         self._eyes_by_engine: dict[str | None, Eyes] = {}
         self._hands: Hands | None = None
@@ -207,6 +212,7 @@ class Session:
             journal.hide(secret)
         self.journal = journal
         self.failure = {}
+        self.begun = []
         self._confirmed = ""  # 通った確認の手順（D-069）
         journal.write(f"run    {program.address} 開始"
                       + ("  （dry）" if self.dry else ""))
@@ -262,6 +268,7 @@ class Session:
             steps_done=self.steps_done,
             steps_total=self.steps_total,
             failure=dict(self.failure),
+            begun=list(self.begun),
         )
         journal.close(result)
         self._breadcrumb(result)
@@ -282,6 +289,7 @@ class Session:
         started = datetime.now()
         clock = time.monotonic()
         self.failure = {}
+        self.begun = []
         self._confirmed = ""  # 通った確認の手順（D-069）
         name = folder.name
         journal = Journal(self.workspace.root, f"試し_{name}", started)
@@ -319,6 +327,7 @@ class Session:
             steps_done=self.steps_done,
             steps_total=self.steps_total,
             failure=dict(self.failure),
+            begun=list(self.begun),
         )
         journal.close(result)
         self._breadcrumb(result)
@@ -490,6 +499,13 @@ class Session:
         # 終わるまで動かなかった（docs/DECISIONS.md D-038）。
         total = len(flatten(scenario)) or 1
 
+        def on_begin(step) -> None:
+            mark = {"element": scenario.name, "folder": str(call.folder),
+                    "step": step.index, "verb": step.verb}
+            if step.verb in ("key", "click") and isinstance(step.argument, str):
+                mark["argument"] = step.argument  # 押すもの。本文は入らない
+            self.begun.append(mark)
+
         def on_step(outcome) -> None:
             self.steps_done += 1
             if outcome.step.verb == "confirm" and getattr(outcome.status, "name", "") == "OK":
@@ -512,6 +528,7 @@ class Session:
             log=self.journal.write,
             control=self.control,
             on_step=on_step,
+            on_begin=on_begin,
             judge=self.judging(required=False) if _marked(scenario) else None,
             situation=self.situation,
         )
@@ -528,7 +545,10 @@ class Session:
             if failed:
                 step = failed[0].step
                 self.failure = {
-                    "element": call.name, "folder": str(call.folder),
+                    # element はプログラムの中の呼び名（.ref の名前）。実行要素の
+                    # name: は element_name に分けて持つ
+                    "element": call.name, "element_name": scenario.name,
+                    "folder": str(call.folder),
                     "file": str(step.file or Path(call.folder) / "element.yaml"),
                     "step": step.index, "verb": step.verb,
                     "argument": step.argument, "say": step.say,

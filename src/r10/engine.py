@@ -976,6 +976,7 @@ class Runner:
         now: "datetime | None" = None,
         control: "Any | None" = None,
         on_step: "Callable[[StepOutcome], None] | None" = None,
+        on_begin: "Callable[[Step], None] | None" = None,
         judge: "Any | None" = None,
         situation: "Callable[[], Any] | None" = None,
     ) -> None:
@@ -998,6 +999,9 @@ class Runner:
         # 手順の切れ目で止まるのはこれ。
         self.control = control
         self.on_step = on_step
+        # 手を出す直前に呼ぶ。終わったあとの on_step だけでは、押しかけて止まった
+        # 一手（投稿など、戻れないもの）を「打っていない」と取り違える。
+        self.on_begin = on_begin
         # 判定器。**印の付いた手順（judge:）でしか触らない。** 無いまま印の
         # ある手順に来たら、黙って進まずに止まる（D-042）。
         self.judge = judge
@@ -2697,6 +2701,8 @@ class Runner:
 
         for step in steps:
             started = self.clock()
+            if self.on_begin is not None:
+                self.on_begin(step)
             try:
                 status, detail = self._execute(step)
             except StepFailure as exc:
