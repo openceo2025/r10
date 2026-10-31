@@ -1,0 +1,79 @@
+# note のダッシュボード（アクセス状況）を開いて、記事ごとの数を画像に残す。読むだけ。
+#
+# 想定したこと（ここで分けて、ここで確かめる）:
+#   ・ダッシュボードは本人だけが見られる（https://note.com/dashboard）。公式 API は無い
+#   ・アカウントは「公開する」と同じく、登録簿の Chrome プロファイルに新しいタブを開き、
+#     設定のページの note ID で照合してから、同じタブでダッシュボードへ移る
+#   ・下へ進むと「記事」の表（タイトル・インプレッション・ページビュー・スキ・コメント・売上）と
+#     集計日時が出る。並びの既定は「公開日順」（レンの画面調査、2026-10-30）
+#   ・小さい数字（3・6 など）は Windows OCR が読み落とす（レン、2026-10-30）
+#     → 数は OCR で決めない。画像を残し、人か Publisher 側の記録で画像と照らして決める
+#   ・押すのは何も無い（並び替え・期間の切り替えもしない）。最後に開いたタブだけ閉じる
+name: note.ダッシュボードを読む
+title: note のダッシュボードの記事の表を画像に残す（読むだけ）
+status: 試作
+description: |
+  登録したアカウントの Chrome で、新しいタブに note の設定のページを開き、note ID で
+  アカウントを照合する。同じタブで https://note.com/dashboard を開き、上の集計と、
+  下の「記事」の表をそれぞれ画像に残す。何も押さず、開いたタブだけを閉じる。
+
+inputs:
+  アカウント:
+  上の画像:
+  表の画像:
+
+options:
+  ocr: windows
+
+steps:
+  - say: 読むアカウントの Chrome で、note の設定のページを新しいタブに開く
+    browser:
+      account: "${input.アカウント}"
+      url: https://note.com/settings/account
+      title: note
+    timeout: 20
+
+  - say: 設定のページが出るまで待つ（「公開する」と同じ目印）
+    wait:
+      text: ["ポイント管理", "お支払先"]
+      occurrence: 1
+    timeout: 20
+
+  - say: ログインしているのが、読むアカウントか確かめる（「note ID」の下の ID）
+    verify_account:
+      handle: "${read.アカウント.handle}"
+      area: anywhere
+      prefix: ""
+
+  - say: 同じタブでダッシュボードを開く
+    key: ctrl+l
+
+  - say: ダッシュボードの URL を入れる
+    paste: https://note.com/dashboard
+
+  - say: 開く
+    key: enter
+
+  - say: ダッシュボードが出るまで待つ（左の一覧と見出しに「アクセス状況」が出る。1 つ目で通す）
+    wait:
+      text: アクセス状況
+      occurrence: 1
+    timeout: 30
+
+  - say: 上の集計（期間・インプレッション・ページビュー・集計日時）を画像に残す
+    shot: "${input.上の画像}"
+
+  - say: 記事の表の並び替えの欄（「公開日順」）が見えるまで下へ進む
+    scroll_until: 公開日順
+    timeout: 30
+
+  - say: 表の行が窓に入るまで、もう少し下へ（「公開日順」は窓の下の端で見えるので、そのままだと行が切れる。2026-11-01 実機）
+    scroll:
+      direction: down
+      amount: 15
+
+  - say: 記事の表を画像に残す
+    shot: "${input.表の画像}"
+
+  - say: 開いたタブを閉じる
+    close_tab:
