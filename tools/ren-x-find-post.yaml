@@ -1,0 +1,36 @@
+# 前に出した X の投稿を探し直して、投稿の URL を読む（投稿はしない）。
+# elements/x/投稿する の最後の確かめ（verify_posted、D-087）を、新しい投稿なしで
+# 実機で通すためのもの。時刻（いま）は見ない（recent: false）。
+name: ren.x-find-post
+title: 前に出した X の投稿を探し直して URL を読む
+inputs:
+  本文:
+outputs:
+  投稿のURL:
+options:
+  ocr: windows
+steps:
+  - say: 登録アカウントの Chrome で、X のホームを新しいタブに開く
+    browser:
+      account: x-openceo2025
+      url: https://x.com/home
+      title: X
+    timeout: 20
+
+  - say: ホームが出るまで待つ
+    wait: ["Home", "ホーム"]
+    timeout: 20
+
+  - say: 自分の投稿の新しい順（検索）で、その投稿を探し、開いて URL を読む
+    verify_posted:
+      text: "${input.本文}"
+      handle: "${read.アカウント.handle}"
+      url:
+        - "https://x.com/search?q=from%3A${read.アカウント.handle}&f=live"
+        - "https://x.com/${read.アカウント.handle}"
+      as: 投稿のURL
+      recent: false
+    timeout: 60
+
+  - say: 開いたタブだけを閉じる
+    key: ctrl+w

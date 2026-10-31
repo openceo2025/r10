@@ -62,7 +62,9 @@ class Procedure:
 
 
 PROCEDURES = {
-    "x": Procedure(program="X/投稿する", element="x.投稿する", element_file="x/投稿する"),
+    # X は投稿のあと、その投稿を開いて URL を読む（D-087）。読めなければ成功と言わない
+    "x": Procedure(program="X/投稿する", element="x.投稿する", element_file="x/投稿する",
+                   url_output="投稿のURL", url_prefix="https://x.com/{handle}/status/"),
     "note": Procedure(program="note/公開する", element="note.公開する",
                       element_file="note/公開する", commit=("click", "投稿する"),
                       ready_required=True, url_output="記事のURL",
@@ -76,7 +78,8 @@ EXISTING_NOTE = Procedure(
 # あるときだけこちらを走らせる。どちらも実機で「使える」になるまで走らせない。
 WITH_IMAGE = {
     "x": Procedure(program="X/画像つきで投稿する", element="x.画像つきで投稿する",
-                   element_file="x/画像つきで投稿する", ready_required=True),
+                   element_file="x/画像つきで投稿する", ready_required=True,
+                   url_output="投稿のURL", url_prefix="https://x.com/{handle}/status/"),
     "note": Procedure(program="note/見出し画像つきで公開する",
                       element="note.見出し画像つきで公開する",
                       element_file="note/見出し画像つきで公開する", commit=("click", "投稿する"),

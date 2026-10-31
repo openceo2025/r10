@@ -278,6 +278,217 @@ def test_a_post_is_confirmed_only_when_handle_time_and_head_all_agree():
     assert seen(_post("@openceo2025", "59s", "別の話")) == (False, False)
 
 
+# 実測（2026-10-30、プロフィールの先頭の投稿）: 名前・@ID・時刻の行と本文の 1 行目
+# を、Windows OCR が 1 つの箱に交ぜて読んだ。書き出しが箱 1 つに続けて読めず、
+# 2026-10-31 の 2 件はこれで「見つかりません」になった（D-087）。
+MERGED_BODY = ("考えごとを星のように宇宙へ浮かべて、線でつなぎながら整理していくノート"
+               "「Mind Atlas」を作りました。")
+
+
+def _merged(when="15m", y=211):
+    return [Box("openceo考えごとを@0PenCe02025星のように宇宙へ・", 668, y, 195, 35),
+            Box(f"{when}浮かべて、", 857, y, 70, 35),
+            Box("線でつなぎながら整理していく", 937, y + 20, 206, 15),
+            Box("ノー", 1148, y + 22, 28, 12),
+            Box("「MindAtlas」", 692, y + 40, 85, 15),
+            Box("を作りました。", 787, y + 40, 95, 15),
+            Box("ト", 672, y + 41, 9, 13),
+            Box("AIと一緒に2日で作りました。", 668, y + 80, 194, 15),
+            # 右下の知らせの窓（投稿の欄の外）。押す字に選ばない
+            Box("やブラウザを動かす作業が", 1585, y + 25, 141, 14)]
+
+
+def test_a_post_read_mixed_into_its_name_line_is_still_found():
+    from r10.engine import find_posted, posted_head
+    from r10.types import Screen
+
+    head = posted_head(MERGED_BODY)
+
+    def seen(boxes, handle="openceo2025", recent=True):
+        return find_posted(Screen.of(boxes), None, head, handle, recent=recent)
+
+    confirmed, matched, box = seen(_merged("1m"))
+    assert (confirmed, matched) == (True, True)
+    assert box.text == "線でつなぎながら整理していく"  # 本文の字（名前の行・@ID ではない）
+    assert seen(_merged("15m"))[:2] == (False, True)  # 古い投稿はいまの投稿ではない
+    assert seen(_merged("15m"), recent=False)[:2] == (True, True)  # 探し直すときは時刻を見ない
+    assert seen(_merged("1m"), handle="moru")[:2] == (False, True)  # 他人の投稿
+    other = find_posted(Screen.of(_merged("1m")), None, "画面の文字を読んで、マウスと",
+                        "openceo2025")
+    assert other == (False, False, None)
+
+
+def test_a_misread_letter_does_not_hide_the_post():
+    """実測: 「キーボード」を「キーポード」と読んだ。書き出しの 8 割が順に読めればよい。"""
+    from r10.engine import find_posted, posted_head
+    from r10.types import Screen
+
+    head = posted_head("画面の文字を読んで、マウスとキーボードでパソコンを操作する「R10」")
+    boxes = [Box("openceo画面の文字を@0PenCe02025読んで、マウ・", 668, 300, 195, 35),
+             Box("nowスとキーポードでパソ", 857, 300, 120, 35),
+             Box("コンを操作する「R10」", 990, 320, 150, 15)]
+    assert find_posted(Screen.of(boxes), None, head, "openceo2025")[:2] == (True, True)
+
+
+def test_a_time_is_read_at_the_head_of_a_box_but_not_from_english_words():
+    from r10.engine import _recent
+
+    assert _recent(["3m浮かべて、"]) and _recent(["lm"]) and _recent(["59S"])
+    assert not _recent(["12m浮かべて、"])  # 5 分より前
+    assert not _recent(["This is it"])  # "is" を 1 秒と読まない
+    assert not _recent(["5min"])
+
+
+def test_only_the_accounts_own_status_page_is_a_post_url():
+    from r10.engine import status_url
+
+    url = "https://x.com/openceo2025/status/2116492204353163757"
+    assert status_url(url, "openceo2025") == url
+    assert status_url(url + "?s=20", "openceo2025") == url
+    assert status_url("https://twitter.com/OpenCEO2025/status/2116492204353163757/",
+                      "openceo2025") == url
+    assert status_url("https://x.com/moru/status/2116492204353163757", "openceo2025") == ""
+    assert status_url("https://x.com/openceo2025", "openceo2025") == ""
+    assert status_url("https://x.com/search?q=from%3Aopenceo2025&f=live", "openceo2025") == ""
+
+
+POSTED_URL = """
+name: t.posted
+title: t
+outputs:
+  投稿のURL:
+steps:
+  - verify_posted:
+      text: "${input.本文}"
+      handle: openceo2025
+      url:
+        - https://x.com/search?q=from%3Aopenceo2025&f=live
+        - https://x.com/openceo2025
+      as: 投稿のURL
+    timeout: 20
+"""
+STATUS = "https://x.com/openceo2025/status/2116134159580291510"
+# 開いた投稿のページ（実測 2026-10-30 の読み崩れのまま）
+STATUS_PAGE = [Box("考0えShowごとtranslationを星のよう", 620, 220, 150, 38),
+               Box("に宇宙へ浮かべて、", 775, 241, 139, 17)]
+
+
+def _run_opening(tmp_path, *, search, status_page=STATUS_PAGE, lands=STATUS + "?s=20"):
+    """検索のページで投稿を押すと、アドレス欄が ``lands`` になり、``status_page`` が出る。"""
+    from tests.test_judge_steps import build, write
+
+    opened = {"page": ""}
+    runner, hands = build(lambda _n: list(status_page if opened["page"] == "status"
+                                          else search.get(opened["page"], [])))
+    pasted = hands.paste
+
+    def paste(text_):
+        pasted(text_)
+        hands.clipboard = text_
+        opened["page"] = text_
+
+    def click(x, y, **_kw):
+        hands.actions.append(("click", (x, y)))
+        hands.clipboard = lands
+        opened["page"] = "status"
+
+    hands.paste, hands.click = paste, click
+    scenario = load_scenario(write(tmp_path, POSTED_URL))
+    return runner.run(scenario, {"本文": MERGED_BODY}), hands
+
+
+def test_the_new_post_is_opened_from_the_latest_search_and_its_url_returned(tmp_path):
+    search = {"https://x.com/search?q=from%3Aopenceo2025&f=live": _merged("now")}
+    outcome, hands = _run_opening(tmp_path, search=search)
+    assert outcome.ok, outcome.failed[0].detail if outcome.failed else ""
+    assert outcome.outputs == {"投稿のURL": STATUS}
+    assert hands.actions[:3] == [("key", "ctrl+l"),
+                                 ("paste", "https://x.com/search?q=from%3Aopenceo2025&f=live"),
+                                 ("key", "enter")]
+    clicks = [a for a in hands.actions if a[0] == "click"]
+    assert clicks == [("click", (1040, 238))]  # 本文の 1 行目の続き（@ID・リンクではない）
+
+
+def test_when_search_is_late_the_profile_is_looked_at_too(tmp_path):
+    search = {"https://x.com/openceo2025": _merged("12s", y=880)}  # 検索にはまだ無い
+    outcome, hands = _run_opening(tmp_path, search=search)
+    assert outcome.ok, outcome.failed[0].detail if outcome.failed else ""
+    assert ("paste", "https://x.com/openceo2025") in hands.actions
+    assert outcome.outputs == {"投稿のURL": STATUS}
+
+
+@pytest.mark.parametrize("lands", ["https://x.com/moru/status/2116134159580291510",
+                                   "https://note.com/openceo/n/ncbf469312172"])
+def test_a_click_that_lands_elsewhere_is_not_a_url(tmp_path, lands):
+    search = {"https://x.com/search?q=from%3Aopenceo2025&f=live": _merged("now")}
+    outcome, _hands = _run_opening(tmp_path, search=search, lands=lands)
+    assert not outcome.ok
+    failed = outcome.failed[0]
+    assert failed.reason == "not_confirmed" and "投稿し直さず" in failed.detail
+    assert "載っています" in failed.detail and "考えごと" not in failed.detail
+
+
+def test_the_post_is_pressed_only_after_it_stops_moving(tmp_path):
+    """実機 2026-11-01: 上の投稿の記事の札があとから出て、見つけた投稿が下へずれた。
+    見つけてすぐ押すと、上の投稿を押してしまう。2 回続けて同じ所に見えてから押す。"""
+    from tests.test_judge_steps import build, write
+
+    frames = {1: _merged("now", y=211)}  # 札の絵が出る前
+    runner, hands = build(lambda n: list(STATUS_PAGE if clicked else
+                                         frames.get(n, _merged("now", y=400))))
+    clicked = []
+    pasted = hands.paste
+
+    def paste(text_):
+        pasted(text_)
+        hands.clipboard = text_
+
+    def click(x, y, **_kw):
+        clicked.append((x, y))
+        hands.clipboard = STATUS
+
+    hands.paste, hands.click = paste, click
+    outcome = runner.run(load_scenario(write(tmp_path, POSTED_URL)), {"本文": MERGED_BODY})
+    assert outcome.ok, outcome.failed[0].detail if outcome.failed else ""
+    assert clicked == [(1040, 427)]  # ずれたあとの所
+
+
+def test_a_wrong_post_opened_once_is_left_and_looked_for_again(tmp_path):
+    from tests.test_judge_steps import build, write
+
+    search = _merged("now")
+    pages = {"now": "search"}
+    wrong = "https://x.com/openceo2025/status/2116492204353163757"  # 上の別の投稿
+    landings = [wrong, STATUS]
+    other_post = [Box("画面の文字を読んで、マウスとキー", 620, 220, 300, 20)]
+    runner, hands = build(lambda _n: list(
+        search if pages["now"] == "search" else
+        other_post if pages["now"] == wrong else STATUS_PAGE))
+    pasted = hands.paste
+
+    def paste(text_):
+        pasted(text_)
+        hands.clipboard = text_
+        pages["now"] = "search"
+
+    def click(x, y, **_kw):
+        hands.clipboard = pages["now"] = landings.pop(0)
+
+    hands.paste, hands.click = paste, click
+    outcome = runner.run(load_scenario(write(tmp_path, POSTED_URL)), {"本文": MERGED_BODY})
+    assert outcome.ok, outcome.failed[0].detail if outcome.failed else ""
+    assert outcome.outputs == {"投稿のURL": STATUS}
+    assert [a for a in hands.actions if a[0] == "paste"].count(
+        ("paste", "https://x.com/search?q=from%3Aopenceo2025&f=live")) == 2
+
+
+def test_a_status_page_without_the_head_is_not_the_post_we_found(tmp_path):
+    search = {"https://x.com/search?q=from%3Aopenceo2025&f=live": _merged("now")}
+    outcome, _hands = _run_opening(tmp_path, search=search,
+                                   status_page=[Box("別の投稿です", 620, 220, 150, 20)])
+    assert not outcome.ok and outcome.failed[0].reason == "not_confirmed"
+
+
 POSTED = """
 name: t.posted
 title: t
@@ -354,6 +565,10 @@ def test_the_x_skill_checks_the_result_not_the_notice():
     assert keys[-2:] == ["ctrl+enter", "ctrl+w"]
     # 投稿 → 投稿欄が閉じるのを待つ → 自分のページで確かめる → タブを閉じる
     assert post < verbs.index("wait_gone") < verbs.index("verify_posted") < len(verbs) - 1
+    # 検索の新しい順を先に、プロフィールも見る。開いて URL を Publisher に返す（D-087）
+    check = scenario.steps[verbs.index("verify_posted")].argument
+    assert check["url"][0].startswith("https://x.com/search?q=from%3A")
+    assert check["url"][0].endswith("&f=live") and check["as"] == "投稿のURL"
     assert not any(step.verb == "wait" and "送信しました" in str(step.argument)
                    for step in scenario.steps)
 

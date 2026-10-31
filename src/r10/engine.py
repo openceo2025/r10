@@ -16,6 +16,7 @@ Two behaviours here are load-bearing rather than incidental:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -39,7 +40,7 @@ from r10.matching import (
     snap,
 )
 from r10.normalize import normalize, to_minutes, to_number
-from r10.types import FULL_SCREEN, Region, Screen
+from r10.types import FULL_SCREEN, Box, Region, Screen, group_rows
 from r10.variables import Context, VariableError, expand, expand_deep
 
 VERBS = (
@@ -116,7 +117,7 @@ FILE_DIALOG_TITLES = ("ファイルを開く", "ファイルを選択", "open", 
 # かたまり全体が ID（note の設定のページは「note ID」の下に ID だけを出す）。
 ACCOUNT_KEYS = ("handle", "area", "prefix")
 # `verify_posted` は**投稿が載ったことを、自分のページで確かめる**（D-065）。
-POSTED_KEYS = ("text", "handle", "url")
+POSTED_KEYS = ("text", "handle", "url", "as", "recent")
 # `verify_article` は**公開された記事を、そのページで確かめる**（note、D-083）。
 ARTICLE_KEYS = ("url", "title", "as")
 # 人が確かめられる数に抑える。これを超える表は where で絞ってもらう。
@@ -745,10 +746,12 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
                     out.append(Diagnostic(
                         "error", f"verify_posted の不明なキー: {', '.join(sorted(unknown))}",
                         where))
-                url = str(spec.get("url") or "")
-                if url and not url.startswith(("https://", "${")):
-                    out.append(Diagnostic(
-                        "error", "verify_posted の url は https:// で始めます", where))
+                urls = spec.get("url") or []
+                for url in urls if isinstance(urls, list) else [urls]:
+                    if not str(url).startswith(("https://", "${")):
+                        out.append(Diagnostic(
+                            "error", "verify_posted の url は https:// で始めます", where))
+                        break
         elif step.verb == "point":
             spec = step.argument
             if isinstance(spec, dict):
@@ -801,6 +804,9 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
             produced.add(str(step.argument.get("as") or "アカウント"))
         elif step.verb == "verify_article" and isinstance(step.argument, dict):
             produced.add(str(step.argument.get("as") or "記事のURL"))
+        elif (step.verb == "verify_posted" and isinstance(step.argument, dict)
+              and step.argument.get("as")):
+            produced.add(str(step.argument["as"]))
         elif step.verb == "paste" and isinstance(step.argument, dict) and step.argument.get("as"):
             produced.add(str(step.argument["as"]))
     for name in scenario.outputs:
@@ -1532,66 +1538,173 @@ class Runner:
             return False
 
     def _do_verify_posted(self, step: Step) -> str:
-        """``verify_posted: {text:, handle:, url:}`` — 投稿が**載った**ことを確かめる。
+        """``verify_posted: {text:, handle:, url:, as:}`` — 投稿が**載った**ことを確かめる。
 
         「送信しました」の知らせは数秒で消え、見逃す（実測: 投稿は載ったのに
         20 秒待って見つからなかった）。見逃したら「送ったかどうか分からない」に
         なる。そこで、知らせではなく**結果**を見る（D-065）。
 
-        ``url``（自分のページ）をいまのタブで開き、次の 3 つがそろった投稿を探す。
+        ``url``（自分の投稿の並ぶページ。いくつか書けば、見つかるまで順に開き
+        直す）をいまのタブで開き、次の 3 つがそろった投稿を探す（D-087）。
 
-        * 本文の**書き出し**が一致する（URL は X が t.co に書き換え、絵文字は
-          OCR が読めないので、それより前の読める部分。最大 POSTED_HEAD 文字）
-        * その上の行に ``handle`` の @ID がある（他人の投稿のリポストではない）
-        * その上の行の時刻が**いま**（now・N 秒・数分以内）。前に同じ書き出しで
-          投稿していても、それを今回の投稿と取り違えない
+        * 本文の**書き出し**の字が、数行の中に順に読める（URL は X が t.co に
+          書き換え、絵文字は OCR が読めないので、それより前の読める部分。最大
+          POSTED_HEAD 文字。名前の行と交ぜて読んだ字・読み違えた字があってよい）
+        * そのあたりに ``handle`` の @ID がある（他人の投稿のリポストではない）
+        * 時刻が**いま**（now・N 秒・数分以内）。前に同じ書き出しで投稿して
+          いても、それを今回の投稿と取り違えない。``recent: false`` なら見ない
+          （前に出した投稿の URL を読み直すとき）
+
+        ``as`` があれば、その投稿の本文を押して投稿のページを開き、アドレス欄が
+        ``handle`` の ``/status/`` の URL になったこと・そのページに書き出しが
+        読めることを確かめて、URL を ``as`` に入れる（Publisher に返す）。
 
         本文そのものはログに書かない（Publisher の依頼の本文を伏せる約束）。
         """
+        from r10.input import InputError
+
         spec = expand_deep(step.argument, self.ctx)
         spec = spec if isinstance(spec, dict) else {"text": spec}
         head = posted_head(str(spec.get("text") or ""))
         handle = str(spec.get("handle") or "").strip().lstrip("@")
-        url = str(spec.get("url") or "").strip()
+        pages = spec.get("url") or []
+        pages = [str(u).strip() for u in (pages if isinstance(pages, list) else [pages])
+                 if str(u).strip()]
+        name = str(spec.get("as") or "").strip()
+        recent = spec.get("recent", True) not in (False, "false", "no", "いいえ")
         if not head:
             raise StepFailure(
                 f"✗ {step.label}: 本文に、画面の文字で確かめられる部分がありません"
                 "（URL や絵文字だけ）", reason="unverifiable")
-        if url and not url.startswith("https://"):
+        if any(not u.startswith("https://") for u in pages):
             raise StepFailure(f"✗ {step.label}: url は https:// で始めます", reason="parse")
+        if name and not handle:
+            raise StepFailure(f"✗ {step.label}: as を使うときは handle が要ります",
+                              reason="parse")
+        shown = " / ".join(pages) or "いまの画面"
         if self.dry:
-            return f"（dry のため確かめません: {url or 'いまの画面'}）"
-        if url:
+            return f"（dry のため確かめません: {shown}）"
+
+        def go(url: str) -> None:
             self.hands.key("ctrl+l")
             self.hands.paste(url)
             self.hands.key("enter")
             self.eyes.blink()
-        deadline = self.clock() + step.timeout
-        seen = False
-        while True:
-            screen = self._look(fresh=True)
-            confirmed, matched = posted_in(screen, self.capture_region, head, handle)
-            if confirmed:
-                who = f"@{handle} の" if handle else ""
-                return f"{who}いまの投稿を確かめました（書き出し {len(head)} 文字が一致）"
-            seen = seen or matched
-            if self.clock() >= deadline:
-                break
-            self.sleeper(POLL_INTERVAL)
-            self._checkpoint()
-        if seen:
-            why = ("書き出しの一致する投稿はありましたが、"
-                   + (f"@{handle} の" if handle else "")
-                   + "いまの投稿（now・N 秒・数分以内）とは確かめられませんでした")
-        else:
-            why = "書き出しの一致する投稿が、ページに見つかりません"
-        raise StepFailure(
-            f"✗ {step.label}: 投稿が載ったことを確かめられません\n"
-            f"  {why}\n"
-            f"  見たページ: {url or 'いまの画面'}\n"
-            "  送ったかどうか r10 には分かりません。二重に投稿しないよう、自動で"
-            "投稿し直さず、人が画面で確かめてください",
-            reason="not_confirmed")
+
+        def address() -> str:
+            self.hands.key("ctrl+l")
+            try:
+                return self.hands.copy_all(after="escape").strip()
+            except InputError:
+                return ""
+
+        who = f"@{handle} の" if handle else ""
+        what = "いまの投稿" if recent else "投稿"
+        # 1 つのページで待つ長さ。検索は載るのが遅れることがあるので、次の
+        # ページを開き、それでも無ければ最初から開き直す
+        stay = step.timeout / max(1, len(pages)) if len(pages) > 1 else step.timeout
+        state = {"at": 0, "seen": False}
+
+        def find(deadline: float):
+            """投稿を見つける。押す字は、2 回続けて同じ所に見えてから返す。
+
+            X は記事の札の絵をあとから読み込み、その分だけ下の投稿がずれる。
+            見つけた直後に押すと、ずれたあとの上の投稿を押してしまった
+            （実機 2026-11-01）。
+            """
+            turn = self.clock() + stay
+            last = None
+            while True:
+                screen = self._look(fresh=True)
+                confirmed, matched, target = find_posted(screen, self.capture_region, head,
+                                                         handle, recent=recent)
+                state["seen"] = state["seen"] or matched
+                if confirmed:
+                    spot = target.center if target is not None else None
+                    if not name or (spot is not None and last is not None
+                                    and abs(spot[0] - last[0]) <= 4
+                                    and abs(spot[1] - last[1]) <= 4):
+                        return target
+                    last = spot
+                else:
+                    last = None
+                if self.clock() >= deadline:
+                    if confirmed or last is not None:
+                        return target  # 載ってはいる。押す字が決まらなければ下で止まる
+                    why = ("書き出しの読める投稿はありましたが、" + who
+                           + ("いまの投稿（now・N 秒・数分以内）とは" if recent else "投稿とは")
+                           + "確かめられませんでした") if state["seen"] else \
+                        "書き出しの読める投稿が、ページに見つかりません"
+                    raise StepFailure(
+                        f"✗ {step.label}: 投稿が載ったことを確かめられません\n"
+                        f"  {why}\n"
+                        f"  見たページ: {shown}\n"
+                        "  送ったかどうか r10 には分かりません。二重に投稿しないよう、自動で"
+                        "投稿し直さず、人が画面で確かめてください",
+                        reason="not_confirmed")
+                if len(pages) > 1 and self.clock() >= turn:
+                    state["at"] = (state["at"] + 1) % len(pages)
+                    go(pages[state["at"]])
+                    turn = self.clock() + stay
+                    last = None
+                else:
+                    self.sleeper(POLL_INTERVAL)
+                self._checkpoint()
+
+        def opened(target, wait: float) -> tuple[str, str, str]:
+            """本文の字を押して投稿のページを開く。(URL, 開けなかった理由, アドレス欄)。"""
+            x, y = target.center
+            self.hands.click(x, y)
+            self.eyes.blink()
+            # 押したのは本文の字なので、開くのは投稿のページ。別のページなら止まる
+            url, last = "", ""
+            while not url:
+                last = address()
+                url = status_url(last, handle)
+                if url:
+                    break
+                if self.clock() >= wait:
+                    return "", f"押したあと、{who}投稿のページ（/status/）に移りません", last
+                self.sleeper(POLL_INTERVAL * 2)
+                self._checkpoint()
+            # 開いたページが、確かめた投稿か（押す場所を取り違えていないか）
+            while not head_seen(self._look(fresh=True), self.capture_region, head):
+                if self.clock() >= wait:
+                    return "", "開いた投稿のページに、本文の書き出しが読めません", url
+                self.sleeper(POLL_INTERVAL)
+                self._checkpoint()
+            if status_url(address(), handle) != url:
+                return "", "投稿のページに留まっていません", url
+            return url, "", url
+
+        def unread(why: str, seen_url: str = "") -> StepFailure:
+            return StepFailure(
+                f"✗ {step.label}: {who}{what}は載っていましたが、投稿の URL を確かめられ"
+                f"ません\n  {why}\n"
+                + (f"  アドレス欄: {seen_url[:120]}\n" if seen_url.startswith("http") else "")
+                + "  投稿は載っています。二重に投稿しないよう、自動で投稿し直さず、人が"
+                "画面で URL を確かめてください",
+                reason="not_confirmed")
+
+        if pages:
+            go(pages[0])
+        target = find(self.clock() + step.timeout)
+        if not name:
+            return f"{who}{what}を確かめました（書き出し {len(head)} 文字）"
+        for attempt in range(OPEN_TRIES):
+            if target is None:
+                raise unread("投稿を開くために押せる本文の字が見つかりません")
+            url, why, seen_url = opened(target, self.clock() + max(10.0, step.timeout / 3))
+            if url:
+                self.reads[name] = url
+                self.ctx.reads[name] = url
+                return f"{who}{what}を確かめました（書き出し {len(head)} 文字）: {url}"
+            if attempt + 1 == OPEN_TRIES or not pages:
+                raise unread(why, seen_url)
+            # 違う投稿を開いた。一覧に戻って、もう一度探して押す（何も送らない）
+            go(pages[state["at"]])
+            target = find(self.clock() + max(15.0, step.timeout / 2))
+        raise AssertionError("unreachable")
 
     def _do_verify_unpublished(self, step: Step) -> str:
         """同じ記事のURLで404か、note自身の公開前バナーを確認する。"""
@@ -3030,6 +3143,20 @@ _DIGITISH = str.maketrans({"o": "0", "l": "1", "i": "1", "|": "1"})
 _AGO = re.compile(r"^([0-9]{1,2})(s|秒|m|分)$")
 _NOW = ("now", "たった今", "今")
 _SEPARATORS = re.compile(r"[\s・·•,]+")
+# 本文の 1 行目と交ぜて読んだ箱の頭の時刻（「12m浮かべて、」）。
+_AGO_LEAD = re.compile(r"^([0-9]{1,2})(s|秒|m|分)(?![a-z])")
+_NOW_LEAD = re.compile(r"^(?:now|たった今)(?![a-z])")
+# 書き出しの字のうち、この割合が順に読めれば「載っている」とみなす。
+POSTED_SHARE = 0.8
+# 書き出しを探す幅（行）。名前の行・本文の 1 行目・折り返した 2 行目。
+POSTED_ROWS = 3
+# 投稿の欄の幅（px、実測で 520 ほど）。右の欄や知らせの窓の字を交ぜない。
+POSTED_COLUMN = 560
+# 見つけた投稿を開き直す回数。違う投稿を開いたら、一覧に戻ってもう一度押す。
+OPEN_TRIES = 2
+# 投稿のページの URL。問い合わせ（?s=20 など）は落とす。
+_STATUS = re.compile(r"https://(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})/status/"
+                     r"([0-9]{5,25})/?(?:[?#].*)?", re.IGNORECASE)
 
 
 def _readable(ch: str) -> bool:
@@ -3059,47 +3186,146 @@ def posted_head(text: str, size: int = POSTED_HEAD) -> str:
     return ""
 
 
+def _recent_token(token: str) -> bool:
+    """かたまり 1 つが「いま」の時刻か。"""
+    if token in _NOW or _NOW_LEAD.match(token):
+        return True
+    head, unit = token[:-1], token[-1:]
+    # 読み違えた数字（1m → lm）を寄せるのは、数字があるか 1 字の l だけ。
+    # 英文の "is" を 1 秒と読まない
+    found = (_AGO.match(head.translate(_DIGITISH) + unit)
+             if re.search(r"[0-9]", head) or head in ("l", "|") else None)
+    if not found:
+        # 本文の 1 行目と交ぜて読んだ箱（「12m浮かべて、」）。字の読み違いまでは
+        # 寄せない（英文の "is" を 1 秒と読まない）。数字で始まるときだけ
+        found = _AGO_LEAD.match(token)
+    if not found:
+        return False
+    return found.group(2) in ("s", "秒") or int(found.group(1)) <= RECENT_MINUTES
+
+
 def _recent(texts: Sequence[str]) -> bool:
     """時刻の表示が「いま」か（now・N 秒・RECENT_MINUTES 分以内）。"""
     for text in texts:
         for token in _SEPARATORS.split(unicodedata.normalize("NFKC", text).strip()):
             token = token.strip(".。").lower()
-            if not token:
-                continue
-            if token in _NOW:
-                return True
-            head, unit = token[:-1].translate(_DIGITISH), token[-1:]
-            found = _AGO.match(head + unit)
-            if not found:
-                continue
-            if found.group(2) in ("s", "秒"):
-                return True
-            if int(found.group(1)) <= RECENT_MINUTES:
+            if token and _recent_token(token):
                 return True
     return False
+
+
+def _in_order(head: str, text: str) -> int:
+    """``head`` の字のうち、``text`` の中に**順に**読める字の数（最長共通部分列）。
+
+    間に別の字が交ざってもよく、読み違えた字はそこだけ数えない。
+    """
+    if not head or not text:
+        return 0
+    row = [0] * (len(text) + 1)
+    for ch in head:
+        prev = 0
+        for j, other in enumerate(text, start=1):
+            keep = row[j]
+            row[j] = prev + 1 if ch == other else max(row[j], row[j - 1])
+            prev = keep
+    return row[-1]
+
+
+def _needed(head: str) -> int:
+    """書き出しのうち、順に読めなければならない字の数。"""
+    n = len(head)
+    return n if n <= 3 else max(3, math.ceil(n * POSTED_SHARE))
+
+
+def _head_windows(boxes: Sequence[Box], head: str):
+    """書き出しの読める、数行ずつの幅。(その幅の箱, 順に読めた字の数) を上から。
+
+    X の投稿は名前・@ID・時刻の行と本文の 1 行目が近く、Windows OCR は 2 つを
+    1 つの箱に交ぜて読む（実測 2026-10-30・31:「openceo考えごとを@0PenCe02025
+    星のように宇宙へ・」「12m浮かべて、」）。書き出しが箱 1 つに続けて読めるとは
+    限らないので、ある箱から右へ投稿の欄の幅・下へ POSTED_ROWS 行をつないだ字の
+    中に、書き出しの字が順に並んでいるかで見る。欄の外（右の欄・知らせの窓）の
+    字は交ぜない。
+    """
+    target = normalize(head)
+    need = _needed(target)
+    chars = set(target)
+    tried: set[tuple[int, ...]] = set()
+    for anchor in sorted(boxes, key=lambda b: (b.y, b.x)):
+        if not set(normalize(anchor.text)) & chars and "@" not in anchor.text:
+            continue
+        near = [b for b in boxes if b.y >= anchor.y - 2
+                and anchor.x - 60 <= b.x <= anchor.x + POSTED_COLUMN]
+        span = [box for row in group_rows(near)[:POSTED_ROWS] for box in row.boxes]
+        key = tuple(sorted(id(b) for b in span))
+        if key in tried:
+            continue
+        tried.add(key)
+        got = _in_order(target, "".join(normalize(b.text) for b in span))
+        if got >= need:
+            yield span, got
+
+
+def head_seen(screen: Screen, region: Region | None, head: str) -> bool:
+    """画面のどこかに、書き出しが順に読めるか（開いた投稿のページで使う）。"""
+    scoped = screen.within(region) if region is not None else screen
+    return any(True for _ in _head_windows(scoped.boxes, head))
+
+
+def _linkish(text: str) -> bool:
+    """押すと別のページへ移る字（@ID・#タグ・URL）。"""
+    return bool(re.search(r"[@#＠＃]|https?:|www[.]|[.](?:com|jp|net|org|co)(?![a-z])",
+                          text, re.I))
+
+
+def find_posted(screen: Screen, region: Region | None, head: str, handle: str = "",
+                recent: bool = True) -> tuple[bool, bool, Box | None]:
+    """画面に、書き出しが ``head`` の「いまの投稿」があるか。
+
+    返すのは (確かめられた, 書き出しの読める字はあった, 投稿を開くために押す箱)。
+    書き出しの読める幅の 1 行目と、その少し上（名前・@ID・時刻が並ぶ行）を
+    見て、@ID と時刻を確かめる。``recent=False`` なら時刻は見ない（前に出した
+    投稿を探し直すとき）。押す箱は本文の字で、@ID・#タグ・URL ではないもの。
+    """
+    scoped = screen.within(region) if region is not None else screen
+    seen = False
+    for span, _got in _head_windows(scoped.boxes, head):
+        seen = True
+        first = min(span, key=lambda b: (b.y, b.x))
+        top = min(b.y for b in span if b.y <= first.y1)
+        reach = max(first.h, 12) * 3
+        above = [b for b in scoped.boxes
+                 if top - reach <= b.y and b.y <= first.y1
+                 and first.x - 120 <= b.x <= first.x + 900]
+        header = [b for b in above if handles_in([b], None, "anywhere")]
+        if handle:
+            header = [b for b in header
+                      if _same_handle(handle, handles_in([b], None, "anywhere"))]
+        if handle and not header:
+            continue
+        if recent and not _recent([b.text for b in above]):
+            continue
+        # 押すのは本文のいちばん上の字。リンクの札（記事の題名）は本文より下にある
+        line = min((b.cy for b in header), default=top)
+        body = [b for b in span if b.cy > line + 3 and not _linkish(b.text)
+                and len(normalize(b.text)) >= 2]
+        return True, True, min(body, key=lambda b: (b.y, b.x), default=None)
+    return False, seen, None
 
 
 def posted_in(screen: Screen, region: Region | None, head: str,
               handle: str = "") -> tuple[bool, bool]:
     """画面に、書き出しが ``head`` の「いまの投稿」があるか。
 
-    返すのは (確かめられた, 書き出しの一致する字はあった)。投稿の上の行
-    （名前・@ID・時刻が並ぶ行）を見て、@ID と時刻を確かめる。
+    返すのは (確かめられた, 書き出しの一致する字はあった)。
     """
-    scoped = screen.within(region) if region is not None else screen
-    target = normalize(head)
-    floor = MatchPolicy().min_score(target)
-    hits = [box for box in fused_candidates(scoped)
-            if contains_similarity(normalize(box.text), target) >= floor]
-    for hit in sorted(hits, key=lambda b: (b.y, b.x)):
-        reach = max(hit.h, 12) * 3
-        above = [b for b in scoped.boxes
-                 if hit.y - reach <= b.y and b.y1 <= hit.y + 2
-                 and hit.x - 80 <= b.x <= hit.x + 900]
-        if not above:
-            continue
-        if handle and not _same_handle(handle, handles_in(above, None, "anywhere")):
-            continue
-        if _recent([b.text for b in above]):
-            return True, True
-    return False, bool(hits)
+    confirmed, matched, _box = find_posted(screen, region, head, handle)
+    return confirmed, matched
+
+
+def status_url(seen: str, handle: str) -> str:
+    """アドレス欄が ``handle`` の投稿のページなら、その URL（x.com の形に寄せる）。"""
+    found = _STATUS.fullmatch(str(seen or "").strip())
+    if not found or found.group(1).lower() != handle.lower():
+        return ""
+    return f"https://x.com/{handle}/status/{found.group(2)}"

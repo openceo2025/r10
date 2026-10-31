@@ -229,9 +229,29 @@ def test_a_finished_run_is_succeeded_with_the_verified_handle(desk):
     record = desk.next()
     procedure = desk.begin(record)
     assert desk.store.get("pub-0001").status == "publishing"
-    done = desk.end(record, _result("ok"), procedure)
+    run = SimpleNamespace(status="ok", failure={}, outputs={
+        "投稿のURL": "https://x.com/openceo2025/status/2116492204353163757"})
+    done = desk.end(record, run, procedure)
     assert done.status == "succeeded" and done.verified_handle == "openceo2025"
+    assert done.public_url == "https://x.com/openceo2025/status/2116492204353163757"
+    assert done.provider_post_id == "2116492204353163757"
     assert done.text == "" and done.text_length == len(BODY)  # 本文は記録から消す
+
+
+@pytest.mark.parametrize("seen", [
+    "",  # 投稿は確かめたが URL を読めなかった
+    "https://x.com/someone_else/status/2116492204353163757",  # 別のアカウントの投稿
+    "https://x.com/openceo2025",  # 投稿のページではない
+])
+def test_an_x_post_without_its_own_status_url_is_not_called_succeeded(desk, seen):
+    """X も、投稿のページの URL を返せたときだけ成功（D-087）。作品集は URL で載せる。"""
+    send(desk, request())
+    record = desk.next()
+    procedure = desk.begin(record)
+    run = SimpleNamespace(status="ok", failure={}, outputs={"投稿のURL": seen})
+    done = desk.end(record, run, procedure)
+    assert done.status == "outcome_unknown" and done.public_url is None
+    assert done.error["retryable"] is False
 
 
 def test_a_failure_before_posting_is_failed_and_says_nothing_was_sent(desk, root):

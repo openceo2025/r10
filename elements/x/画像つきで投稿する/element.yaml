@@ -20,9 +20,9 @@ description: |
   登録したアカウントの Chrome で、新しいタブに X の投稿画面を開く。
   左下の @ID でアカウントを照合し、投稿欄を空にしてから画像を貼り、画像が付いた
   ことを確かめる。続けて本文を貼り、欄の中身が本文と 1 文字も違わないことを
-  確かめ、画面を残してから Ctrl+Enter で投稿する。投稿欄が閉じたら自分のページを
-  開き、@ID・時刻（いま）・本文の書き出しがそろった投稿が載っていることを
-  確かめてから、開いたタブだけを閉じる。
+  確かめ、画面を残してから Ctrl+Enter で投稿する。投稿欄が閉じたら自分の投稿の
+  新しい順（検索）を開き、@ID・時刻（いま）・本文の書き出しがそろった投稿が載って
+  いることを確かめ、その投稿を開いて URL を読んでから、開いたタブだけを閉じる。
 
 inputs:
   アカウント:
@@ -32,6 +32,7 @@ inputs:
 
 outputs:
   入力欄の中身:
+  投稿のURL:
 
 options:
   ocr: windows
@@ -91,12 +92,15 @@ steps:
     wait_gone: ["Drafts", "下書き"]
     timeout: 60
 
-  - say: 自分のページで、いま載った投稿（@ID・時刻・本文の書き出し）を確かめる
+  - say: 自分の投稿の新しい順（検索）で、いま載った投稿（@ID・時刻・本文の書き出し）を確かめ、開いて URL を読む
     verify_posted:
       text: "${input.本文}"
       handle: "${read.アカウント.handle}"
-      url: "https://x.com/${read.アカウント.handle}"
-    timeout: 30
+      url:
+        - "https://x.com/search?q=from%3A${read.アカウント.handle}&f=live"
+        - "https://x.com/${read.アカウント.handle}"
+      as: 投稿のURL
+    timeout: 60
 
   - say: 開いたタブだけを閉じる
     key: ctrl+w
