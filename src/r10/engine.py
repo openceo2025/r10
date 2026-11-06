@@ -49,6 +49,7 @@ VERBS = (
     "key", "wait", "wait_gone", "scroll", "scroll_until", "read", "verify",
     "confirm", "sleep", "uses", "image", "judge", "point", "browser", "copy",
     "verify_account", "verify_posted", "verify_article", "verify_unpublished",
+    "clear_field", "stop_if_visible",
 )
 MODIFIERS = (
     "say", "timeout", "retry", "optional", "in_section", "until",
@@ -577,7 +578,7 @@ def validate(scenario: Scenario, steps: Sequence[Step] | None = None) -> list[Di
 
         origin = step.file or scenario.path
         folder = origin.parent if origin else None
-        if step.verb in ("click", "wait", "wait_gone", "scroll_until"):
+        if step.verb in ("click", "wait", "wait_gone", "scroll_until", "stop_if_visible"):
             _check_locator(step.argument, where, out, folder)
         elif step.verb == "click_near":
             if not isinstance(step.argument, dict):
@@ -1888,6 +1889,53 @@ class Runner:
         self.ctx.reads[name] = text
         return f"{name}: {len(text)} 文字"
 
+    def _do_clear_field(self, step: Step) -> str:
+        """``clear_field: 投稿欄`` — 欄を空にし、本当に空になったかをコピーで確かめる。
+
+        カーソルが欄に無いと Ctrl+A は**ページ全体**を選ぶ。消せないので、続く
+        貼り付けは行き場がなく、コピーではページ全文が返る（2026-11-06: X の広告の
+        案内が投稿欄の上にかぶさり、2236 字を読んだ）。消したあとにもう一度コピー
+        して何も残っていなければ、選んでいたのは消せる欄＝入力欄だったと分かる。
+        残っていたら、本文を貼る手前で止まる。
+        """
+        from r10.input import InputError
+
+        what = str(step.argument or "入力欄").strip()
+        if self.dry:
+            return f"（dry のため消しません: {what}）"
+        self.hands.key("ctrl+a delete")
+        try:
+            left = self.hands.copy_all()
+        except InputError:
+            left = ""  # 空の欄を選んでもクリップボードは変わらない
+        rest = left.replace("​", "").replace("﻿", "").strip()
+        if not rest:
+            return f"{what}を空にしました（コピーして空を確かめました）"
+        head = rest.replace("\r\n", "\n").replace("\n", " ")[:80]
+        raise StepFailure(
+            f"✗ {step.label}: {what}を空にできませんでした（{len(rest)} 文字が残っています）\n"
+            f"  コピーした中身の始め: 「{head}」\n"
+            f"  カーソルが{what}になく、ページの文字を選んでいる見込みです。"
+            "画面の案内（広告の設定など）が欄の上にかぶさっていることがあります。\n"
+            "  本文を貼る手前で止めました（何も投稿していません）",
+            reason="no_field")
+
+    def _do_stop_if_visible(self, step: Step) -> str:
+        """``stop_if_visible: [文字, ...]`` — どれかが見えたら、何も押さずに止まる。
+
+        入力を横取りする案内（X の広告の設定など）は、選ぶのは持ち主の判断。
+        r10 は選ばず、閉じず、そこで止まって何が出ているかを言う。
+        """
+        result, region, _ = self._find(step, step.argument, fresh=True)
+        if not result.ok or result.box is None:
+            return "かぶさる案内は出ていません"
+        raise StepFailure(
+            f"✗ {step.label}: 画面に「{result.box.text}」が出ています\n"
+            "  入力を横取りする案内です。r10 は選ばず、閉じずに止めました"
+            "（何も押していません）。\n"
+            "  対処: 人がその窓で案内に答えて閉じてから、もう一度依頼してください",
+            reason="blocked")
+
     def _do_point(self, step: Step) -> str:
         """``point: "説明"`` — 判定器に場所を探させて押す（D-059）。
 
@@ -3018,6 +3066,10 @@ class Runner:
             return Status.OK, self._do_browser(step)
         if verb == "copy":
             return Status.OK, self._do_copy(step)
+        if verb == "clear_field":
+            return Status.OK, self._do_clear_field(step)
+        if verb == "stop_if_visible":
+            return Status.OK, self._do_stop_if_visible(step)
         if verb == "verify_account":
             return Status.OK, self._do_verify_account(step)
         if verb == "verify_posted":

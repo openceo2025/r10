@@ -52,8 +52,12 @@ steps:
   - say: 左下のアカウントが、投稿するアカウントか確かめる
     verify_account: "${read.アカウント.handle}"
 
-  - say: 投稿欄に残っている文字（返信先のメンションなど）を全部消す
-    key: ctrl+a delete
+  # 投稿する（本文だけ）と同じ関所。案内がかぶさると Ctrl+A がページ全体を選ぶ（2026-11-06）
+  - say: 投稿欄の上に X の案内（広告の設定など）が出ていないか確かめる。出ていたら何も押さずに止める
+    stop_if_visible: ["Keep less relevant ads", "Turn on personalized ads"]
+
+  - say: 投稿欄に残っている文字（返信先のメンションなど）を全部消し、空になったことをコピーで確かめる
+    clear_field: 投稿欄
 
   - say: 画像を投稿欄に貼る（R10 が確かめて写した画像。本文より先に）
     paste_image: "${input.画像}"

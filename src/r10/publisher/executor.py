@@ -215,13 +215,18 @@ def outcome(result, procedure: Procedure, root: Path) -> tuple[str, dict[str, An
                           "message": "R10 が走り出す前に止まりました（投稿はしていません）"}
     return "failed", {
         "code": {"wrong_account": "account_not_verified", "verify_failed": "content_not_verified",
-                 "no_account": "unknown_account_ref", "preflight": "not_started"}
+                 "no_account": "unknown_account_ref", "preflight": "not_started",
+                 "blocked": "page_blocked", "no_field": "field_not_ready"}
         .get(reason, reason or "failed_before_posting"),
         "retryable": reason in RETRYABLE,
         "message": {"wrong_account": "画面のアカウントが、依頼のアカウントと一致しませんでした"
                                      "（投稿していません）",
                     "verify_failed": "投稿欄の中身が本文と一致しなかったので止めました"
-                                     "（投稿していません）"}
+                                     "（投稿していません）",
+                    "blocked": "画面の案内が投稿欄の上に出ていたので、選ばずに止めました。"
+                               "人が案内を閉じてから依頼し直してください（投稿していません）",
+                    "no_field": "カーソルが投稿欄になく、欄を空にできなかったので、"
+                                "本文を貼る手前で止めました（投稿していません）"}
         .get(reason, "投稿の操作の手前で止まりました（投稿はしていません）")}
 
 

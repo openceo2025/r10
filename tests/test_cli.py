@@ -159,3 +159,115 @@ def test_it_says_how_to_install_when_there_is_no_script(monkeypatch, tmp_path):
     monkeypatch.setattr("r10.cli.script_dirs", lambda: [tmp_path / "nope"])
     said = where_r10()
     assert "python -m r10.cli" in said and "pip install -e ." in said
+
+
+# --- scan --window は、前面にある 1 つの窓だけを読む（2026-11-06） -----------------
+#
+# 「Home / X」を指定したのに、手前の ChatGPT の画面を読んで成功として返した。
+# 撮るのは窓の矩形に見えている画素なので、覆われていたら別の窓を読む。
+
+
+def _desk(monkeypatch, windows, front):
+    import r10.cli as cli
+    import r10.window as win
+    from r10.ocr.replay import Scripted
+    from r10.screen import Eyes
+    from r10.types import Box
+    from tests.test_judge_steps import picture
+
+    looked: list = []
+    state = {"front": front}
+    monkeypatch.setattr(win, "list_windows", lambda: list(windows))
+    monkeypatch.setattr(win, "foreground_handle", lambda: state["front"])
+    monkeypatch.setattr(win, "title_of", lambda handle: next(
+        (w.title for w in windows if w.handle == handle), ""))
+    monkeypatch.setattr(win, "render_windows", lambda: "# windows")
+
+    def screen(_n):
+        looked.append(_n)
+        return [Box("For you", 360, 60, 50, 14)]
+
+    monkeypatch.setattr(cli, "_build_eyes", lambda args: Eyes(Scripted(screen),
+                                                             capturer=picture))
+    return looked, state
+
+
+def _chrome(handle, title, width=1936):
+    import r10.window as win
+
+    return win.WindowInfo(handle, title, (0, 0, width, 1048), "chrome.exe")
+
+
+def test_scan_of_a_covered_window_is_refused_before_reading(monkeypatch):
+    looked, _ = _desk(monkeypatch, [_chrome(1, "真偽比較とR10統合検討 - Google Chrome"),
+                                    _chrome(2, "Home / X - Google Chrome")], front=1)
+    with pytest.raises(SystemExit) as stopped:
+        main(["scan", "--window", "Home / X"])
+    text = str(stopped.value)
+    assert "前面にありません" in text and "真偽比較とR10統合検討" in text
+    assert "--activate" in text
+    assert looked == []  # 覆われた矩形は撮らない
+
+
+def test_scan_of_the_front_window_reads_it(monkeypatch, capsys):
+    looked, _ = _desk(monkeypatch, [_chrome(1, "真偽比較とR10統合検討 - Google Chrome"),
+                                    _chrome(2, "Home / X - Google Chrome")], front=2)
+    assert main(["scan", "--window", "Home / X"]) == 0
+    assert "For you" in capsys.readouterr().out and looked
+
+
+def test_scan_does_not_guess_between_two_matching_windows(monkeypatch):
+    looked, _ = _desk(monkeypatch, [_chrome(1, "Home / X - Google Chrome"),
+                                    _chrome(2, "Home / X - Google Chrome")], front=1)
+    with pytest.raises(SystemExit) as stopped:
+        main(["scan", "--window", "Home / X"])
+    assert "決められません" in str(stopped.value) and looked == []
+
+
+def test_scan_activates_only_when_asked(monkeypatch, capsys):
+    import r10.window as win
+
+    looked, state = _desk(monkeypatch, [_chrome(1, "ChatGPT - Google Chrome"),
+                                        _chrome(2, "Home / X - Google Chrome")], front=1)
+    raised: list = []
+
+    def activate(info):
+        raised.append(info.handle)
+        state["front"] = info.handle
+        return info
+
+    monkeypatch.setattr(win, "activate", activate)
+    assert main(["scan", "--window", "Home / X", "--activate"]) == 0
+    assert raised == [2] and looked
+
+
+def test_a_scan_whose_window_lost_the_front_while_reading_is_discarded(monkeypatch):
+    import r10.cli as cli
+    from r10.screen import Eyes
+
+    looked, state = _desk(monkeypatch, [_chrome(1, "ChatGPT"),
+                                        _chrome(2, "Home / X - Google Chrome")], front=2)
+    built = cli._build_eyes
+
+    class Swapping(Eyes):
+        def look(self, *a, **k):
+            screen = super().look(*a, **k)
+            state["front"] = 1  # 撮っている間に人が ChatGPT を前に出した
+            return screen
+
+    monkeypatch.setattr(cli, "_build_eyes",
+                        lambda args: Swapping(built(args).ocr, capturer=built(args).capturer))
+    with pytest.raises(SystemExit) as stopped:
+        main(["scan", "--window", "Home / X"])
+    assert "前面が「ChatGPT」に変わりました" in str(stopped.value)
+
+
+def test_shot_of_a_covered_window_is_refused_too(monkeypatch, tmp_path):
+    import r10.cli as cli
+
+    _desk(monkeypatch, [_chrome(1, "ChatGPT"), _chrome(2, "Home / X - Google Chrome")],
+          front=1)
+    monkeypatch.setattr(cli, "capture", lambda region=None: pytest.fail("撮ってはいけない"))
+    with pytest.raises(SystemExit) as stopped:
+        main(["shot", "--window", "Home / X", "--out", str(tmp_path / "x.png")])
+    assert "前面にありません" in str(stopped.value)

@@ -111,6 +111,8 @@ steps:
   point: "「保存」ボタン"                 判定器に場所を探させて押す（最後の手段）
   browser: {account: "${input.アカウント}", url: "https://…"}   登録したアカウントの Chrome で開く
   copy: 入力欄の中身                     欄の中身を全部コピーして読む（verify で照合する）
+  clear_field: 投稿欄                    欄を全部消し、コピーして空になったか確かめる（貼る前に）
+  stop_if_visible: ["案内の文字"]          その文字が見えたら何も押さずに止まる
   verify_account: "${read.アカウント.handle}"   画面の @ID でアカウントを照合する
   verify_posted: {text: "${input.本文}", handle: "${read.アカウント.handle}", url: "https://…"}
                                          投稿が載ったことを自分のページで確かめる

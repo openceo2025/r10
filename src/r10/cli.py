@@ -47,18 +47,66 @@ def _build_eyes(args: argparse.Namespace) -> Eyes:
     return Eyes(engine)
 
 
-def _window_region(title: str | None) -> Region | None:
+def _target_window(title: str | None, *, activate: bool = False,
+                   front: bool = True) -> Any:
+    """``--window`` の窓。**前面にあって、1 つに決まる窓だけ。**
+
+    撮るのは窓そのものではなく、その矩形に見えている画面の画素。覆われていると
+    手前の別の窓を読む（2026-11-06: 「Home / X」を指定して ChatGPT の画面を
+    読み、成功として返した）。前面になければ止める。前に出すのは ``--activate``
+    を付けたときだけ——人が使っている PC の前面を黙って奪わない（P2）。
+    """
     if not title:
         return None
     from r10 import window as win
 
-    info = win.find_window(title)
-    if info is None:
+    matches = win.match_windows(title)
+    if not matches:
         titles = "\n".join(f"    「{w.title}」" for w in win.list_windows()[:15])
         raise SystemExit(
             f"ウィンドウ「{title}」が見つかりません。開いているもの:\n{titles}"
         )
-    return info.region
+    # 最小化した窓（幅が狭い）は、ほかに候補があれば数えない
+    shown = [w for w in matches if w.rect[2] - w.rect[0] >= 300] or matches
+    if len(shown) > 1:
+        names = "\n".join(f"    「{w.title}」[{w.process}]" for w in shown[:8])
+        raise SystemExit(
+            f"「{title}」に合う窓が {len(shown)} 個あり、どれを読むか決められません:\n"
+            f"{names}\n  もっと具体的な題名で指定してください")
+    info = shown[0]
+    if activate:
+        info = win.activate(info)
+    if front:
+        _require_front(info)
+    return info
+
+
+def _require_front(info: Any) -> None:
+    from r10 import window as win
+
+    current = win.foreground_handle()
+    if current == info.handle:
+        return
+    raise SystemExit(
+        f"ウィンドウ「{info.title}」が前面にありません"
+        f"（いま前面: 「{win.title_of(current) or '不明'}」）。\n"
+        "  覆われた窓の範囲を撮ると、手前の別の窓を読んでしまうので止めました。\n"
+        "  前に出してから読むときは --activate を付けてください"
+        "（人の使っている前面を奪うので、P2 で手が止まっているのを確かめてから）")
+
+
+def _still_front(info: Any) -> None:
+    """撮ったあとも同じ窓が前面か。撮っている間に入れ替わった画は使わない。"""
+    if info is None:
+        return
+    from r10 import window as win
+
+    current = win.foreground_handle()
+    if current == info.handle:
+        return
+    raise SystemExit(
+        f"撮っている間に前面が「{win.title_of(current) or '不明'}」に変わりました。"
+        "この画は使いません。もう一度読んでください")
 
 
 # ---------------------------------------------------------------------------
@@ -86,8 +134,13 @@ def render_scan(screen: Screen, region: Region | None = None) -> str:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     eyes = _build_eyes(args)
-    region = _window_region(args.window)
+    # 記録した OCR を読み直すときは画面を撮らないので、前面は問わない
+    live = not getattr(args, "replay", None)
+    target = _target_window(args.window, activate=args.activate, front=live)
+    region = target.region if target else None
     screen = eyes.look(region)
+    if live:
+        _still_front(target)
     scope: Region | None = region
     if args.section:
         found, hit = section_region(screen, args.section, region=region or FULL_SCREEN)
@@ -107,8 +160,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 
 def cmd_shot(args: argparse.Namespace) -> int:
-    region = _window_region(args.window)
-    frame = capture(region)
+    target = _target_window(args.window, activate=args.activate)
+    frame = capture(target.region if target else None)
+    _still_front(target)
     out = Path(args.out or "r10-shot.png")
     frame.image.save(out)
     print(f"{out} ({frame.width}x{frame.height}) を保存しました")
@@ -646,11 +700,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(scan)
     scan.add_argument("--section", help="この節に限定する")
     scan.add_argument("--out", help="ファイルに書き出す")
+    scan.add_argument("--activate", action="store_true",
+                      help="--window の窓を前に出してから読む（P2 を守る）")
     scan.set_defaults(func=cmd_scan)
 
     shot = sub.add_parser("shot", help="スクリーンショットを保存する")
     shot.add_argument("--window", help="このウィンドウだけ撮る")
     shot.add_argument("--out", help="保存先 (既定 r10-shot.png)")
+    shot.add_argument("--activate", action="store_true",
+                      help="--window の窓を前に出してから撮る（P2 を守る）")
     shot.set_defaults(func=cmd_shot)
 
     run = sub.add_parser("run", help="シナリオを実行する")

@@ -19,6 +19,7 @@ import pytest
 
 from r10 import accounts
 from r10.engine import handles_in, load_scenario, validate
+from r10.input import Hands
 from r10.types import Box, Region
 
 X_SKILL = Path(__file__).resolve().parents[1] / "elements" / "x" / "投稿する" / "element.yaml"
@@ -618,3 +619,140 @@ def test_a_key_is_not_refused_when_r10s_own_window_took_the_front(tmp_path, monk
     front["handle"] = 99
     monkeypatch.setattr(win, "ours", lambda handle: False)
     assert "前面にありません" in runner._guard_for_pressing()  # 人のほかのアプリ → 止まる
+
+
+# --- 投稿欄の上に案内がかぶさったとき（2026-11-06） ------------------------------
+#
+# 広告の設定の案内（You’re in control）が投稿欄の上に出てカーソルを取り、
+# Ctrl+A がページ全体を選んだ。貼った本文は行き場がなく、コピーではページ全文
+# 2236 字が返った。照合で止まったので投稿はしていないが、投稿欄を読んでいなかった。
+
+PAGE = ("To view keyboard shortcuts, press question mark\nView keyboard shortcuts\n"
+        "You’re in control\nAds on X are what keep our service free.\n" + "Trending now\n" * 200)
+BODY = "天気予報の「未明」は、何時から何時？\n気象庁の用語では午前0時〜3時頃。"
+COMPOSE = [Box("What's happening?", 360, 108, 120, 18),
+           Box("Drafts", 600, 78, 40, 14),
+           Box("nicchi @nicchi1075920", 200, 990, 160, 30)]
+OVERLAY = [Box("You’re in control", 384, 232, 110, 18),
+           Box("Turn on personalized ads", 430, 322, 120, 16),
+           Box("Keep less relevant ads", 438, 356, 110, 16)]
+
+
+class _Copies(Hands):
+    """コピーするたびに、台本の次の中身を返す。None は「コピーできなかった」。"""
+
+    def __init__(self, copies):
+        super().__init__(dry=True)
+        self.copies = list(copies)
+
+    def copy_all(self, *, after: str = "end") -> str:
+        from r10.input import InputError
+
+        self._record("copy", after)
+        item = self.copies.pop(0)
+        if item is None:
+            raise InputError("欄の中身をコピーできませんでした")
+        return item
+
+
+def _run_x_skill(monkeypatch, registry, screen, copies, *, path=X_SKILL):
+    import r10.window as win
+    from r10.engine import Runner
+    from r10.ocr.replay import Scripted as ScriptedOcr
+    from r10.screen import Eyes
+    from tests.test_judge_steps import NOW, picture
+
+    accounts.add(accounts.Account(ref="x-nicchi", platform="x", label="にっち",
+                                  handle="nicchi1075920", profile="Profile 6"))
+    monkeypatch.setattr(accounts, "open_url", lambda account, url: None)
+    _windows(monkeypatch, [
+        [_window(1, "Home / X - Google Chrome")],
+        [_window(1, "x.com/compose/post - Google Chrome")],
+    ])
+    monkeypatch.setattr(win, "foreground_handle", lambda: 1)
+    hands = _Copies(copies)
+    ticks = iter(range(0, 10_000))
+    asked: list[str] = []
+    runner = Runner(Eyes(ScriptedOcr(lambda _n: list(screen)), capturer=picture), hands,
+                    clock=lambda: float(next(ticks)), sleeper=lambda _: None,
+                    activate_windows=False, now=NOW,
+                    confirm=lambda message: asked.append(message) or False)
+    outcome = runner.run(load_scenario(path), {"アカウント": "x-nicchi", "本文": BODY})
+    return outcome, hands, asked
+
+
+def _pressed(hands):
+    return [detail for kind, detail in hands.actions if kind in ("key", "paste", "click")]
+
+
+@needs_x_skill
+def test_an_ads_notice_over_the_box_stops_before_anything_is_pressed(monkeypatch, registry):
+    """案内は選ばず閉じず、消す・貼る・投稿のどれもしない。"""
+    outcome, hands, asked = _run_x_skill(monkeypatch, registry, COMPOSE + OVERLAY, [])
+    assert not outcome.ok and outcome.failed[0].reason == "blocked"
+    assert "Keep less relevant ads" in outcome.failed[0].detail
+    assert _pressed(hands) == []
+    assert asked == []
+
+
+@needs_x_skill
+def test_a_page_selected_instead_of_the_box_stops_before_pasting(monkeypatch, registry):
+    """案内の文字が読めなくても、消したあとページの文字が残れば欄に居ない。"""
+    outcome, hands, asked = _run_x_skill(monkeypatch, registry, COMPOSE, [PAGE])
+    assert not outcome.ok and outcome.failed[0].reason == "no_field"
+    detail = outcome.failed[0].detail
+    assert "空にできませんでした" in detail and "何も投稿していません" in detail
+    assert len(detail) < 600  # ページ全文を記録に流さない
+    assert ("paste", BODY) not in hands.actions
+    assert "ctrl+enter" not in _pressed(hands) and asked == []
+
+
+@needs_x_skill
+def test_the_box_is_read_only_after_it_was_shown_empty(monkeypatch, registry):
+    """空の欄（コピーが空振り）→ 貼る → 欄の中身が本文と完全一致 → 人に確かめる。"""
+    outcome, hands, asked = _run_x_skill(monkeypatch, registry, COMPOSE, [None, BODY + "\r\n"])
+    assert outcome.failed[0].reason == "aborted"  # 確かめの窓で「いいえ」と答えた
+    assert outcome.reads["入力欄の中身"] == BODY
+    assert ("paste", BODY) in hands.actions
+    assert len(asked) == 1 and BODY in asked[0]
+    assert "ctrl+enter" not in _pressed(hands)
+
+
+@needs_x_skill
+def test_page_text_holding_the_body_is_still_not_the_box(monkeypatch, registry):
+    """ページ全文に本文が含まれていても、欄の中身とはみなさない（部分一致にしない）。"""
+    outcome, hands, _asked = _run_x_skill(monkeypatch, registry, COMPOSE,
+                                          [None, PAGE + BODY + "\n" + PAGE])
+    assert outcome.failed[0].reason == "verify_failed"
+    assert "ctrl+enter" not in _pressed(hands)
+
+
+@needs_x_skill
+def test_the_x_image_skill_has_the_same_gate(monkeypatch, registry):
+    image_skill = X_SKILL.parents[1] / "画像つきで投稿する" / "element.yaml"
+    for path in (X_SKILL, image_skill):
+        scenario = load_scenario(path)
+        assert not [d for d in validate(scenario) if d.severity == "error"]
+        verbs = [step.verb for step in scenario.steps]
+        first_input = min(verbs.index(v) for v in ("paste", "paste_image") if v in verbs)
+        assert (verbs.index("verify_account") < verbs.index("stop_if_visible")
+                < verbs.index("clear_field") < first_input)
+        assert not any(step.verb == "key" and "ctrl+a" in str(step.argument)
+                       for step in scenario.steps)
+    outcome, hands, _asked = _run_x_skill(monkeypatch, registry, COMPOSE, [PAGE],
+                                          path=image_skill)
+    assert outcome.failed[0].reason == "no_field"
+    assert not [a for a in hands.actions if a[0] in ("paste", "paste_image")]
+
+
+def test_a_stop_before_the_box_is_reported_as_not_posted_and_not_retried():
+    from r10.publisher.executor import PROCEDURES, outcome
+
+    root = X_SKILL.parents[3]
+    for reason, code in (("blocked", "page_blocked"), ("no_field", "field_not_ready")):
+        result = SimpleNamespace(status="failed", begun=[],
+                                 failure={"reason": reason, "step": 4,
+                                          "element": "x.投稿する"})
+        state, error = outcome(result, PROCEDURES["x"], root)
+        assert state == "failed" and error["code"] == code
+        assert error["retryable"] is False and "投稿していません" in error["message"]

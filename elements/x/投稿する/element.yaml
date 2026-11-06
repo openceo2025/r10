@@ -57,8 +57,14 @@ steps:
   - say: 左下のアカウントが、投稿するアカウントか確かめる
     verify_account: "${read.アカウント.handle}"
 
-  - say: 投稿欄に残っている文字（返信先のメンションなど）を全部消す
-    key: ctrl+a delete
+  # 2026-11-06: 広告の設定の案内（You’re in control）が投稿欄の上にかぶさり、
+  # Ctrl+A がページ全体を選んで 2236 字を読んだ。案内は持ち主が選ぶものなので、
+  # 選ばず閉じずに止まる。ほかの案内でも、欄が空にならなければ次で止まる。
+  - say: 投稿欄の上に X の案内（広告の設定など）が出ていないか確かめる。出ていたら何も押さずに止める
+    stop_if_visible: ["Keep less relevant ads", "Turn on personalized ads"]
+
+  - say: 投稿欄に残っている文字（返信先のメンションなど）を全部消し、空になったことをコピーで確かめる
+    clear_field: 投稿欄
 
   - say: 本文を貼る
     paste: "${input.本文}"

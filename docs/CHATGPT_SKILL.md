@@ -304,6 +304,8 @@ steps:
 | `browser` | `browser: {account: "${input.アカウント}", url: "https://…"}` | **登録したアカウントの Chrome** で、新しいタブに開き、その窓を掴む（下記） |
 | `verify_account` | `verify_account: "${read.アカウント.handle}"` | 画面左下の @ID が、そのアカウントかを確かめる。違えば止まる |
 | `copy` | `copy: 入力欄の中身` | いまの入力欄の中身を全部コピーして読む（`verify` で本文と照合する） |
+| `clear_field` | `clear_field: 投稿欄` | 欄を全部消し、もう一度コピーして空になったかを確かめる。空にならなければ（カーソルが欄に無く、ページを選んでいる）止まる |
+| `stop_if_visible` | `stop_if_visible: ["Keep less relevant ads"]` | どれかの文字が見えたら、何も押さずに止まる（入力を横取りする案内に、r10 が勝手に答えない） |
 | `verify_posted` | `verify_posted: {text: "${input.本文}", handle: "${read.アカウント.handle}", url: "https://x.com/${read.アカウント.handle}"}` | 投稿が**載った**ことを、自分のページで確かめる。@ID・時刻（いま）・本文の書き出しがそろった投稿を探す |
 | `paste`（書式付き） | `paste: {markdown: "${input.本文}", as: 本文の文字}` | 本文の Markdown を HTML にして貼る（note の本文欄）。`as` に照合用の形が入る |
 | `copy`（書式付きの欄） | `copy: {name: 本文の中身, visible: true}` | 書式付きの欄を読む。空行・行頭の箇条書きの印だけそろえる（字は寄せない） |
@@ -1011,8 +1013,10 @@ steps:
     timeout: 20
   - say: 左下のアカウントが、投稿するアカウントか確かめる
     verify_account: "${read.アカウント.handle}"
-  - say: 投稿欄に残っている文字（返信先のメンションなど）を全部消す
-    key: ctrl+a delete
+  - say: 投稿欄の上に X の案内（広告の設定など）が出ていないか確かめる。出ていたら何も押さずに止める
+    stop_if_visible: ["Keep less relevant ads", "Turn on personalized ads"]
+  - say: 投稿欄に残っている文字（返信先のメンションなど）を全部消し、空になったことをコピーで確かめる
+    clear_field: 投稿欄
   - say: 本文を貼る
     paste: "${input.本文}"
   - say: 投稿欄の中身を全部コピーして読む
