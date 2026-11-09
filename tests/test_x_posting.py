@@ -340,6 +340,67 @@ def test_a_time_is_read_at_the_head_of_a_box_but_not_from_english_words():
     assert not _recent(["5min"])
 
 
+# 実測（2026-11-09 19:24、検索 from:morusukochan の最新の投稿）: X の検索結果は
+# 名前・@ID・時刻の行と本文の 1 行目が近く、Windows OCR は 2 行を 1 つの箱に
+# 交ぜて読む。時刻「7分」の字の間には本文の字がはさまり「7法分案が、」に、@ID の
+# 直後には本文の「8」（8% の 8）がついて「@morusukochan8」になった。19:16 の
+# 投稿は載っていたのに、@ID も時刻も一致せず、60 秒で outcome_unknown になった。
+MORUSUKO_BODY = (
+    "食料品の消費税を8%から1%にする法案が、6日に衆院を通った。"
+    "今日は自民と維新が、参院での成立に向けて連携すると確認した。"
+    "来年4月から2年間だけ。政府は2年後から給付で負担は増えないと言う。"
+    "でも、2年後に8%に戻すなら、減税じゃなくて先延ばしだ。ちゃんと説明してほしい。")
+MORUSUKO_SEARCH = [
+    Box("食もる料す品のこち消ゃ費ん税を@morusukochan8%から1%にする・",
+        631, 256, 258, 40),
+    Box("7法分案が、", 887, 256, 58, 40),
+    Box("5日に衆院を通った。", 957, 280, 146, 16),
+    Box("今日は自民", 1113, 281, 83, 15),
+]
+
+
+def test_a_handle_with_a_body_digit_stuck_to_it_still_matches():
+    from r10.engine import _same_posted_handle
+
+    assert _same_posted_handle("morusukochan", ["morusukochan8"])  # 実測の読み
+    assert _same_posted_handle("morusukochan", ["morusukochan"])
+    assert not _same_posted_handle("moru", ["moru_novel"])  # 別の ID は通さない
+    assert not _same_posted_handle("morusukochan", ["morusukochan2x"])
+
+
+def test_a_time_with_body_letters_between_its_letters_is_recent():
+    from r10.engine import _recent
+
+    # 実測と同じ交ざり方で、投稿直後の読み（1 分・20 秒・now・たった今）
+    assert _recent(["1法分案が、"])
+    assert _recent(["2法0案秒が、"])
+    assert _recent(["n法o案wが、"])
+    assert _recent(["た法っ案たが今、"])
+    # 実測そのまま（19:24 の「7分」）。5 分より前なので「いま」ではない
+    assert not _recent(["7法分案が、"])
+    # 本文の数字を時刻と読まない
+    assert not _recent(["8%から1%にする法案が、"])
+    assert not _recent(["2025年3月25日、統一会の話"])
+
+
+def test_a_post_read_mixed_with_its_time_and_handle_is_found():
+    from r10.engine import find_posted, posted_head
+    from r10.types import Screen
+
+    head = posted_head(MORUSUKO_BODY)
+    confirmed, matched, box = find_posted(Screen.of(MORUSUKO_SEARCH), None, head,
+                                          "morusukochan", recent=False)
+    assert (confirmed, matched) == (True, True)
+    assert box.text == "5日に衆院を通った。"  # 押すのは本文の字（時刻でも @ID でもない）
+
+    # 投稿の直後（1 分）の読みでも、時刻まで確かめられる
+    recent = [Box("1法分案が、", b.x, b.y, b.w, b.h) if b.text == "7法分案が、" else b
+              for b in MORUSUKO_SEARCH]
+    assert find_posted(Screen.of(recent), None, head, "morusukochan")[:2] == (True, True)
+    # 別のアカウントは通さない（@morusuko は @morusukochan ではない）
+    assert find_posted(Screen.of(MORUSUKO_SEARCH), None, head, "morusuko")[:2] == (False, True)
+
+
 def test_only_the_accounts_own_status_page_is_a_post_url():
     from r10.engine import status_url
 

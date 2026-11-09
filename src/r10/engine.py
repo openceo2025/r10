@@ -3201,6 +3201,15 @@ _SEPARATORS = re.compile(r"[\s・·•,]+")
 # 本文の 1 行目と交ぜて読んだ箱の頭の時刻（「12m浮かべて、」）。
 _AGO_LEAD = re.compile(r"^([0-9]{1,2})(s|秒|m|分)(?![a-z])")
 _NOW_LEAD = re.compile(r"^(?:now|たった今)(?![a-z])")
+# 時刻の字と本文の字を、x の順に交ぜて読んだ箱（実測 2026-11-09 19:24、検索の
+# 最新の投稿:「7法分案が、」= 7分 + 法案が、「n法o案wが、」= now + 法案が、）。
+# 時刻の字の間に本文の字が 1〜2 字はさまる。数字は読み違えた l・| も 1 とみる
+# （英文の "is" を 1 秒と読まないよう、i は数字にしない）。
+_MIXED = r"(?:\S{0,2}?)"
+_AGO_MIXED = re.compile(
+    rf"^([0-9l|]){_MIXED}([0-9l|])?{_MIXED}(s|秒|m|分)(?![a-z])")
+_NOW_MIXED = re.compile(rf"^n{_MIXED}o{_MIXED}w(?![a-z])")
+_TAIMA_MIXED = re.compile(rf"^た{_MIXED}っ{_MIXED}た{_MIXED}今")
 # 書き出しの字のうち、この割合が順に読めれば「載っている」とみなす。
 POSTED_SHARE = 0.8
 # 書き出しを探す幅（行）。名前の行・本文の 1 行目・折り返した 2 行目。
@@ -3255,7 +3264,14 @@ def _recent_token(token: str) -> bool:
         # 寄せない（英文の "is" を 1 秒と読まない）。数字で始まるときだけ
         found = _AGO_LEAD.match(token)
     if not found:
-        return False
+        # 時刻の字の間に本文の字がはさまった箱（実測 2026-11-09:「7法分案が、」
+        # 「n法o案wが、」）。時刻の字は頭から 1〜2 字おきに出てくる
+        mixed = _AGO_MIXED.match(token)
+        if mixed:
+            number = (mixed.group(1) + (mixed.group(2) or "")).translate(_DIGITISH)
+            return (mixed.group(3) in ("s", "秒")
+                    or int(number) <= RECENT_MINUTES)
+        return bool(_NOW_MIXED.match(token) or _TAIMA_MIXED.match(token))
     return found.group(2) in ("s", "秒") or int(found.group(1)) <= RECENT_MINUTES
 
 
@@ -3333,6 +3349,28 @@ def _linkish(text: str) -> bool:
                           text, re.I))
 
 
+def _same_posted_handle(expected: str, seen: list[str]) -> bool:
+    """投稿の見出しの @ID が ``expected`` か。
+
+    OCR は名前・@ID・時刻の行と本文の 1 行目を交ぜて読む。そのとき本文の数字が
+    @ID の直後につく（実測 2026-11-09:「@morusukochan8%から」= @morusukochan +
+    本文の 8%）。**数字だけ**は本文の書き出しと重なって見えるので切り落として
+    比べる。英字と _ は別の ID の字なので、そのまま比べる（@moru は @moru_novel
+    ではない、D-063）。
+    """
+    def key(text: str) -> str:
+        return text.lower().translate(_LOOKALIKE)
+
+    target = key(expected)
+    for token in seen:
+        got = key(token)
+        if got == target:
+            return True
+        if got.startswith(target) and got[len(target):].isdigit():
+            return True
+    return False
+
+
 def find_posted(screen: Screen, region: Region | None, head: str, handle: str = "",
                 recent: bool = True) -> tuple[bool, bool, Box | None]:
     """画面に、書き出しが ``head`` の「いまの投稿」があるか。
@@ -3355,7 +3393,7 @@ def find_posted(screen: Screen, region: Region | None, head: str, handle: str = 
         header = [b for b in above if handles_in([b], None, "anywhere")]
         if handle:
             header = [b for b in header
-                      if _same_handle(handle, handles_in([b], None, "anywhere"))]
+                      if _same_posted_handle(handle, handles_in([b], None, "anywhere"))]
         if handle and not header:
             continue
         if recent and not _recent([b.text for b in above]):
