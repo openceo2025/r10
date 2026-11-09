@@ -1369,7 +1369,10 @@ class Runner:
         return "\n".join(lines)
 
     def _do_click(self, step: Step) -> str:
-        result, region, _ = self._find(step, step.argument)
+        # A page can finish loading and move a target after wait succeeds,
+        # without any input invalidating Eyes' cache (note's title field).
+        # Resolve against a new capture immediately before clicking.
+        result, region, _ = self._find(step, step.argument, fresh=True)
         if not result.ok or result.box is None:
             raise StepFailure(describe(step, f"click {step.argument!r}", result, region),
                               reason=result.status.value)

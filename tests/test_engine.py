@@ -320,6 +320,23 @@ def test_retry_gives_the_screen_another_chance():
     assert status is Status.OK
 
 
+def test_click_relocates_a_field_that_moved_after_wait():
+    # note loads its header after the title placeholder first appears. The
+    # successful wait must not lend its old coordinates to the next click.
+    runner, hands = build(lambda n: [Box("記事タイトル", 660, 211 if n == 1 else 321, 196, 20)])
+    runner._execute(Step("wait", "記事タイトル", {}, 1))
+    runner._execute(Step("click", "記事タイトル", {}, 2))
+    assert hands.actions == [("click", (758, 331, 1))]
+
+
+def test_click_refuses_a_target_that_disappeared_after_wait():
+    runner, hands = build(lambda n: [Box("投稿する", 660, 211, 196, 20)] if n == 1 else [])
+    runner._execute(Step("wait", "投稿する", {}, 1))
+    with pytest.raises(Exception, match="投稿する"):
+        runner._execute(Step("click", "投稿する", {}, 2))
+    assert hands.actions == []
+
+
 def test_confirm_can_stop_the_run():
     runner, hands = build(lambda n: [], confirm=lambda _: False)
     step = Step("confirm", "保存します", {}, 1)
