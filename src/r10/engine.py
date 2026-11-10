@@ -1541,6 +1541,18 @@ class Runner:
         except (InputError, StepFailure):
             return False
 
+    def _feed_point(self) -> tuple[int, int] | None:
+        """投稿の一覧（画面の左寄りの中央）とみられる点。窓が分からなければ None。
+
+        X の一覧は、窓の左寄り（ナビの右、右の欄の左）に縦に並ぶ。広い窓でも
+        狭い窓でも、幅の 45%・高さの 55% は一覧の上になる。ここでホイールを
+        回すと一覧が送られる（右の欄の上で回すと、右の欄だけが動く）。
+        """
+        region = self.capture_region
+        if region is None:
+            return None
+        return (region.x + int(region.w * 0.45), region.y + int(region.h * 0.55))
+
     def _do_verify_posted(self, step: Step) -> str:
         """``verify_posted: {text:, handle:, url:, as:}`` — 投稿が**載った**ことを確かめる。
 
@@ -1562,6 +1574,10 @@ class Runner:
         ``as`` があれば、その投稿の本文を押して投稿のページを開き、アドレス欄が
         ``handle`` の ``/status/`` の URL になったこと・そのページに書き出しが
         読めることを確かめて、URL を ``as`` に入れる（Publisher に返す）。
+
+        一覧は 1 画面に収まらない。固定した投稿やリポストが上にあると、新しい
+        投稿が折り返しの下に隠れる（実機 2026-11-10）。見つからないあいだは
+        一覧を下へ送って探し、送り切ったら上へ戻る（``POSTED_SCROLLS``）。
 
         本文そのものはログに書かない（Publisher の依頼の本文を伏せる約束）。
         """
@@ -1607,7 +1623,10 @@ class Runner:
         # 1 つのページで待つ長さ。検索は載るのが遅れることがあるので、次の
         # ページを開き、それでも無ければ最初から開き直す
         stay = step.timeout / max(1, len(pages)) if len(pages) > 1 else step.timeout
-        state = {"at": 0, "seen": False}
+        state = {"at": 0, "seen": False, "scrolled": 0}
+        # 一覧（投稿の並ぶ欄）の上とみられる点。ここでホイールを回して下を見る。
+        # 見当が付かないときは、いまのカーソルの下を回す（`scroll` の手順と同じ）
+        feed = self._feed_point()
 
         def find(deadline: float):
             """投稿を見つける。押す字は、2 回続けて同じ所に見えてから返す。
@@ -1618,6 +1637,7 @@ class Runner:
             """
             turn = self.clock() + stay
             last = None
+            depth = 0
             while True:
                 screen = self._look(fresh=True)
                 confirmed, matched, target = find_posted(screen, self.capture_region, head,
@@ -1642,6 +1662,7 @@ class Runner:
                     raise StepFailure(
                         f"✗ {step.label}: 投稿が載ったことを確かめられません\n"
                         f"  {why}\n"
+                        f"  一覧を下へ {state['scrolled']} 回送って探しました\n"
                         f"  見たページ: {shown}\n"
                         "  送ったかどうか r10 には分かりません。二重に投稿しないよう、自動で"
                         "投稿し直さず、人が画面で確かめてください",
@@ -1650,6 +1671,28 @@ class Runner:
                     state["at"] = (state["at"] + 1) % len(pages)
                     go(pages[state["at"]])
                     turn = self.clock() + stay
+                    last = None
+                    depth = 0
+                elif not confirmed:
+                    # 画面に無いときは一覧を下へ送って探す。送り切ったら、また
+                    # 上へ戻って待つ（検索は載るのが遅れるので、上に現れるのを
+                    # 見逃さない）。載った投稿を押す直前（confirmed）は送らない。
+                    if depth < POSTED_SCROLLS:
+                        self.hands.scroll("down", POSTED_SCROLL_NOTCHES, at=feed)
+                        depth += 1
+                        state["scrolled"] += 1
+                        # 送った先が読み込まれる前に次を送ると、読み込み中の
+                        # 画面を 4 枚見て終わる。1 画面ずつ確かめる
+                        self.sleeper(POLL_INTERVAL)
+                    elif depth:
+                        # 下りた分だけ戻す（上端より上は動かない）
+                        self.hands.scroll("up", depth * POSTED_SCROLL_NOTCHES, at=feed)
+                        depth = 0
+                        # 上へ戻ったら、載った投稿が先頭に現れるのを待つ
+                        self.sleeper(POLL_INTERVAL * 3)
+                    else:
+                        self.sleeper(POLL_INTERVAL)
+                    self.eyes.blink()
                     last = None
                 else:
                     self.sleeper(POLL_INTERVAL)
@@ -3218,6 +3261,12 @@ POSTED_ROWS = 3
 POSTED_COLUMN = 560
 # 見つけた投稿を開き直す回数。違う投稿を開いたら、一覧に戻ってもう一度押す。
 OPEN_TRIES = 2
+# 投稿の一覧を下へ送って探す回数と、1 回に送る量（ノッチ）。投稿は 1 画面に
+# 収まらない。固定した投稿やリポストが上にあると、新しい投稿が折り返しの
+# 下に隠れる（2026-11-10 07:34 実測: プロフィールの先頭は 2025-03-25 の
+# 固定投稿で、その日の投稿は画面の外だった）。送り切ったら上へ戻る。
+POSTED_SCROLLS = 4
+POSTED_SCROLL_NOTCHES = 3
 # 投稿のページの URL。問い合わせ（?s=20 など）は落とす。
 _STATUS = re.compile(r"https://(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})/status/"
                      r"([0-9]{5,25})/?(?:[?#].*)?", re.IGNORECASE)

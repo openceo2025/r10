@@ -584,6 +584,40 @@ def test_an_unconfirmed_post_says_it_may_have_been_sent_without_the_body(tmp_pat
     assert "秘密" not in failed.detail  # 本文はログに書かない
 
 
+def test_a_post_below_the_fold_is_found_by_scrolling_the_list(tmp_path):
+    """実機 2026-11-10 07:34: 一覧の先頭は 2025-03-25 の固定投稿（とリポスト）で、
+    その日の投稿は折り返しの下に隠れていた。画面だけを見ていると、何秒待っても
+    見つからない（60 秒で outcome_unknown になった）。"""
+    from r10.engine import POSTED_SCROLL_NOTCHES
+    from tests.test_judge_steps import build, write
+
+    pinned = _post("@openceo2025", "2025年3月25日", "固定した投稿")
+    runner, hands = build(lambda _n: list(
+        _merged("now") if any(a[0] == "scroll" for a in hands.actions) else pinned))
+    outcome = runner.run(load_scenario(write(tmp_path, POSTED)), {"本文": MERGED_BODY})
+    assert outcome.ok, outcome.failed[0].detail if outcome.failed else ""
+    down = [a for a in hands.actions if a[0] == "scroll" and a[1][0] == "down"]
+    assert down and down[0] == ("scroll", ("down", POSTED_SCROLL_NOTCHES))
+
+
+def test_when_the_list_was_scrolled_to_the_bottom_it_comes_back_up(tmp_path):
+    """送り切っても見つからないときは上へ戻る。検索に遅れて載った投稿を、
+    下りた所を見たまま見逃さない（載ったかを待っているだけの時間に戻す）。"""
+    from r10.engine import POSTED_SCROLL_NOTCHES, POSTED_SCROLLS
+    from tests.test_judge_steps import build, write
+
+    pinned = _post("@openceo2025", "2025年3月25日", "固定した投稿")
+    runner, hands = build(lambda _n: list(pinned))
+    long_wait = POSTED.replace("timeout: 5", "timeout: 30")
+    outcome = runner.run(load_scenario(write(tmp_path, long_wait)), {"本文": MERGED_BODY})
+    assert not outcome.ok
+    scrolls = [a[1] for a in hands.actions if a[0] == "scroll"]
+    down, up = ("down", POSTED_SCROLL_NOTCHES), ("up", POSTED_SCROLL_NOTCHES * POSTED_SCROLLS)
+    assert scrolls[:POSTED_SCROLLS] == [down] * POSTED_SCROLLS
+    assert scrolls[POSTED_SCROLLS] == up  # 4 回下りたら、下りた分だけ上へ戻る
+    assert "一覧を下へ %d 回送って探しました" % scrolls.count(down) in outcome.failed[0].detail
+
+
 def _run_frames(tmp_path, text, frames, *, default, **inputs):
     from tests.test_judge_steps import build, write
 
@@ -628,9 +662,13 @@ def test_the_x_skill_checks_the_result_not_the_notice():
     # 投稿 → 投稿欄が閉じるのを待つ → 自分のページで確かめる → タブを閉じる
     assert post < verbs.index("wait_gone") < verbs.index("verify_posted") < len(verbs) - 1
     # 検索の新しい順を先に、プロフィールも見る。開いて URL を Publisher に返す（D-087）
-    check = scenario.steps[verbs.index("verify_posted")].argument
+    verify = scenario.steps[verbs.index("verify_posted")]
+    check = verify.argument
     assert check["url"][0].startswith("https://x.com/search?q=from%3A")
     assert check["url"][0].endswith("&f=live") and check["as"] == "投稿のURL"
+    # 1 ページを待つ長さ（2 ページで半分ずつ）。検索に載る遅れと、一覧を下へ
+    # 送って探す 4 往復の両方が入る長さが要る（D-089）
+    assert verify.timeout >= 100
     assert not any(step.verb == "wait" and "送信しました" in str(step.argument)
                    for step in scenario.steps)
 

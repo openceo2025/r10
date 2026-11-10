@@ -542,6 +542,13 @@ class Session:
         if not outcome.ok:
             failed = outcome.failed
             detail = failed[0].detail if failed else "止まりました"
+            # 止まったときの画面も残す。on_step は失敗した手順では呼ばれないので、
+            # これが無いと「何を見て止まったか」の絵だけが抜ける（2026-11-10:
+            # verify_posted が 60 秒で止まったとき、最後の絵は投稿欄が閉じた
+            # ところで、確かめていた一覧の画面が残らなかった）。
+            if self.shots and not self.dry:
+                self.journal.shot(len(outcome.outcomes),
+                                  f"{call.name}_止まった", runner.capture_region)
             if failed:
                 step = failed[0].step
                 self.failure = {

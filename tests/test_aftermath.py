@@ -467,6 +467,38 @@ def test_only_pressing_steps_are_fixed_by_teaching_where_to_press():
     assert not Report("p", "failed", failure={**base, "verb": "wait_gone"}).pressable
 
 
+def test_the_screen_that_stopped_the_run_is_kept_as_a_picture(tmp_path: Path,
+                                                              monkeypatch):
+    """on_step は止まった手順では呼ばれない。そのままだと「何を見て止まったか」の
+    絵だけが記録から抜ける（2026-11-10: verify_posted が 60 秒で止まり、最後の
+    絵は投稿欄が閉じた所で、確かめていた一覧の画面が残らなかった）。"""
+    from PIL import Image
+
+    import r10.session as session_module
+    from r10.input import Hands
+    from r10.ocr.replay import Scripted as Ocr
+    from r10.screen import Eyes, Frame
+    from r10.session import Session
+
+    folder = tmp_path / "elements" / "見る"
+    folder.mkdir(parents=True)
+    (folder / ELEMENT_FILE).write_text(
+        "name: 見る\ntitle: 見る\nsteps:\n"
+        "  - say: 出るのを待つ\n    wait: 出ません\n    timeout: 0\n",
+        encoding="utf-8")
+    monkeypatch.setattr(session_module, "capture",
+                        lambda region=None: Frame(Image.new("RGB", (60, 40), "white"),
+                                                  (0, 0)))
+    session = Session(Workspace.load(tmp_path), shots=True)
+    session._eyes_by_engine[None] = Eyes(Ocr(lambda _n: []), capturer=lambda region=None:
+                                         Frame(Image.new("RGB", (100, 60), "white"), (0, 0)))
+    session._hands = Hands(dry=True)
+    result = session.try_element(folder, {})
+    assert result.status == "failed"
+    assert any("止まった" in path for path in result.shots)
+    assert Path(result.shots[-1]).exists()  # 止まったときの画面そのもの
+
+
 def test_the_run_remembers_that_it_passed_the_confirmation(tmp_path: Path):
     from PIL import Image
 
