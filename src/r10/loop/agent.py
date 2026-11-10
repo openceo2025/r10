@@ -190,8 +190,8 @@ class Agent:
     eyes: Callable[[], Frame]
     hands: Any  # r10.input.Hands
     max_steps: int = MAX_STEPS
-    # Until a paired model-quality check, select this only in a test/profile process.
-    compact_memory: bool = field(default_factory=lambda: os.environ.get("R10_COMPACT_MEMORY") == "1")
+    # Owner-requested normal default. Set R10_COMPACT_MEMORY=0 only to compare the legacy path.
+    compact_memory: bool = field(default_factory=lambda: os.environ.get("R10_COMPACT_MEMORY", "1") != "0")
     settle: float = SETTLE
     sleep: Callable[[float], None] = time.sleep
     finished_margin: float = FINISHED

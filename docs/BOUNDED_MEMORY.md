@@ -1,10 +1,10 @@
 # Bounded memory and dreaming (2026-11-10)
 
-The pet can select reference procedures from the knowledge tree by request
-words, including ancestor titles and root rules. Set `R10_COMPACT_MEMORY=1` only
-for a selected test/profile process to use this retrieval and the last-five-step
-checkpoint as decision context. It is off by default until paired model-quality
-checks are available: ordinary decisions retain the previous tree/history input.
+The pet selects reference procedures from the knowledge tree by request words,
+including ancestor titles and complete root rules. This retrieval and last-five-step
+checkpoint are ON in ordinary startup, as explicitly requested by the owner on
+2026-11-10. Set `R10_COMPACT_MEMORY=0` only to compare the previous tree/history
+input. Live paired model-quality and cost comparisons remain unmeasured.
 Each mode preserves the exact current request and saves a screen evidence
 checkpoint. No model, input mechanism, or approval rule changes.
 The checkpoint is kept in `memory/episodes/<errand>/checkpoint.json`.

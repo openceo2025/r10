@@ -117,12 +117,12 @@ def test_malformed_operation_shapes_do_not_change_knowledge_or_cursor(tmp_path, 
     assert not got.promoted and not memory.state().get("dream_cursor")
 
 
-def test_compact_decision_context_is_opt_in_per_process(tmp_path, monkeypatch):
+def test_compact_decision_context_is_default_with_explicit_legacy_override(tmp_path, monkeypatch):
     from test_loop import agent, say
-    monkeypatch.delenv("R10_COMPACT_MEMORY", raising=False)
+    monkeypatch.setenv("R10_COMPACT_MEMORY", "0")
     classic, _, _ = agent(tmp_path / "classic", [say(was="はじめの一手", do="done", report="done")])
     assert classic.compact_memory is False
-    monkeypatch.setenv("R10_COMPACT_MEMORY", "1")
+    monkeypatch.delenv("R10_COMPACT_MEMORY", raising=False)
     compact, backend, memory = agent(tmp_path / "compact", [say(was="はじめの一手", do="done", report="done")])
     tree = memory.tree()
     tree.root.children.append(Node("wanted", "勤怠", notes=["reference procedure"]))
