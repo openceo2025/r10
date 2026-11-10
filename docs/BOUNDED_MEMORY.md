@@ -1,9 +1,12 @@
 # Bounded memory and dreaming (2026-11-10)
 
-The pet now selects reference procedures from the knowledge tree by request
-words, including ancestor titles and root rules. Each decision keeps the exact
-current request and reads a bounded checkpoint with the last five steps and a
-screen evidence pointer. No model, input mechanism, or approval rule changes.
+The pet can select reference procedures from the knowledge tree by request
+words, including ancestor titles and root rules. Set `R10_COMPACT_MEMORY=1` only
+for a selected test/profile process to use this retrieval and the last-five-step
+checkpoint as decision context. It is off by default until paired model-quality
+checks are available: ordinary decisions retain the previous tree/history input.
+Each mode preserves the exact current request and saves a screen evidence
+checkpoint. No model, input mechanism, or approval rule changes.
 The checkpoint is kept in `memory/episodes/<errand>/checkpoint.json`.
 
 Dreaming processes complete journal records oldest first, up to 8,000 rendered

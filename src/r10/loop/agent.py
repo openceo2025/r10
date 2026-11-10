@@ -35,6 +35,7 @@ from __future__ import annotations
 from r10.loop.learning import retrieve, compact_state, atomic_json
 
 import io
+import os
 import json
 import re
 import time
@@ -189,6 +190,8 @@ class Agent:
     eyes: Callable[[], Frame]
     hands: Any  # r10.input.Hands
     max_steps: int = MAX_STEPS
+    # Until a paired model-quality check, select this only in a test/profile process.
+    compact_memory: bool = field(default_factory=lambda: os.environ.get("R10_COMPACT_MEMORY") == "1")
     settle: float = SETTLE
     sleep: Callable[[float], None] = time.sleep
     finished_margin: float = FINISHED
@@ -246,9 +249,11 @@ class Agent:
                 checkpoint = compact_state(current_request, revision, self._history(), screen, step)
                 atomic_json(self.memory.folder / "episodes" / errand / "checkpoint.json",
                             {"schema_version": 1, "state": json.loads(checkpoint)})
-                knowledge = retrieve(self.memory.tree(), current_request)
+                knowledge = (retrieve(self.memory.tree(), current_request) if self.compact_memory
+                             else self.memory.tree().render())
+                history = [checkpoint] if self.compact_memory else self._history()
                 thought = self.brain.decide(png, current_request, knowledge,
-                                            [checkpoint], self._taught(frame), self.talk)
+                                            history, self._taught(frame), self.talk)
                 move = thought.move
                 if move.points:
                     self.wanted = move.target

@@ -115,3 +115,21 @@ def test_malformed_operation_shapes_do_not_change_knowledge_or_cursor(tmp_path, 
     memory.write("note", text="source")
     got = dream(memory, Scripted(words=[json.dumps({"ops": [operation]})]))
     assert not got.promoted and not memory.state().get("dream_cursor")
+
+
+def test_compact_decision_context_is_opt_in_per_process(tmp_path, monkeypatch):
+    from test_loop import agent, say
+    monkeypatch.delenv("R10_COMPACT_MEMORY", raising=False)
+    classic, _, _ = agent(tmp_path / "classic", [say(was="はじめの一手", do="done", report="done")])
+    assert classic.compact_memory is False
+    monkeypatch.setenv("R10_COMPACT_MEMORY", "1")
+    compact, backend, memory = agent(tmp_path / "compact", [say(was="はじめの一手", do="done", report="done")])
+    tree = memory.tree()
+    tree.root.children.append(Node("wanted", "勤怠", notes=["reference procedure"]))
+    tree.root.children.append(Node("other", "unrelated", notes=["do not include unrelated content"]))
+    memory.save_tree(tree)
+    compact.run("勤怠をつけて")
+    assert compact.compact_memory is True
+    assert '"schema_version": 1' in backend.asked[0].text
+    assert "reference procedure" in backend.asked[0].text
+    assert "do not include unrelated content" not in backend.asked[0].text
