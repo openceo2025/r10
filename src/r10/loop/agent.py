@@ -32,7 +32,10 @@
 
 from __future__ import annotations
 
+from r10.loop.learning import retrieve, compact_state, atomic_json
+
 import io
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -240,8 +243,12 @@ class Agent:
                     report = "済みました" if self.task.updates else f"済みました（{request}）"
                     return self._end(errand, "done", report, step)
                 self.window.show(THINK, "次の一手を考えています")
-                thought = self.brain.decide(png, current_request, self.memory.tree().render(),
-                                            self._history(), self._taught(frame), self.talk)
+                checkpoint = compact_state(current_request, revision, self._history(), screen, step)
+                atomic_json(self.memory.folder / "episodes" / errand / "checkpoint.json",
+                            {"schema_version": 1, "state": json.loads(checkpoint)})
+                knowledge = retrieve(self.memory.tree(), current_request)
+                thought = self.brain.decide(png, current_request, knowledge,
+                                            [checkpoint], self._taught(frame), self.talk)
                 move = thought.move
                 if move.points:
                     self.wanted = move.target

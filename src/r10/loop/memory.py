@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+from r10.loop.learning import atomic_json
+
 import json
 import re
 import uuid
@@ -155,15 +157,14 @@ class Memory:
         if self.tree_path.exists():
             history = self.folder / "tree-history"
             history.mkdir(exist_ok=True)
-            stamp = now().strftime("%Y%m%d-%H%M%S")
+            stamp = now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
             (history / f"{stamp}.json").write_text(
                 self.tree_path.read_text(encoding="utf-8"), encoding="utf-8")
         body = tree.as_json()
         if why:
             body["why"] = why
         body["at"] = now().isoformat()
-        self.tree_path.write_text(json.dumps(body, ensure_ascii=False, indent=1),
-                                  encoding="utf-8")
+        atomic_json(self.tree_path, body)
 
     def learn_procedure(self, name: str, steps: list[str], note: str = "") -> int:
         """教える時間で教わった手順を、名前を付けて木に入れる（夢を待たずに。D-074）。
@@ -229,8 +230,7 @@ class Memory:
     def set_state(self, **values: Any) -> None:
         state = {**self.state(), **values}
         self.folder.mkdir(parents=True, exist_ok=True)
-        (self.folder / "state.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        atomic_json(self.folder / "state.json", state)
 
     def dreamed_at(self) -> datetime | None:
         try:

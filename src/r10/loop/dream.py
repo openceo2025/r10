@@ -29,8 +29,11 @@ from typing import Any, Sequence
 
 from r10.judge.backend import Ask, JudgeUnavailable
 from r10.loop.memory import ROOT_ID, Memory, Node, Tree, new_id
+from r10.loop.learning import atomic_json, digest, unread_records
+import uuid
+import copy
 
-JOURNAL_BUDGET = 8000  # 日誌を文にしたときの上限（字）。超えたら古いほうを落とす
+JOURNAL_BUDGET = 8000  # 記録の境界で分割。未読の記録は次の夢に残す
 
 PROMPT = """あなたは R10 の記憶係です。R10 は、会社のパソコンを人と一緒に操作する AI 社員です。
 ［日誌］は最近の R10 の仕事の記録、［知識の木］は今までに覚えたことです。
@@ -82,38 +85,125 @@ class Dreamt:
     skipped: list[str] = field(default_factory=list)  # 当てられなかった指示
     read: int = 0  # 読み返した日誌の行数
     raw: str = ""
+    unread: int = 0
+    candidate: str = ""
+    promoted: bool = False
 
     def describe(self) -> str:
+        if self.skipped and not self.promoted:
+            return "夢は保留です。読了位置は進めていません: " + "; ".join(self.skipped)
         if not self.read:
             return "新しく覚えることはありませんでした（日誌が空です）"
         head = f"日誌 {self.read} 行を読み返して、{len(self.changes)} か所を整理しました"
-        return head if self.changes else f"日誌 {self.read} 行を読み返しました。木は変えませんでした"
+        result = head if self.changes else f"日誌 {self.read} 行を読み返しました。木は変えませんでした"
+        return result + (f"。未読 {self.unread} 行は次の夢に残しています" if self.unread else "")
 
 
 def dream(memory: Memory, backend, *, until: datetime | None = None) -> Dreamt:
-    """前の夢のあとの日誌を読んで、木を書き直す。"""
-    since = memory.dreamed_at()
-    entries = [e for e in memory.entries(since=since)
-               if until is None or str(e.get("at", "")) <= until.isoformat()]
-    entries = [e for e in entries if e.get("kind") != "dream"]
+    """Process an oldest-first bounded batch under a process lease.
+
+    Validated operations retain their candidate and source cursors before promotion.
+    A crash before the cursor commit replays reference learning, never desktop actions.
+    """
+    memory.folder.mkdir(parents=True, exist_ok=True)
+    lock = memory.folder / "dream.lock"
+    try:
+        lease = lock.open("x", encoding="utf-8")
+    except FileExistsError:
+        return Dreamt(skipped=["別の夢が実行中、または中断した lease の確認が必要です"])
+    try:
+        with lease:
+            lease.write(str(uuid.uuid4()))
+        return _dream_batch(memory, backend, until=until)
+    finally:
+        lock.unlink()
+
+
+def _dream_batch(memory: Memory, backend, *, until: datetime | None) -> Dreamt:
+    try:
+        pending = unread_records(memory)
+    except ValueError as error:
+        return Dreamt(skipped=[str(error)])
+    eligible = [one for one in pending
+                if until is None or str(one.get("at", "")) <= until.isoformat()]
+    entries = []
+    for entry in eligible:
+        trial = entries + [entry]
+        # Render a whole record; never pretend to have read a truncated prefix/tail.
+        if len(journal_text(trial, budget=10**12)) > JOURNAL_BUDGET:
+            break
+        entries = trial
     if not entries:
-        return Dreamt()
+        return Dreamt(unread=len(pending), skipped=["先頭の記録が日誌予算を超えています。記録を確認してください"] if pending else [])
+    base = digest(memory.tree_path)
     tree = memory.tree()
-    journal = journal_text(entries)
-    text = PROMPT.format(tree=tree.render(ids=True), journal=journal)
+    text = PROMPT.format(tree=tree.render(ids=True), journal=journal_text(entries))
     try:
         raw = backend.say(Ask(text), limit=1500, schema=SCHEMA)
     except JudgeUnavailable as exc:
-        return Dreamt(skipped=[f"モデルに聞けませんでした: {exc}"], read=len(entries))
-    ops = _ops(raw)
-    got = apply(tree, ops)
-    got.read, got.raw = len(entries), raw
-    last = str(entries[-1].get("at", ""))
+        return Dreamt(skipped=[f"モデルに聞けませんでした: {exc}"], unread=len(pending))
+    try:
+        parsed = json.loads(raw)
+        if (not isinstance(parsed, dict) or not isinstance(parsed.get("ops"), list)
+                or not all(isinstance(op, dict) for op in parsed["ops"])):
+            raise ValueError("ops must be a list of objects")
+    except (ValueError, TypeError) as error:
+        return Dreamt(skipped=[f"夢の形式が不正です: {error}"], raw=raw, unread=len(pending))
+    candidate_tree = copy.deepcopy(tree)
+    got = apply(candidate_tree, parsed["ops"])
+    got.raw, got.read = raw, len(entries)
+    got.unread = len(pending) - len(entries)
+    version = uuid.uuid4().hex
+    got.candidate = version
+    record = {"schema_version": 1, "id": version, "status": "candidate",
+              "base_sha256": base, "at": datetime.now().isoformat(),
+              "sources": [one["_cursor"] for one in entries],
+              "changes": got.changes, "skipped": got.skipped,
+              "tree": candidate_tree.as_json(), "verified_execution": False}
+    destination = memory.folder / "dream-candidates" / (version + ".json")
+    atomic_json(destination, record)
+    if got.skipped or digest(memory.tree_path) != base:
+        got.skipped.append("候補を保留しました。知識も読了位置も変更しません")
+        return got
     if got.changes:
-        memory.save_tree(tree, why=f"夢: {len(got.changes)} か所")
-    memory.set_state(dreamed_at=last)
-    memory.write("dream", changes=got.changes, skipped=got.skipped, read=got.read)
+        memory.save_tree(candidate_tree, why=f"夢 {version}: {len(got.changes)} か所")
+    record["status"] = "active"
+    record["promoted_sha256"] = digest(memory.tree_path)
+    atomic_json(destination, record)
+    memory.set_state(dreamed_at=str(entries[-1].get("at", "")),
+                     dream_cursor=entries[-1]["_cursor"], active_dream=version,
+                     dream_unread=got.unread)
+    got.promoted = True
+    memory.write("dream", changes=got.changes, skipped=got.skipped, read=got.read,
+                 candidate=version, sources=record["sources"], unread=got.unread)
     return got
+
+
+def rollback_dream(memory: Memory, candidate_id: str) -> None:
+    """Retire an active dream by restoring its exact base from immutable history.
+
+    Refuse if another writer changed the active tree. Read cursors remain advanced;
+    rollback never re-executes an episode or grants an action.
+    """
+    if not re.fullmatch(r"[a-f0-9]{32}", candidate_id):
+        raise ValueError("invalid candidate id")
+    path = memory.folder / "dream-candidates" / (candidate_id + ".json")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if record.get("status") != "active" or digest(memory.tree_path) != record.get("promoted_sha256"):
+        raise ValueError("active knowledge changed; inspect before rollback")
+    base = record["base_sha256"]
+    for old in (memory.folder / "tree-history").glob("*.json"):
+        if digest(old) == base:
+            body = json.loads(old.read_text(encoding="utf-8"))
+            memory.save_tree(Tree(Node.of(body["root"])), why=f"rollback {candidate_id}")
+            break
+    else:
+        if base != __import__("hashlib").sha256(b"").hexdigest():
+            raise ValueError("base knowledge backup missing")
+        memory.save_tree(Tree(), why=f"rollback {candidate_id}")
+    record["status"] = "retired"
+    atomic_json(path, record)
+    memory.set_state(active_dream=None)
 
 
 def journal_text(entries: Sequence[dict[str, Any]], budget: int = JOURNAL_BUDGET) -> str:
