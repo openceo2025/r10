@@ -32,7 +32,7 @@
 
 from __future__ import annotations
 
-from r10.loop.learning import retrieve, compact_state, atomic_json
+from r10.loop.learning import retrieve, compact_state, atomic_json, RetrievalBudgetExceeded
 
 import io
 import os
@@ -249,9 +249,18 @@ class Agent:
                 checkpoint = compact_state(current_request, revision, self._history(), screen, step)
                 atomic_json(self.memory.folder / "episodes" / errand / "checkpoint.json",
                             {"schema_version": 1, "state": json.loads(checkpoint)})
-                knowledge = (retrieve(self.memory.tree(), current_request) if self.compact_memory
-                             else self.memory.tree().render())
-                history = [checkpoint] if self.compact_memory else self._history()
+                tree = self.memory.tree()
+                history = self._history()
+                if self.compact_memory:
+                    try:
+                        knowledge = retrieve(tree, current_request)
+                    except RetrievalBudgetExceeded as error:
+                        knowledge = tree.render()
+                        self.memory.write("compact_context_fallback", errand=errand, reason=str(error))
+                    else:
+                        history = [checkpoint]
+                else:
+                    knowledge = tree.render()
                 thought = self.brain.decide(png, current_request, knowledge,
                                             history, self._taught(frame), self.talk)
                 move = thought.move

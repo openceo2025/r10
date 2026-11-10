@@ -38,3 +38,10 @@ text as reference data and revalidate it against the current task and screen.
 
 Validation uses scripted models and dry hands. It does not establish cost
 savings, production publishing recovery, or live model quality.
+
+The checkpoint preserves the complete current request, including a late correction;
+only recent history entries are shortened. Retrieval keeps the entire root's notes
+and procedure when they fit. If those shared rules exceed the retrieval budget,
+the read-only MCP reports an explicit error and the selected decision process falls
+back to the previous tree/history context with a journal diagnostic. It never
+silently truncates root rules to make a compact decision fit.

@@ -133,3 +133,32 @@ def test_compact_decision_context_is_opt_in_per_process(tmp_path, monkeypatch):
     assert '"schema_version": 1' in backend.asked[0].text
     assert "reference procedure" in backend.asked[0].text
     assert "do not include unrelated content" not in backend.asked[0].text
+
+
+def test_checkpoint_preserves_a_late_correction_in_a_long_request():
+    from r10.loop.learning import compact_state
+    goal = "initial request " * 200 + "終わりの訂正は必ず保持する"
+    state = json.loads(compact_state(goal, 9, ["old"] * 8, "screen.png", 4))
+    assert state["goal"] == goal
+    assert state["request_revision"] == 9 and len(state["recent"]) == 5
+
+
+def test_retrieval_keeps_complete_root_rules_or_explicitly_refuses_the_budget():
+    from r10.loop.learning import RetrievalBudgetExceeded
+    tree = Tree(Node("root", "rules", notes=["x" * 650, "late global correction"],
+                     how=["root procedure must also remain"]))
+    text = retrieve(tree, "anything", budget=1000)
+    assert "late global correction" in text and "root procedure must also remain" in text
+    assert len(text) <= 1000
+    with pytest.raises(RetrievalBudgetExceeded):
+        retrieve(tree, "anything", budget=500)
+
+
+def test_oversized_root_rules_fall_back_to_classic_context_with_a_record(tmp_path, monkeypatch):
+    from test_loop import agent, say
+    monkeypatch.setenv("R10_COMPACT_MEMORY", "1")
+    runner, backend, memory = agent(tmp_path, [say(was="はじめの一手", do="done", report="done")])
+    memory.save_tree(Tree(Node("root", "rules", notes=["x" * 3100, "late root correction"])))
+    runner.run("short request")
+    assert "late root correction" in backend.asked[0].text
+    assert any(record.get("kind") == "compact_context_fallback" for record in unread_records(memory))
