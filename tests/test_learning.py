@@ -94,3 +94,24 @@ def test_mcp_tools_are_read_only_and_do_not_create_memory(tmp_path):
     with pytest.raises(ValueError):
         module.call(memory, "execute", {})
     assert not memory.folder.exists()
+
+
+def test_unknown_journal_kinds_are_actually_shown_before_cursor_advances(tmp_path):
+    memory = Memory(tmp_path)
+    memory.write("future_kind", outcome="do not silently lose this record")
+    backend = Scripted(words=['{"ops":[]}'])
+    got = dream(memory, backend)
+    assert got.promoted and got.read == 1
+    assert "do not silently lose this record" in backend.asked[0].text
+
+
+@pytest.mark.parametrize("operation", [
+    {"op": "note", "text": "missing id"},
+    {"op": "how", "id": "root", "steps": "not a list"},
+    {"op": "add", "title": "missing parent"},
+])
+def test_malformed_operation_shapes_do_not_change_knowledge_or_cursor(tmp_path, operation):
+    memory = Memory(tmp_path)
+    memory.write("note", text="source")
+    got = dream(memory, Scripted(words=[json.dumps({"ops": [operation]})]))
+    assert not got.promoted and not memory.state().get("dream_cursor")

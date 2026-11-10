@@ -147,6 +147,21 @@ def _dream_batch(memory: Memory, backend, *, until: datetime | None) -> Dreamt:
         if (not isinstance(parsed, dict) or not isinstance(parsed.get("ops"), list)
                 or not all(isinstance(op, dict) for op in parsed["ops"])):
             raise ValueError("ops must be a list of objects")
+        for op in parsed["ops"]:
+            kind = op.get("op")
+            if kind not in ("add", "note", "how", "rename", "move", "merge", "drop_note"):
+                raise ValueError("unknown operation")
+            required = {"add": ("parent", "title"), "note": ("id", "text"),
+                        "how": ("id",), "rename": ("id", "title"),
+                        "move": ("id", "parent"), "merge": ("id", "into"),
+                        "drop_note": ("id", "text")}[kind]
+            if any(not isinstance(op.get(key), str) or not op[key].strip() for key in required):
+                raise ValueError("operation fields missing")
+            if "steps" in op and (not isinstance(op["steps"], list) or len(op["steps"]) > 30
+                                  or any(not isinstance(step, str) or len(step) > 400 for step in op["steps"])):
+                raise ValueError("steps must be a bounded string list")
+            if kind == "how" and not op.get("steps"):
+                raise ValueError("how needs steps")
     except (ValueError, TypeError) as error:
         return Dreamt(skipped=[f"夢の形式が不正です: {error}"], raw=raw, unread=len(pending))
     candidate_tree = copy.deepcopy(tree)
@@ -249,6 +264,11 @@ def journal_text(entries: Sequence[dict[str, Any]], budget: int = JOURNAL_BUDGET
             lines.append(f"[{clock}] 教わった手順「{entry.get('name', '')}」: {steps}")
         elif kind == "end":
             lines.append(f"  終わり（{entry.get('status', '')}）: {entry.get('report', '')}")
+        else:
+            # A new/unknown journal kind still reaches the model as a complete
+            # record. Otherwise its cursor could advance without being shown.
+            detail = {key: value for key, value in entry.items() if key not in ("at", "kind", "_cursor")}
+            lines.append(f"[{clock}] {kind}: " + json.dumps(detail, ensure_ascii=False))
     text = "\n".join(lines)
     if len(text) > budget:
         text = "…（古いほうは省きました）\n" + text[-budget:]
