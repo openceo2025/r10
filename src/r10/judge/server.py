@@ -365,6 +365,11 @@ class Server:
     def ensure(self, *, timeout: float | None = None,
                log=None) -> Llama:
         """動いている判定器を返す。要れば立ち上げて、待つ。"""
+        from r10.judge.lifecycle import OnDemandLlama, enabled
+        if enabled() and self.settings.layers != 0:
+            if log is not None:
+                self._say = log
+            return OnDemandLlama(self, timeout=timeout)
         say = log or (lambda _m: None)
         if log is not None:
             self._say = log  # 立て直すときにも同じところへ書く
@@ -442,6 +447,9 @@ class Server:
             pass
 
     def stop(self) -> None:
+        from r10.judge.lifecycle import in_use
+        if in_use(self):
+            return  # A switch/close may not interrupt another job's lease.
         if self.process is None:
             return
         try:

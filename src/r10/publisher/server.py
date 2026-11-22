@@ -102,7 +102,9 @@ def _handler(intake: Intake, bound_port: int):
             if problem:
                 return self._reply(*problem)
             if self.path == f"{PREFIX}/capabilities":
-                return self._reply(200, intake.capabilities())
+                from r10.judge.lifecycle import enabled
+                return self._reply(200, {**intake.capabilities(),
+                                        "gpu_lifecycle": "on-demand" if enabled() else "resident"})
             match = STATUS.match(self.path)
             if match:
                 record = intake.status(match.group(1))

@@ -19,6 +19,7 @@ from typing import Any, Callable
 from r10.agent import knowledge
 from r10.agent.trail import Trail, now_line
 from r10.control import Aborted, Control
+from r10.judge.lifecycle import model_job
 from r10.engine import Runner, flatten, load_scenario
 from r10.input import Hands
 from r10.program import Call, InputMissing, Interpreter, ProgramError
@@ -204,6 +205,7 @@ class Session:
 
     # -- 実行 ---------------------------------------------------------------
 
+    @model_job
     def run(self, program: Program, inputs: dict[str, Any] | None = None) -> RunResult:
         started = datetime.now()
         clock = time.monotonic()
@@ -274,6 +276,7 @@ class Session:
         self._breadcrumb(result)
         return result
 
+    @model_job
     def try_element(self, folder: Path,
                     inputs: dict[str, Any] | None = None) -> RunResult:
         """実行要素を 1 つだけ、その場で動かす（最小のダミーラッピング）。

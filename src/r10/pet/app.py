@@ -51,6 +51,7 @@ from r10.loop.agent import (ACT, ASKING, DOUBLE_CLICK, HAPPY, IDLE, OOPS, RIGHT_
 from r10.loop.brain import UNSURE  # 話しかけの振り分けに迷ったら人に選んでもらう差
 from r10.loop.memory import Memory
 from r10.identity import CHARACTER_NAME
+from r10.judge.lifecycle import enabled as on_demand, model_job
 from r10.loop.pointer import Spot
 from r10.pet import sprite, win32
 
@@ -648,6 +649,7 @@ class Pet:
             self._give_back_focus()
             done(value)
 
+        @model_job(cancelled=lambda: self.stop.is_set())
         def work():
             value = wait.take()
             self.post(lambda: over(value))
@@ -767,6 +769,7 @@ class Pet:
             return
         self.hear("（聞き取っています…）")
 
+        @model_job(cancelled=lambda: self.stop.is_set())
         def work():
             text = self.brain.transcribe(wav)
             if text:
@@ -833,6 +836,7 @@ class Pet:
             return
         self.say(THINK, "どういうことか考えています")
 
+        @model_job(cancelled=lambda: self.stop.is_set())
         def work():
             from r10.judge.backend import JudgeGone
 
@@ -890,6 +894,7 @@ class Pet:
         """作業ではない話しかけに、画面を触らずに答える。"""
         self.say(THINK, "考えています")
 
+        @model_job(cancelled=lambda: self.stop.is_set())
         def work():
             from r10.loop.pointer import png_of
 
@@ -1071,6 +1076,7 @@ class Pet:
                       finished_margin=self.finished_margin())
         talk = list(self.talk)
 
+        @model_job(cancelled=lambda: self.stop.is_set())
         def work():
             try:
                 done = agent.run(request, earlier=earlier or (), talk=talk)
@@ -1411,6 +1417,7 @@ class Pet:
                     f"{'・' + part + 'だけ' if only else ''}）\n{n}/{all_} 問　{score}")
             self.post(lambda: self.say("act", text, buttons=(("■ 止める", self.halt),)))
 
+        @model_job(cancelled=lambda: self.stop.is_set())
         def work():
             folders = []
             try:
@@ -1638,6 +1645,7 @@ class Pet:
         self.dreaming = True
         self.say("sleep", "日誌を読み返して、記憶を整理しています…")
 
+        @model_job(cancelled=lambda: self.stop.is_set())
         def work():
             try:
                 got = dream(self.memory, self.brain.backend)
@@ -1661,6 +1669,8 @@ class Pet:
 
     def _maybe_dream(self) -> None:
         self.root.after(60_000, self._maybe_dream)
+        if on_demand():
+            return  # An idle company never wakes the GPU for housekeeping.
         minutes = int(self.prefs.auto_dream or 0)
         if not minutes or self.busy or self.dreaming or self.waiting is not None:
             return
