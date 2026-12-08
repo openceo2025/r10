@@ -154,6 +154,17 @@ def test_missing_work_id_cannot_open_an_x_page(tmp_path, setup):
     assert browser.opens == []
 
 
+@pytest.mark.parametrize("title", ["fixture (@fixture) / X - Google Chrome", "fixture on X:"])
+def test_handwritten_x_window_without_account_stops_before_focus(tmp_path, setup, title):
+    browser, _ = setup
+    source = scenario(tmp_path, '  - click: "example post"\n',
+                      head=f"name: fixture.read\noptions: {{window: '{title}'}}\n")
+    runner = browser.runner("fixture")
+    assert runner.run(source).failed[0].reason == "x_safety_unavailable"
+    assert browser.opens == browser.focus == runner.hands.actions == []
+    assert browser.reads == 0
+
+
 def test_failing_open_also_uses_a_page_and_handwritten_keys_stop_at_five(tmp_path, setup, monkeypatch):
     browser, _ = setup
 

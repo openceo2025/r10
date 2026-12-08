@@ -967,7 +967,7 @@ def is_file_dialog_title(title: str) -> bool:
 
 def _x_window(title: str) -> bool:
     title = title.casefold().removesuffix(" - google chrome").rstrip()
-    return title == "x" or title.endswith((" / x", " / twitter"))
+    return title == "x" or title.endswith((" / x", " / twitter", " on x:", " on twitter:"))
 
 
 class Runner:
@@ -1098,7 +1098,8 @@ class Runner:
         declared = known(scenario.options.get("x_account") or self.x_account
                          or os.environ.get(x_safety.ACCOUNT_ENV) or "")
         refs: set[str] = set()
-        is_x = scenario.name.lower().startswith(("x.", "x-", "twitter."))
+        is_x = (scenario.name.lower().startswith(("x.", "x-", "twitter."))
+                or _x_window(known(scenario.options.get("window"))))
         has_browser = False
         raw_x_url = False
         for step in steps:
