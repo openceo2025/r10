@@ -1815,14 +1815,15 @@ class Studio(tk.Tk):
                 "code": "no_procedure", "retryable": False,
                 "message": "投稿する手順（プログラム）が読めませんでした"})
             return False
-        from r10.publisher.executor import inputs_for, secrets_of
+        from r10.publisher.executor import inputs_for, secrets_of, x_work_for
 
         inputs = inputs_for(record)
         self._publication = (record, procedure)
         self.trail.add("run", f"Publisher の依頼 {record.request_id} を走らせます"
                               f"（{record.platform}・{record.account_ref}・"
                               f"本文 {record.text_length} 文字）")
-        self.start_job(program.address, lambda session: session.run(program, inputs),
+        self.start_job(program.address, lambda session: session.run(
+            program, inputs, x_work_id=x_work_for(record)),
                        assume_yes=True, redact=secrets_of(record))
         return True
 
@@ -1934,6 +1935,7 @@ class Studio(tk.Tk):
 
     def _finished(self, result: RunResult) -> None:
         from r10.studio.overlay import IDLE
+        from r10.x_safety import STOP_REASONS
 
         self._close_pause_window()
         # 丸は消さない。**常駐しているのだから、終わっても居る**。
@@ -1945,7 +1947,8 @@ class Studio(tk.Tk):
         # 結果の窓はその話が終わってから出す。同時に出すと、問いの窓を前に
         # 出すたびに結果の窓が裏に回り、1 秒ほど見えて消え、あとで急に出て
         # きた（利用者の報告、D-066）。
-        talk_follows = (publication is None and self.resident is not None
+        safety_stop = result.failure.get("reason") in STOP_REASONS
+        talk_follows = (not safety_stop and publication is None and self.resident is not None
                         and getattr(self, "_run_for_errand", False)
                         and self.resident.busy and self.judging(wake=False) is not None)
         if publication is not None:
@@ -1991,11 +1994,15 @@ class Studio(tk.Tk):
         依頼なしで走らせた実行では何もしない。
         """
         from r10.agent import aftermath
+        from r10.x_safety import STOP_REASONS
 
         assert self.resident is not None
         mine, self._run_for_errand = getattr(self, "_run_for_errand", False), False
         if not self.resident.busy or not mine:
             return  # 依頼から走らせたものでなければ、依頼の答にしない（D-060）
+        if result.failure.get("reason") in STOP_REASONS:
+            self.resident.finish(result.summary, kind="failed")
+            return
         if self.judging() is None:
             kind = {"ok": "done", "failed": "failed"}.get(result.status, "note")
             self.resident.finish(f"{result.program} を実行しました（{result.status}）",

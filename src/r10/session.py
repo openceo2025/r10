@@ -173,6 +173,7 @@ class Session:
         self.redact = tuple(redact)  # ログに書かない文字（D-064）
         self.steps_done = 0
         self.failure: dict[str, Any] = {}
+        self.x_work_id: str | None = None
         self.begun: list[dict[str, Any]] = []
         self.steps_total = 0
         self._eyes_by_engine: dict[str | None, Eyes] = {}
@@ -206,13 +207,15 @@ class Session:
     # -- 実行 ---------------------------------------------------------------
 
     @model_job
-    def run(self, program: Program, inputs: dict[str, Any] | None = None) -> RunResult:
+    def run(self, program: Program, inputs: dict[str, Any] | None = None, *,
+            x_work_id: str | None = None) -> RunResult:
         started = datetime.now()
         clock = time.monotonic()
         journal = Journal(self.workspace.root, program.address, started)
         for secret in self.redact:
             journal.hide(secret)
         self.journal = journal
+        self.x_work_id = x_work_id
         self.failure = {}
         self.begun = []
         self._confirmed = ""  # 通った確認の手順（D-069）
@@ -292,6 +295,7 @@ class Session:
         started = datetime.now()
         clock = time.monotonic()
         self.failure = {}
+        self.x_work_id = None
         self.begun = []
         self._confirmed = ""  # 通った確認の手順（D-069）
         name = folder.name
@@ -534,6 +538,7 @@ class Session:
             on_begin=on_begin,
             judge=self.judging(required=False) if _marked(scenario) else None,
             situation=self.situation,
+            x_work_id=self.x_work_id,
         )
         self.control.enter(total)
         try:
@@ -545,11 +550,12 @@ class Session:
         if not outcome.ok:
             failed = outcome.failed
             detail = failed[0].detail if failed else "止まりました"
+            from r10.x_safety import STOP_REASONS
             # 止まったときの画面も残す。on_step は失敗した手順では呼ばれないので、
             # これが無いと「何を見て止まったか」の絵だけが抜ける（2026-11-10:
             # verify_posted が 60 秒で止まったとき、最後の絵は投稿欄が閉じた
             # ところで、確かめていた一覧の画面が残らなかった）。
-            if self.shots and not self.dry:
+            if self.shots and not self.dry and (not failed or failed[0].reason not in STOP_REASONS):
                 self.journal.shot(len(outcome.outcomes),
                                   f"{call.name}_止まった", runner.capture_region)
             if failed:
@@ -565,6 +571,8 @@ class Session:
                     "reason": failed[0].reason, "detail": detail,
                     "after_confirm": getattr(self, "_confirmed", ""),
                 }
+                if runner.x_hold:
+                    self.failure["hold_mark"] = runner.x_hold
             raise ProgramError(detail, where=call.name)
         if not self.dry:
             # **最後まで通った下書きは「使える」にする**（D-066）。これで、頼まれて

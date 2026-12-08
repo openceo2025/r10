@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from r10 import accounts
-from r10.engine import handles_in, load_scenario, validate
+from r10.engine import Runner, handles_in, load_scenario, validate
 from r10.input import Hands
 from r10.types import Box, Region
 
@@ -29,7 +29,7 @@ needs_x_skill = pytest.mark.skipif(not X_SKILL.exists(),
                                    reason="X のスキル（elements/x/投稿する）が入っていません")
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def registry(tmp_path, monkeypatch):
     where = tmp_path / "accounts.json"
     monkeypatch.setenv("R10_ACCOUNTS", str(where))
@@ -37,6 +37,14 @@ def registry(tmp_path, monkeypatch):
                                   handle="openceo2025", profile="Profile 5"))
     accounts.add(accounts.Account(ref="x-moru", platform="x", label="moru",
                                   handle="moru", profile="Profile 1"))
+    monkeypatch.setenv("OPENCEO_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("R10_X_WORK_ID", "posting-fixture")
+    company = tmp_path / "companies" / "default"
+    company.mkdir(parents=True)
+    (company / "account-holds.json").write_text('{"holds":[]}', encoding="utf-8")
+    # These OCR fixtures model the post matcher, not the safety OCR before each input.
+    # test_x_safety.py exercises those checks with a simulated foreground window.
+    monkeypatch.setattr(Runner, "_before_x_input", lambda self: None)
     return where
 
 
@@ -417,6 +425,8 @@ def test_only_the_accounts_own_status_page_is_a_post_url():
 POSTED_URL = """
 name: t.posted
 title: t
+options:
+  x_account: x-openceo
 outputs:
   投稿のURL:
 steps:
@@ -554,6 +564,8 @@ def test_a_status_page_without_the_head_is_not_the_post_we_found(tmp_path):
 POSTED = """
 name: t.posted
 title: t
+options:
+  x_account: x-openceo
 steps:
   - verify_posted:
       text: "${input.本文}"
