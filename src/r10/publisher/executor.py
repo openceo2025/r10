@@ -17,6 +17,7 @@ Publisher のために別の道を作らない——人が声で頼んで直し�
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -177,6 +178,14 @@ def inputs_for(record: Record) -> dict[str, Any]:
     return inputs
 
 
+def x_work_for(record: Record) -> str | None:
+    if record.platform != "x":
+        return None
+    # Publisher appends .try2/.try3 to the same operation when it can retry.
+    operation = re.sub(r"[.:]try[23]$", "", record.request_id)
+    return f"publisher:{operation}"
+
+
 def secrets_of(record: Record) -> tuple[str, ...]:
     """ログで伏せる文字。本文そのものと、note なら貼って照合する形も。"""
     out = [record.text]
@@ -237,6 +246,8 @@ def outcome(result, procedure: Procedure, root: Path) -> tuple[str, dict[str, An
         return "succeeded", None
     failure = dict(getattr(result, "failure", {}) or {})
     reason = str(failure.get("reason") or "")
+    hold = failure.get("hold_mark")
+    hold_suffix = f"\n{hold}" if isinstance(hold, str) and hold else ""
     if status == "stopped":
         return "outcome_unknown", {
             "code": "stopped_by_operator", "retryable": False,
@@ -245,7 +256,8 @@ def outcome(result, procedure: Procedure, root: Path) -> tuple[str, dict[str, An
         return "outcome_unknown", {
             "code": "sent_but_unconfirmed", "retryable": False,
             "message": "投稿の操作のあとで、送信できたことを確かめられませんでした。"
-                       "投稿されたかどうか、画面で確かめてください（自動で投稿し直しません）"}
+                       "投稿されたかどうか、画面で確かめてください（自動で投稿し直しません）"
+                       + hold_suffix}
     if not failure:  # 何も走らせる前に止めた（足りないもの・読めないプログラム）
         return "failed", {"code": "not_started", "retryable": False,
                           "message": "R10 が走り出す前に止まりました（投稿はしていません）"}
@@ -263,7 +275,7 @@ def outcome(result, procedure: Procedure, root: Path) -> tuple[str, dict[str, An
                                "人が案内を閉じてから依頼し直してください（投稿していません）",
                     "no_field": "カーソルが投稿欄になく、欄を空にできなかったので、"
                                 "本文を貼る手前で止めました（投稿していません）"}
-        .get(reason, "投稿の操作の手前で止まりました（投稿はしていません）")}
+        .get(reason, "投稿の操作の手前で止まりました（投稿はしていません）") + hold_suffix}
 
 
 class Desk:

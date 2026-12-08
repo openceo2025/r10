@@ -27,7 +27,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from r10 import layout, template
+from r10 import layout, template, x_safety
 from r10.matching import (
     Intent,
     MatchPolicy,
@@ -965,6 +965,11 @@ def is_file_dialog_title(title: str) -> bool:
     return text in ("open", "開く")
 
 
+def _x_window(title: str) -> bool:
+    title = title.casefold().removesuffix(" - google chrome").rstrip()
+    return title == "x" or title.endswith((" / x", " / twitter"))
+
+
 class Runner:
     def __init__(
         self,
@@ -987,6 +992,8 @@ class Runner:
         judge: "Any | None" = None,
         situation: "Callable[[], Any] | None" = None,
         wall: Callable[[], float] = time.time,
+        x_work_id: str | None = None,
+        x_account: str | None = None,
     ) -> None:
         self.eyes = eyes
         self.hands = hands
@@ -1030,6 +1037,10 @@ class Runner:
         self._default_section: Any = None
         self._default_until: Any = None
         self.source: Path | None = None  # 画像部品を引く基点
+        self.x_work_id = x_work_id
+        self.x_account = x_account
+        self.x_budget: x_safety.PageBudget | None = None
+        self.x_hold = ""
 
     # -- helpers ------------------------------------------------------------
 
@@ -1040,7 +1051,94 @@ class Runner:
         problem = self._guard_for_looking()
         if problem:
             raise StepFailure("✗ " + problem, reason="wrong_window")
-        return self.eyes.look(self.capture_region, fresh=fresh)
+        screen = self.eyes.look(self.capture_region, fresh=fresh)
+        self._check_x_screen(screen)
+        return screen
+
+    def _check_x_screen(self, screen: Screen) -> None:
+        if self.x_budget is None or self.window_handle is None:
+            return
+        from r10 import window as win
+
+        self._check_x_text([win.title_of(self.window_handle) or self.window_title,
+                            *(box.text for box in screen.boxes)])
+
+    def _check_x_text(self, lines: list[str]) -> None:
+        if self.x_budget is None:
+            return
+        reason = x_safety.human_check(lines)
+        if reason:
+            self.x_hold = x_safety.hold_line(self.x_budget.account, reason)
+            self.log(self.x_hold)
+            try:
+                self.x_budget.block_work()
+            except x_safety.SafetyStop as exc:
+                self.log(str(exc))
+            raise x_safety.SafetyStop("human_check", reason)
+
+    def _before_x_input(self) -> None:
+        if self.x_budget is None:
+            return
+        self.x_budget.check()
+        if self.window_handle is None:
+            raise x_safety.SafetyStop("x_safety_unavailable", "X の対象ウィンドウがありません")
+        self._look(fresh=True)
+
+    def _preflight_x(self, scenario: Scenario, steps: Sequence[Step]) -> None:
+        if self.dry:
+            return
+        from r10 import accounts
+
+        def known(value: Any) -> str:
+            try:
+                return str(expand(value, self.ctx) or "")
+            except VariableError:
+                return ""
+
+        declared = known(scenario.options.get("x_account") or self.x_account
+                         or os.environ.get(x_safety.ACCOUNT_ENV) or "")
+        refs: set[str] = set()
+        is_x = scenario.name.lower().startswith(("x.", "x-", "twitter."))
+        has_browser = False
+        raw_x_url = False
+        for step in steps:
+            if step.verb == "browser":
+                has_browser = True
+                ref = known(step.argument.get("account"))
+                url = known(step.argument.get("url"))
+                account = accounts.get(ref) if ref else None
+                if ref.lower().startswith(("x-", "x/")) or x_safety.X_URL.search(url) or (
+                        account and account.platform == "x"):
+                    is_x = True
+                    if ref:
+                        refs.add(ref)
+            elif step.verb == "verify_posted":
+                is_x = True
+            elif step.verb in ("window", "launch", "paste", "type"):
+                target = known(step.argument)
+                if step.verb in ("paste", "type"):
+                    raw_x_url |= bool(x_safety.X_URL.match(target.strip()))
+                elif x_safety.X_URL.search(target) or _x_window(target):
+                    is_x = True
+        is_x |= raw_x_url and not has_browser
+        if declared and (is_x or not has_browser):
+            refs.add(declared)
+        if not (refs or is_x):
+            return
+        if len(refs) != 1:
+            raise x_safety.SafetyStop("x_safety_unavailable", "X の対象アカウントを一つ指定してください")
+        ref = next(iter(refs))
+        account = accounts.get(ref)
+        if account is None or account.platform != "x":
+            raise x_safety.SafetyStop("no_account", "X の登録アカウントを確認できません")
+        self.x_budget = x_safety.PageBudget(ref, self.x_work_id)
+        self.x_budget.preflight()
+        self.window_handle = None
+        self.window_title = ""
+
+    def _reserve_x_page(self) -> None:
+        if self.x_budget is not None:
+            self.x_budget.reserve()
 
     def _section(
         self, screen: Screen, heading: Any, base: Region | None, until: Any = None
@@ -1296,6 +1394,8 @@ class Runner:
             return f"（dry のため起動しません: {target}）"
         from r10 import window as win
 
+        if self.x_budget is not None:
+            raise x_safety.SafetyStop("x_safety_unavailable", "X の窓は登録アカウントから開いてください")
         app = win.launch(str(target))
         # 起動すると前面が変わる。次の window: で掴み直すまで、窓の見張りは外す。
         self.window_handle = None
@@ -1312,6 +1412,8 @@ class Runner:
         """
         from r10 import window as win
 
+        if self.x_budget is not None and self.window_handle is None:
+            raise x_safety.SafetyStop("x_safety_unavailable", "X の窓は登録アカウントから開いてください")
         spec = expand_deep(step.argument, self.ctx)
         if isinstance(spec, dict):
             title = str(spec.get("app") or spec.get("title") or "")
@@ -1323,6 +1425,8 @@ class Runner:
         if info is None and start and not self.dry:
             # 起動するのは**候補が 1 つも無いとき**だけ。題名が少し違うだけで
             # 2 個目を立ち上げると実害が出る。
+            if self.x_budget is not None:
+                raise x_safety.SafetyStop("x_safety_unavailable", "X の窓は登録アカウントから開いてください")
             app = win.launch(title if start is True else str(start))
             self.log(f"  「{title}」が無いので起動しました: {app.describe()}")
             # 起動したものの**本当の名前**でも探す。人の呼び名（Codex）と
@@ -1338,12 +1442,19 @@ class Runner:
         if self.activate_windows and not self.dry:
             # Re-read the rectangle: a restored window is not where a minimised
             # one said it was.
+            if self.x_budget is not None:
+                self.x_budget.check()
+                if self.window_handle is not None and self.window_handle != info.handle:
+                    raise x_safety.SafetyStop("x_safety_unavailable", "X の対象窓を変更できません")
+            elif _x_window(info.title) or x_safety.X_URL.search(info.title):
+                raise x_safety.SafetyStop("x_safety_unavailable", "X の窓を使うには対象アカウントを指定してください")
             info = win.activate(info)
             self.window_handle = info.handle
             self.window_title = info.title
             self.hands.guard = self._guard_for_pressing
         self.capture_region = info.region
         self.eyes.blink()
+        self._before_x_input()
         return f"{info.title}  {info.region}"
 
     def _grab_window(self, title: str, timeout: float):
@@ -1422,6 +1533,15 @@ class Runner:
         self.ctx.reads[name] = account.as_read()
         if self.dry:
             return f"（dry のため開きません: {account.choice} で {url}）"
+        if account.platform == "x" or x_safety.X_URL.search(url):
+            if self.x_budget is None or account.platform != "x" or (
+                    self.x_budget.account != x_safety.account_key(account.ref)):
+                raise x_safety.SafetyStop("x_safety_unavailable", "X の対象アカウントが変わりました")
+            if self.window_handle is not None:
+                self._before_x_input()
+            self._reserve_x_page()
+        elif self.x_budget is not None:
+            raise x_safety.SafetyStop("x_safety_unavailable", "X の作業中は別のアカウントを開けません")
         resume_window = str(spec.get("resume_window") or "")
         resume_url = str(spec.get("resume_url") or "")
         resume = bool(resume_window or resume_url)
@@ -1461,6 +1581,9 @@ class Runner:
             raise StepFailure(f"✗ {step.label}: {exc}", reason="wrong_window") from exc
         except accounts.AccountError as exc:
             raise StepFailure(f"✗ {step.label}: {exc}", reason="wrong_window") from exc
+        if self.x_budget is not None:
+            self.x_budget.check()
+            self._check_x_text([info.title])
         if self.activate_windows:
             info = win.activate(info)
         self.window_handle = info.handle
@@ -1468,6 +1591,7 @@ class Runner:
         self.hands.guard = self._guard_for_pressing
         self.capture_region = info.region
         self.eyes.blink()
+        self._before_x_input()
         return f"{account.choice} の窓: {info.title}"
 
     def _do_verify_account(self, step: Step) -> str:
@@ -1617,6 +1741,8 @@ class Runner:
             return f"（dry のため確かめません: {shown}）"
 
         def go(url: str) -> None:
+            self._before_x_input()
+            self._reserve_x_page()
             self.hands.key("ctrl+l")
             self.hands.paste(url)
             self.hands.key("enter")
@@ -1625,9 +1751,11 @@ class Runner:
         def address() -> str:
             self.hands.key("ctrl+l")
             try:
-                return self.hands.copy_all(after="escape").strip()
+                seen = self.hands.copy_all(after="escape").strip()
             except InputError:
                 return ""
+            self._check_x_text([seen])
+            return seen
 
         who = f"@{handle} の" if handle else ""
         what = "いまの投稿" if recent else "投稿"
@@ -1728,6 +1856,8 @@ class Runner:
         def opened(target, wait: float) -> tuple[str, str, str]:
             """本文の字を押して投稿のページを開く。(URL, 開けなかった理由, アドレス欄)。"""
             x, y = target.center
+            self._before_x_input()
+            self._reserve_x_page()
             self.hands.click(x, y)
             self.eyes.blink()
             # 押したのは本文の字なので、開くのは投稿のページ。別のページなら止まる
@@ -1967,6 +2097,8 @@ class Runner:
         loose = bool(spec.get("visible")) if isinstance(spec, dict) else False
         if self.dry:
             return f"（dry のためコピーしません: {name}）"
+        if self.x_budget is not None and after not in ("", "none", "end", "escape", "home"):
+            raise x_safety.SafetyStop("x_safety_unavailable", "X の操作キーは key: に分けてください")
         try:
             text = self.hands.copy_all(after=after if after != "none" else "")
         except InputError as exc:
@@ -2244,6 +2376,8 @@ class Runner:
 
     def _do_type(self, step: Step) -> str:
         text = str(expand(step.argument, self.ctx))
+        if self.x_budget is not None and any(ord(char) < 32 or ord(char) == 127 for char in text):
+            raise x_safety.SafetyStop("x_safety_unavailable", "X の操作キーは key: に分けてください")
         self.hands.type_text(text)
         self.eyes.blink()
         return repr(text)
@@ -2547,7 +2681,21 @@ class Runner:
 
     def _do_key(self, step: Step) -> str:
         combo = str(expand(step.argument, self.ctx))
-        self.hands.key(combo)
+        if self.x_budget is None:
+            self.hands.key(combo)
+        else:
+            for key in combo.lower().split():
+                if key in x_safety.ADDRESS_KEYS:
+                    self.x_budget.reserve(check_only=True)
+                elif key not in x_safety.SAME_PAGE_KEYS:
+                    self._reserve_x_page()
+                self._before_x_input()
+                self.hands.key(key)
+                self.eyes.blink()
+                if key == "ctrl+w":
+                    self.window_handle = None
+                else:
+                    self._before_x_input()
         self.eyes.blink()
         return combo
 
@@ -2939,25 +3087,45 @@ class Runner:
             return RunResult(False, [], {}, {}, diagnostics)
 
         self.capture_region = None
+        self.x_budget = None
+        self.x_hold = ""
         outcomes: list[StepOutcome] = []
         ok = True
+
+        try:
+            self._preflight_x(scenario, steps)
+        except x_safety.SafetyStop as exc:
+            start = Step("browser", "", {"say": "X の操作前の確認"}, 0)
+            self.log(str(exc))
+            return RunResult(False, [StepOutcome(start, Status.FAILED, str(exc), 0.0,
+                                                 reason=exc.reason)], {}, {}, diagnostics)
 
         default_window = scenario.options.get("window")
         if default_window and not self.dry:
             window_step = Step("window", default_window, {"say": "既定のウィンドウ"}, 0)
             try:
                 self._do_window(window_step)
-            except StepFailure as exc:
+            except (StepFailure, x_safety.SafetyStop) as exc:
                 self.log(str(exc))
                 return RunResult(False, [StepOutcome(window_step, Status.FAILED, str(exc),
                                                      0.0, reason=exc.reason)], {}, {}, diagnostics)
 
         for step in steps:
             started = self.clock()
-            if self.on_begin is not None:
-                self.on_begin(step)
             try:
+                if self.x_budget is not None:
+                    self.x_budget.check()
+                    if self.window_handle is not None:
+                        self._before_x_input()
+                if self.on_begin is not None:
+                    self.on_begin(step)
                 status, detail = self._execute(step)
+            except x_safety.SafetyStop as exc:
+                outcomes.append(StepOutcome(step, Status.FAILED, str(exc),
+                                            self.clock() - started, reason=exc.reason))
+                self.log(str(exc))
+                ok = False
+                break
             except StepFailure as exc:
                 if step.modifiers.get("optional"):
                     status, detail = Status.SKIPPED, f"optional のため継続: {exc.reason}"
@@ -3016,6 +3184,8 @@ class Runner:
         """
         if self.window_handle is None or self.dry:
             return
+        if self.x_budget is not None:
+            self.x_budget.check()
         from r10 import window as win
 
         info = next((w for w in win.list_windows() if w.handle == self.window_handle), None)
@@ -3035,7 +3205,7 @@ class Runner:
         どおり 1 回でも外れていれば止まる（Hands の見張り）。
         """
         problem = self._window_guard()
-        if not problem or self._reclaims >= RECLAIMS or self.dry:
+        if not problem or self._reclaims >= RECLAIMS or self.dry or self.x_budget is not None:
             return problem
         self._reclaims += 1
         self.log(f"  前面を外れていたので、窓を取り返しました（{self._reclaims}/{RECLAIMS}）")
@@ -3052,6 +3222,9 @@ class Runner:
         ので、取り返してよい。**ほかのアプリの窓なら、これまでどおり止まる。**
         取り返すのは、見るだけの手順と合わせて 1 回の実行で RECLAIMS 回まで。
         """
+        if self.x_budget is not None:
+            self._before_x_input()
+            return None
         problem = self._window_guard()
         if not problem or self.dry or self._reclaims >= RECLAIMS:
             return problem
@@ -3108,7 +3281,12 @@ class Runner:
         last: StepFailure | None = None
         for attempt in range(attempts):
             try:
-                return self._dispatch(step)
+                if step.verb in ("click", "click_near", "click_cell", "point", "image"):
+                    self._reserve_x_page()
+                result = self._dispatch(step)
+                if step.verb in ("click", "click_near", "click_cell", "point", "image"):
+                    self._before_x_input()
+                return result
             except StepFailure as exc:
                 last = exc
                 if attempt + 1 < attempts:
@@ -3187,6 +3365,8 @@ class Runner:
         if verb == "shot":
             return Status.OK, self._do_shot(step)
         if verb == "close_tab":
+            if self.x_budget is not None:
+                return Status.OK, self._do_key(Step("key", "ctrl+w", step.modifiers, step.index))
             return Status.OK, self._do_close_tab(step)
         if verb == "key":
             return Status.OK, self._do_key(step)
@@ -3306,8 +3486,9 @@ POSTED_ROWS = 3
 # 投稿の欄の幅（px、実測で 520 ほど）。右の欄や知らせの窓の字を交ぜない。
 POSTED_COLUMN = 560
 # 見つけた投稿を開き直す回数。違う投稿・前の似た投稿を開いたら、一覧に戻って
-# もう一度押す。
-OPEN_TRIES = 3
+# もう一度押す。P61 の5ページ（検索1＋開く2＋戻る2）に収まる2回まで。3回目の
+# 開き直しは6ページ目になるため、上限に当たる前にここで止める（D-090、P61）。
+OPEN_TRIES = 2
 # 投稿の URL の ID（Snowflake）に入っている時刻の基点（ミリ秒、X の決まり）。
 X_EPOCH_MS = 1288834974657
 # 「今回の投稿」とみなす、実行の始まりより前の余裕（秒）。PC と X の時計の
