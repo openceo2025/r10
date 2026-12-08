@@ -76,6 +76,10 @@ UI_BOLD = ("Meiryo UI", 11, "bold")
 GRAB_SETTLE = 0.18
 # 判定器を起こせなかったあと、次に試すまでの秒数（同じ警告を連打しない）。
 RETRY_JUDGE = 30.0
+# 実行結果の窓を出しておく長さ（ミリ秒）。過ぎたら閉じる。結果は「履歴」に
+# 残っている。閉じずに置くと、実行のたびに窓が重なって影が分厚くなった
+# （社長の報告 2026-11-15、D-091）。
+RESULT_LINGER_MS = 120_000
 
 
 def enable_dpi() -> None:
@@ -1502,6 +1506,8 @@ class Studio(tk.Tk):
         self._band_out = False  # 帯を出しているか
         # 依頼の話が終わってから出す実行結果（D-066）
         self._result_after_talk: RunResult | None = None
+        # 出している実行結果の窓。新しい結果を出す前に、前のものを閉じる（D-091）
+        self._result_windows: list[tk.Toplevel] = []
         self._shown_png: bytes | None = None  # 📷 で見せてもらった画面
 
         self.overlay = Overlay(self, on_click=self.pause_run,
@@ -1971,16 +1977,39 @@ class Studio(tk.Tk):
         if talk_follows:
             self._result_after_talk = result
             return
-        self._show_result(result)
+        # Publisher の依頼で走らせたもの（人が待っていない）は、窓を出さない。
+        # 結果は Publisher に返し、「履歴」に残してある。出すと、投稿のたびに
+        # 「完了しました」が重なって残った（D-091）
+        self._show_result(result, quiet=publication is not None)
 
-    def _show_result(self, result: RunResult) -> None:
-        """実行結果の窓。真ん中に出し、一瞬だけ前に出して知らせる。"""
+    def _show_result(self, result: RunResult, *, quiet: bool = False) -> None:
+        """実行結果の窓。真ん中に出し、一瞬だけ前に出して知らせる。
+
+        **窓は 1 枚だけ。** 前の結果の窓は閉じてから出し、出した窓も
+        RESULT_LINGER_MS で閉じる。完了でも、止まっても、中断でも同じ（D-091）。
+        ``quiet`` なら前の窓を閉じるだけで、新しい窓は出さない。
+        """
         from r10.studio.answer import center, come_forward
 
+        self.close_results()
+        if quiet:
+            return
         shown = Result(self, result)
+        self._result_windows.append(shown)
         center(shown)
         come_forward(shown)
         shown.after(1500, lambda: _let_go(shown))
+        shown.after(RESULT_LINGER_MS, lambda: _close_quietly(shown))
+
+    def close_results(self) -> int:
+        """出ている実行結果の窓を全部閉じる。閉じた数を返す（D-091）。"""
+        windows, self._result_windows = list(getattr(self, "_result_windows", [])), []
+        windows += [child for child in self.winfo_children()
+                    if _is_result(child) and child not in windows]
+        closed = 0
+        for window in windows:
+            closed += _close_quietly(window)
+        return closed
 
     def _close_errand(self, result: RunResult) -> None:
         """実行が終わった。**依頼から走らせたものなら、済んだかを判定器に聞く。**
@@ -3112,6 +3141,25 @@ def _let_go(window: Any) -> None:
         window.attributes("-topmost", False)
     except tk.TclError:
         pass
+
+
+def _is_result(window: Any) -> bool:
+    """実行結果の窓か。題名で見る（Result を差し替えたテストでも型に頼らない）。"""
+    try:
+        return isinstance(window, tk.Toplevel) and window.title() == "実行結果"
+    except tk.TclError:
+        return False
+
+
+def _close_quietly(window: Any) -> int:
+    """窓を閉じる。もう閉じられていても構わない。閉じたら 1。"""
+    try:
+        if window.winfo_exists():
+            window.destroy()
+            return 1
+    except tk.TclError:
+        pass
+    return 0
 
 
 class Result(tk.Toplevel):

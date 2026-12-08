@@ -256,7 +256,7 @@ def test_capabilities_say_whether_one_image_is_taken(tmp_path):
 
 
 def test_the_real_workspace_has_both_image_procedures():
-    """リポジトリの手順が読めて、検査に通り、まだ「下書き」であること。"""
+    """リポジトリの手順が読めて、検査に通ること（使えるかは readiness が決める）。"""
     from r10 import readiness
 
     root = Path(__file__).resolve().parents[1]

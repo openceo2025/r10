@@ -54,8 +54,14 @@ steps:
       title: X
     timeout: 20
 
+  # 2026-11-18 19:11: 投稿欄の "What's happening?" と、右列の見出し
+  # "What's happening" が同じ画面に並び、OCR の読み（happeninA? / happening）が
+  # 拮抗して AMBIGUOUS で止まった。投稿欄にしか出ない「Drafts」で待つ。
+  # 2026-11-21 11:40: 日本語 UI では「下書き」を Windows OCR が「下言き」と読み
+  # （類似 0.67）、2 回続けて 20 秒で止まった。同じ画面で「全員が返信できます」は
+  # 正しく読めていたので、投稿欄にしか出ないその行を候補に足す。
   - say: 投稿欄が出るまで待つ
-    wait: ["happening?", "いまどうしてる"]
+    wait: ["Drafts", "下書き", "全員が返信できます", "Everyone can reply"]
     timeout: 20
 
   - say: 左下のアカウントが、投稿するアカウントか確かめる
@@ -87,7 +93,7 @@ steps:
     key: ctrl+enter
 
   - say: 投稿欄が閉じるまで待つ（送れたら X は投稿欄を閉じる。閉じる前にページを移らない）
-    wait_gone: ["Drafts", "下書き"]
+    wait_gone: ["Drafts", "下書き", "全員が返信できます", "Everyone can reply"]
     timeout: 30
 
   - say: 自分の投稿の新しい順（検索）で、いま載った投稿（@ID・時刻・本文の書き出し）を確かめ、開いて URL を読む

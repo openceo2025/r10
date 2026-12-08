@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -206,7 +207,7 @@ def _api(
     timeout: float = 60.0,
 ) -> Any:
     request = urllib.request.Request(base + path, data=data)
-    if data is not None and not raw:
+    if data is not None:
         request.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(request, timeout=timeout) as response:
         body = response.read()
@@ -222,6 +223,103 @@ def ready(server: str | None = None, *, timeout: float = 3.0) -> bool:
     return True
 
 
+# 自分で起動した ComfyUI（サーバーの URL → 起動の記録）。release_server が使う。
+# もともと動いていた ComfyUI はここに入らない（止めてはいけないもの。P31）。
+_LAUNCHED: dict[str, dict[str, Any]] = {}
+
+
+def _process_info(pid: int) -> dict[str, Any] | None:
+    """PID の実行ファイルと起動時刻（UNIX 時間）。読めなければ None。
+
+    自分が起動したプロセスを、あとで同じものだと確かめるために使う。
+    プロセスがもう無いとき（PID が使い回されたときも）None。
+    """
+    if os.name != "nt" or int(pid) <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:  # noqa: BLE001 - ctypes が無い環境では照合できない
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD,
+            wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+    except (AttributeError, OSError):
+        return None
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return None
+    try:
+        created = wintypes.FILETIME()
+        exited = wintypes.FILETIME()
+        kernel = wintypes.FILETIME()
+        user = wintypes.FILETIME()
+        if not kernel32.GetProcessTimes(
+                handle, ctypes.byref(created), ctypes.byref(exited),
+                ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        ticks = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        when = ticks / 1e7 - 11644473600.0  # FILETIME → UNIX 時間
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buffer))
+        exe = ""
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            exe = buffer.value
+        return {"pid": int(pid), "created": when, "exe": exe}
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _launch_record(process: Any, bat: Path) -> dict[str, Any]:
+    """起動したプロセスの記録。あとで「同じものか」を照合できるようにする。"""
+    info = _process_info(getattr(process, "pid", 0)) or {}
+    return {
+        "pid": int(getattr(process, "pid", 0) or 0),
+        "exe": str(info.get("exe") or ""),
+        "created": info.get("created"),
+        "process": process,
+        "bat": str(bat),
+        "started_at": time.time(),
+    }
+
+
+def _still_ours(record: dict[str, Any]) -> bool:
+    """その PID が、いまも自分が起動したプロセスか（起動時刻と実行ファイルで照合）。"""
+    pid = int(record.get("pid") or 0)
+    if pid <= 0:
+        return False
+    info = _process_info(pid)
+    if info is None:
+        # 起動時刻を読めないときは、Popen の持ち手が生きていることだけを根拠にする。
+        # 持ち手が生きた同じプロセスを指しているので、PID の使い回しは起きない。
+        poll = getattr(record.get("process"), "poll", None)
+        return callable(poll) and poll() is None
+    wanted = str(record.get("exe") or "")
+    if wanted and os.path.basename(info.get("exe") or "").lower() \
+            != os.path.basename(wanted).lower():
+        return False
+    created = record.get("created")
+    if created is not None \
+            and abs(float(info.get("created") or 0) - float(created)) > 2.0:
+        return False
+    return True
+
+
 def ensure_server(
     server: str | None = None,
     *,
@@ -232,12 +330,15 @@ def ensure_server(
 
     戻り値は「自分で起動したか」。呼んだ側が、終了時に止めてよいかを決められる。
     起動した場合は ComfyUI の窓を前に出さない（``CREATE_NO_WINDOW``）。
+    自分で起動したプロセスは、サーバーの URL ごとに覚えておき、
+    :func:`release_server` で解放できるようにする。
     """
-    if ready(server):
+    base = server_url(server)
+    if ready(base):
         return False
     if not launch:
         raise IllustrationError(
-            f"ComfyUI が動いていません（{server_url(server)}）。\n"
+            f"ComfyUI が動いていません（{base}）。\n"
             f"  {COMFY_HOME}\\{COMFY_BAT} を起動してから、もう一度実行してください"
         )
     home = Path(COMFY_HOME)
@@ -253,7 +354,7 @@ def ensure_server(
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     log = home / "r10_comfy_launch.log"
     with open(log, "ab") as out:
-        subprocess.Popen(  # noqa: S603 - この PC の決まったバッチ
+        process = subprocess.Popen(  # noqa: S603 - この PC の決まったバッチ
             ["cmd.exe", "/c", str(bat)],
             cwd=str(home),
             stdout=out,
@@ -261,15 +362,195 @@ def ensure_server(
             stdin=subprocess.DEVNULL,
             creationflags=flags,
         )
+    _LAUNCHED[base] = _launch_record(process, bat)
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
-        if ready(server):
+        if ready(base):
             return True
         time.sleep(2.0)
+    # 起動したのに応答しないものは、こちらのものなので片付けてから失敗を伝える。
+    release_server(base)
     raise IllustrationError(
         f"ComfyUI を起動しましたが、{wait:.0f} 秒たっても応答しません"
-        f"（{server_url(server)}）。ログ: {log}"
+        f"（{base}）。ログ: {log}"
     )
+
+
+def release_server(
+    server: str | None = None,
+    *,
+    stop_process: bool = True,
+) -> dict[str, Any]:
+    """自分が起動した ComfyUI を解放する（モデルを降ろし、プロセスを止める）。
+
+    :func:`ensure_server` が起動したものだけを対象にする。もともと動いていた
+    ComfyUI には何もしない（ほかの人の使用を壊さない。P31）。止める前に、
+    起動時刻と実行ファイルを照合し、同じプロセスだと確かめたものだけを止める。
+    失敗しても例外は出さない（finally から呼べるように）。戻り値は何をしたか。
+    """
+    base = server_url(server)
+    record = _LAUNCHED.pop(base, None)
+    if record is None:
+        return {"server": base, "launched": False, "freed": False,
+                "stopped": False, "pid": None}
+
+    freed = False
+    try:
+        payload = json.dumps(
+            {"unload_models": True, "free_memory": True}).encode()
+        # ComfyUI の /free は 200 と空の本文を返す（JSON ではない）。raw で受ける。
+        _api(base, "/free", payload, raw=True, timeout=30.0)
+        freed = True
+    except (urllib.error.URLError, OSError, ValueError):
+        pass  # もう落ちている・応答しない。止める側で片付ける
+
+    pid = int(record.get("pid") or 0)
+    stopped = False
+    if stop_process and pid > 0 and _still_ours(record):
+        try:
+            done = subprocess.run(  # noqa: S603 - 自分が起動したプロセスの停止
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=30,
+                creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                               if os.name == "nt" else 0),
+            )
+            stopped = getattr(done, "returncode", 1) == 0
+        except (OSError, subprocess.SubprocessError):
+            stopped = False
+        process = record.get("process")
+        wait = getattr(process, "wait", None)
+        if callable(wait):
+            try:
+                wait(timeout=10)
+            except Exception:  # noqa: BLE001 - 待てなくても記録は返す
+                pass
+    return {"server": base, "launched": True, "freed": freed,
+            "stopped": stopped, "pid": pid or None}
+
+
+def queue_state(server: str | None = None, *, timeout: float = 10.0) -> dict[str, int] | None:
+    """ComfyUI の /queue を読み、実行中・待ちの件数を返す。読めなければ None。
+
+    /free でモデルを降ろす前に「ほかの生成が動いていないか」を確かめるのに使う。
+    """
+    try:
+        reply = _api(server_url(server), "/queue", timeout=timeout)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    if not isinstance(reply, dict):
+        return None
+    return {
+        "running": len(reply.get("queue_running") or []),
+        "pending": len(reply.get("queue_pending") or []),
+    }
+
+
+def gpu_memory() -> dict[str, int] | None:
+    """nvidia-smi で GPU の使用・合計・空き（MiB）を読む。読めなければ None。
+
+    解放の前後を残して、本当に空いたかを人と次の判断が確かめられるようにする。
+    """
+    if os.name != "nt" and not shutil.which("nvidia-smi"):
+        return None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        done = subprocess.run(  # noqa: S603 - この PC の決まった道具
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=flags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(done, "returncode", 1) != 0:
+        return None
+    used_total: list[tuple[int, int]] = []
+    for line in (done.stdout or "").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            used_total.append((int(float(parts[0])), int(float(parts[1]))))
+        except ValueError:
+            continue
+    if not used_total:
+        return None
+    used = sum(item[0] for item in used_total)
+    total = sum(item[1] for item in used_total)
+    return {"used_mib": used, "total_mib": total,
+            "free_mib": total - used, "count": len(used_total)}
+
+
+def free_models(
+    server: str | None = None,
+    *,
+    require_empty: bool = True,
+    measure: bool = True,
+    settle: float = 0.6,
+    tries: int = 3,
+) -> dict[str, Any]:
+    """もともと動いていた ComfyUI から、モデルだけを降ろす（プロセスは止めない）。
+
+    自分で起動したときは :func:`release_server` がモデルもプロセスも片付ける。
+    ここは、使い回した ComfyUI が読み込んだままのモデルを、作業の終わりに
+    降ろすため（2026-11-24 の Shorts が空き不足で止まった原因。P42）。
+    動いているプロセスには触らない（P31）。
+
+    降ろす前に ``/queue`` を読み、実行中・待ちが残っていれば降ろさない
+    （``require_empty``）。失敗しても例外は出さず、何をしたかを返す。
+    戻り値の ``freed`` は /free が通ったか、``reason`` は通らなかった理由、
+    ``gpu`` は前後の使用量（測れるとき）。``stopped`` は常に False（止めない）。
+    """
+    base = server_url(server)
+    result: dict[str, Any] = {
+        "server": base, "launched": False, "freed": False, "stopped": False,
+        "pid": None, "reason": "", "queue": None, "gpu": None,
+    }
+    queue = queue_state(base)
+    result["queue"] = queue
+    if queue is None:
+        result["reason"] = "queue_unreadable"
+        return result
+    if require_empty and (queue["running"] or queue["pending"]):
+        result["reason"] = "queue_busy"
+        return result
+
+    before = gpu_memory() if measure else None
+    try:
+        payload = json.dumps(
+            {"unload_models": True, "free_memory": True}).encode()
+        # ComfyUI の /free は 200 と空の本文を返す（JSON ではない）。raw で受ける。
+        _api(base, "/free", payload, raw=True, timeout=30.0)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        result["reason"] = f"free_failed: {exc}"
+        result["gpu"] = {"before": before, "after": None}
+        return result
+
+    result["freed"] = True
+    result["reason"] = "freed"
+    after = None
+    if measure:
+        # /free のあと、VRAM が実際に戻るまで少し時間がかかることがある。
+        # 減ったと読めたらそこで止め、読めなければ数回だけ測り直す。
+        rounds = max(1, int(tries))
+        for attempt in range(rounds):
+            if settle and attempt:
+                time.sleep(settle)
+            after = gpu_memory()
+            if before and after and after["used_mib"] < before["used_mib"]:
+                break
+    result["gpu"] = {
+        "before": before,
+        "after": after,
+        "reduced": (None if not before or not after
+                    else after["used_mib"] < before["used_mib"]),
+    }
+    return result
 
 
 def generate(
@@ -416,6 +697,9 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"ComfyUI の URL（既定 {DEFAULT_SERVER}、環境変数 {SERVER_ENV}）")
     parser.add_argument("--launch", action="store_true",
                         help="ComfyUI が動いていなければ起動する")
+    parser.add_argument("--keep", action="store_true",
+                        help="--launch で起動した ComfyUI を終了時に残す"
+                             "（既定はモデルを降ろしてプロセスを止める）")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help="1枚あたりに待つ秒数")
     args = parser.parse_args(argv)
@@ -423,66 +707,72 @@ def main(argv: list[str] | None = None) -> int:
     if bool(args.prompt) == bool(args.prompts):
         parser.error("--prompt か --prompts のどちらか一方を指定してください")
 
+    started = False
     if args.launch:
         started = ensure_server(args.server)
         if started:
             print(f"ComfyUI を起動しました（{server_url(args.server)}）", file=sys.stderr)
 
-    if args.prompt:
+    try:
+        if args.prompt:
+            try:
+                result = generate(
+                    args.prompt, args.out,
+                    negative=args.negative or NEGATIVE,
+                    width=args.width or (HEADER_WIDTH if args.header else DEFAULT_WIDTH),
+                    height=args.height or (HEADER_HEIGHT if args.header else DEFAULT_HEIGHT),
+                    seed=args.seed, steps=args.steps or DEFAULT_STEPS,
+                    server=args.server, timeout=args.timeout)
+            except IllustrationError as exc:
+                print(f"✗ {exc}", file=sys.stderr)
+                return 1
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        prompts_path = Path(args.prompts)
         try:
-            result = generate(
-                args.prompt, args.out,
-                negative=args.negative or NEGATIVE,
-                width=args.width or (HEADER_WIDTH if args.header else DEFAULT_WIDTH),
-                height=args.height or (HEADER_HEIGHT if args.header else DEFAULT_HEIGHT),
-                seed=args.seed, steps=args.steps or DEFAULT_STEPS,
-                server=args.server, timeout=args.timeout)
+            defaults, images = _load_prompts(prompts_path)
         except IllustrationError as exc:
             print(f"✗ {exc}", file=sys.stderr)
             return 1
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
-
-    prompts_path = Path(args.prompts)
-    try:
-        defaults, images = _load_prompts(prompts_path)
-    except IllustrationError as exc:
-        print(f"✗ {exc}", file=sys.stderr)
-        return 1
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    failed = 0
-    for item in images:
-        slug = str(item.get("slug") or "").strip()
-        prompt = str(item.get("prompt") or "").strip()
-        if not slug or not prompt:
-            print(f"✗ {prompts_path}: slug か prompt が空の項目があります", file=sys.stderr)
-            failed += 1
-            continue
-        if args.only and slug not in args.only:
-            continue
-        destination = out_dir / f"{slug}.png"
-        default_width = args.width or defaults.get("width") or (
-            HEADER_WIDTH if args.header else DEFAULT_WIDTH)
-        default_height = args.height or defaults.get("height") or (
-            HEADER_HEIGHT if args.header else DEFAULT_HEIGHT)
-        try:
-            result = generate(
-                prompt, destination,
-                negative=str(item.get("negative") or args.negative
-                             or defaults.get("negative") or NEGATIVE),
-                width=int(item.get("width") or default_width),
-                height=int(item.get("height") or default_height),
-                seed=args.seed if args.seed is not None else item.get("seed"),
-                steps=int(item.get("steps") or args.steps
-                          or defaults.get("steps") or DEFAULT_STEPS),
-                server=args.server, timeout=args.timeout)
-        except IllustrationError as exc:
-            print(f"✗ {slug}: {exc}", file=sys.stderr)
-            failed += 1
-            continue
-        print(json.dumps({"slug": slug, **result}, ensure_ascii=False), flush=True)
-    return 1 if failed else 0
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        failed = 0
+        for item in images:
+            slug = str(item.get("slug") or "").strip()
+            prompt = str(item.get("prompt") or "").strip()
+            if not slug or not prompt:
+                print(f"✗ {prompts_path}: slug か prompt が空の項目があります",
+                      file=sys.stderr)
+                failed += 1
+                continue
+            if args.only and slug not in args.only:
+                continue
+            destination = out_dir / f"{slug}.png"
+            default_width = args.width or defaults.get("width") or (
+                HEADER_WIDTH if args.header else DEFAULT_WIDTH)
+            default_height = args.height or defaults.get("height") or (
+                HEADER_HEIGHT if args.header else DEFAULT_HEIGHT)
+            try:
+                result = generate(
+                    prompt, destination,
+                    negative=str(item.get("negative") or args.negative
+                                 or defaults.get("negative") or NEGATIVE),
+                    width=int(item.get("width") or default_width),
+                    height=int(item.get("height") or default_height),
+                    seed=args.seed if args.seed is not None else item.get("seed"),
+                    steps=int(item.get("steps") or args.steps
+                              or defaults.get("steps") or DEFAULT_STEPS),
+                    server=args.server, timeout=args.timeout)
+            except IllustrationError as exc:
+                print(f"✗ {slug}: {exc}", file=sys.stderr)
+                failed += 1
+                continue
+            print(json.dumps({"slug": slug, **result}, ensure_ascii=False), flush=True)
+        return 1 if failed else 0
+    finally:
+        if started and not args.keep:
+            release_server(args.server)
 
 
 if __name__ == "__main__":

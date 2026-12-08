@@ -363,6 +363,10 @@ def test_a_handle_with_a_body_digit_stuck_to_it_still_matches():
     from r10.engine import _same_posted_handle
 
     assert _same_posted_handle("morusukochan", ["morusukochan8"])  # 実測の読み
+    # 本文が「1%」で始まると「@morusukochan1」と読む（実測 2026-11-13、D-090）。
+    # 寄せると 1 が l になって落としていた
+    assert _same_posted_handle("morusukochan", ["morusukochan1"])
+    assert _same_posted_handle("nicchi1075920", ["niCChi1075920"])
     assert _same_posted_handle("morusukochan", ["morusukochan"])
     assert not _same_posted_handle("moru", ["moru_novel"])  # 別の ID は通さない
     assert not _same_posted_handle("morusukochan", ["morusukochan2x"])
@@ -435,6 +439,14 @@ STATUS_PAGE = [Box("考0えShowごとtranslationを星のよう", 620, 220, 150,
                Box("に宇宙へ浮かべて、", 775, 241, 139, 17)]
 
 
+def _started_just_before(runner, url=STATUS, seconds=5.0):
+    """実行の始まりを、``url`` の投稿の ``seconds`` 秒前にする（URL の ID の時刻と比べる）。"""
+    from r10.engine import status_time
+
+    runner.wall = lambda: status_time(url) - seconds
+    return runner
+
+
 def _run_opening(tmp_path, *, search, status_page=STATUS_PAGE, lands=STATUS + "?s=20"):
     """検索のページで投稿を押すと、アドレス欄が ``lands`` になり、``status_page`` が出る。"""
     from tests.test_judge_steps import build, write
@@ -442,6 +454,7 @@ def _run_opening(tmp_path, *, search, status_page=STATUS_PAGE, lands=STATUS + "?
     opened = {"page": ""}
     runner, hands = build(lambda _n: list(status_page if opened["page"] == "status"
                                           else search.get(opened["page"], [])))
+    _started_just_before(runner)
     pasted = hands.paste
 
     def paste(text_):
@@ -498,6 +511,7 @@ def test_the_post_is_pressed_only_after_it_stops_moving(tmp_path):
     frames = {1: _merged("now", y=211)}  # 札の絵が出る前
     runner, hands = build(lambda n: list(STATUS_PAGE if clicked else
                                          frames.get(n, _merged("now", y=400))))
+    _started_just_before(runner)
     clicked = []
     pasted = hands.paste
 
@@ -526,6 +540,7 @@ def test_a_wrong_post_opened_once_is_left_and_looked_for_again(tmp_path):
     runner, hands = build(lambda _n: list(
         search if pages["now"] == "search" else
         other_post if pages["now"] == wrong else STATUS_PAGE))
+    _started_just_before(runner)
     pasted = hands.paste
 
     def paste(text_):
@@ -624,6 +639,201 @@ def _run_frames(tmp_path, text, frames, *, default, **inputs):
     runner, hands = build(lambda n: list(frames.get(n, default)))
     scenario = load_scenario(write(tmp_path, text))
     return runner.run(scenario, inputs), hands
+
+
+# ---------------------------------------------------------------------------
+# D-090: 「いま」かを URL の ID の時刻で確かめる・OCR の読み違いを寄せる
+# ---------------------------------------------------------------------------
+
+# 実測（2026-11-13 07:32 の もるすこ の投稿。スイが撮ったプロフィールの画面
+# observation-profile.png を Windows OCR で読んだまま）。名前・@ID・時刻の行と
+# 本文の 1 行目が字ごとに交ざり、時刻「6分」の前に本文の「、」がついて
+# 「、6分今日13日から…」になった。これで時刻が読めず、4 日続けて
+# outcome_unknown になった。
+MORUSUKO_1113_BODY = (
+    "食料品の消費税を1%にする法案が、今日13日から参院の特別委員会で質疑に入る。"
+    "高市首相が出席し、3時間。所得連動型の給付の詳細は示されないまま、公明は年収の"
+    "下限を53万円に下げろと要求。与党は日本保守党を足しても2議席足りない。"
+    "中身を決めないまま、審議だけが進むのか。")
+MORUSUKO_1113_TODAY = [
+    Box("、6分今日13日から参院の持別委員会で笛疑に", 893, 347, 313, 40),
+    Box("食もる料す品のこち消ゃ費ん税を@morusukochan1%にする法案が・", 639, 348, 253, 39),
+    Box("高市首相が出席し、", 689, 394, 136, 16),
+    Box("3時問。", 838, 394, 47, 16),
+    Box("所得連動型の給付の詳細は示されないま", 895, 394, 297, 16),
+    Box("入る。", 639, 395, 39, 15),
+]
+# 同じ画面の 2 つ下、2026-11-11 の投稿。書き出しが似ていて（食料品の消費税を
+# 8%から1%にする法案が…）、書き出しの字の 8 割が順に読める。今回の投稿と
+# 取り違えてはいけない（会社のやり方 P24）。
+MORUSUKO_1111_PAST = [
+    Box("11月1", 896, 730, 39, 15), Box("日", 949, 730, 12, 15),
+    Box("もるすこちゃん", 639, 731, 115, 15), Box("@morusukochan", 760, 731, 122, 15),
+    Box("・", 887, 738, 2, 2),
+    Box("食高料市首品の相消が費出税席をし8、", 639, 754, 141, 39),
+    Box("%実か質ら審1%議にはす13る日法の案特が別、委今員日会かからら参の院見て通審し嶬。",
+        780, 754, 333, 39),
+    Box("入与り党すはる参。院", 1113, 755, 88, 38),
+    Box("では少数で、", 639, 800, 88, 16),
+]
+# 実物の URL（ID の時刻はそれぞれ 2026-11-12 22:32:41Z ごろ・2026-11-10 22:45Z ごろ
+# に合わせた作りの ID）。2121733079417151654 は 2026-11-15 07:32 の実物。
+MORUSUKO_REAL = "https://x.com/morusukochan/status/2121733079417151654"
+
+
+def _snowflake(handle: str, when: float) -> str:
+    from r10.engine import X_EPOCH_MS
+
+    return f"https://x.com/{handle}/status/{(int(when * 1000) - X_EPOCH_MS) << 22}"
+
+
+def test_the_time_inside_a_post_url_is_read_from_its_id():
+    """実物（2026-11-15 07:32 JST の もるすこ の投稿）の ID から、投稿の時刻が出る。"""
+    from datetime import datetime, timezone
+
+    from r10.engine import status_time
+
+    posted = datetime.fromtimestamp(status_time(MORUSUKO_REAL), timezone.utc)
+    assert posted.strftime("%Y-%m-%d %H:%M:%S") == "2026-11-14 22:32:40"
+    assert status_time(MORUSUKO_REAL + "?s=20") == status_time(MORUSUKO_REAL)
+    assert status_time("https://x.com/morusukochan") is None
+    assert abs(status_time(_snowflake("a", 1_800_000_000.5)) - 1_800_000_000.5) < 0.002
+
+
+def test_a_post_whose_time_cannot_be_read_is_still_a_candidate():
+    """時刻が読めなくても候補には上がる（開いて ID で確かめる）。ただ、時刻を見る
+    find_posted は、これまでどおり「いま」とは言わない。"""
+    from r10.engine import find_posted, posted_candidates, posted_head
+    from r10.types import Screen
+
+    head = posted_head(MORUSUKO_1113_BODY)
+    screen = Screen.of(MORUSUKO_1113_TODAY + MORUSUKO_1111_PAST)
+    seen, found = posted_candidates(screen, None, head, "morusukochan")
+    assert seen and len(found) == 2
+    # 上（新しい）から。どちらも時刻は「いま」と読めない
+    assert [box.text for box, _fresh in found] == ["高市首相が出席し、",
+                                                   "食高料市首品の相消が費出税席をし8、"]
+    assert [fresh for _box, fresh in found] == [False, False]
+    assert find_posted(screen, None, head, "morusukochan")[:2] == (False, True)
+
+
+# 実測（2026-11-15 13:16、にっち のプロフィール。tools/nicchi-x-profile-20261115-1.png
+# を Windows OCR で読んだまま）。「｜」を「ー」、「ボ」を「ホ」、「ョ」を「コ」、
+# 「なぜ」を「なせ」と読み、書き出しの字の 8 割が順に読めず、投稿が見えているのに
+# 「書き出しの読める投稿が、ページに見つかりません」になった。
+NICCHI_1115_BODY = ("11/15｜ボジョレーヌーボーは、なぜ11月19日に解禁される？ "
+                    "決めているのはフランスの法令で、日付ではなく11月の第3木曜日。")
+NICCHI_1115_PROFILE = [
+    Box("nicchi", 661, 830, 42, 11), Box("@niCChi1075920", 708, 830, 114, 13),
+    Box("2m", 835, 830, 20, 11), Box("・", 827, 835, 3, 2),
+    Box("ー", 701, 850, 1, 15), Box("なせ11月19日に解禁される", 875, 850, 176, 14),
+    Box("決めているのは", 1071, 850, 104, 14), Box("ホジ", 710, 851, 28, 13),
+    Box("レーヌーホーは、", 757, 851, 107, 13), Box("?", 1056, 851, 8, 12),
+    Box("11/15", 660, 852, 33, 13), Box("コ", 742, 855, 9, 9),
+    Box("ンスの法令で、", 692, 870, 92, 14), Box("日付ではなく", 796, 870, 84, 14),
+    Box("11月の第3木曜日。", 884, 870, 117, 14),
+    Box("フ", 662, 872, 11, 11), Box("ラ", 677, 872, 11, 12),
+]
+
+
+def test_letters_ocr_confuses_are_folded_before_the_head_is_compared():
+    from r10.engine import _fold, find_posted, posted_head
+    from r10.types import Screen
+
+    assert _fold("ボジョレーヌーボー") == _fold("ホジヨレ一ヌ一ホー")
+    assert _fold("なぜ二礼二拍手") == _fold("なせニ礼ニ拍手")
+    assert _fold("11/15｜参拝") == _fold("1115参拝")
+    head = posted_head(NICCHI_1115_BODY)
+    confirmed, matched, box = find_posted(Screen.of(NICCHI_1115_PROFILE), None, head,
+                                          "nicchi1075920")
+    assert (confirmed, matched) == (True, True)  # 「2m」は読めている
+    assert box is not None and "@" not in box.text
+    # 別の投稿の書き出しは、寄せても通らない
+    other = posted_head("11/15｜参拝は、なぜ二礼二拍手一礼？ 古来の作法ではなく")
+    assert find_posted(Screen.of(NICCHI_1115_PROFILE), None, other,
+                       "nicchi1075920")[:2] == (False, False)
+
+
+def _run_morusuko(tmp_path, screens, landings, *, started):
+    """もるすこの一覧で投稿を押すと、押した所ごとに ``landings`` の URL に移る。
+
+    ``screens(押した回数)`` が、そのときの一覧の読み。
+    """
+    from tests.test_judge_steps import build, write
+
+    page = {"now": "list"}
+    clicks: list = []
+
+    def look(_n):
+        if page["now"] == "list":
+            return list(screens(len(clicks)))
+        return [Box(MORUSUKO_1113_BODY[:24], 620, 220, 300, 20)]  # 開いた投稿のページ
+
+    runner, hands = build(look)
+    runner.wall = lambda: started
+    pasted = hands.paste
+
+    def paste(text_):
+        pasted(text_)
+        hands.clipboard = text_
+        page["now"] = "list"
+
+    def click(x, y, **_kw):
+        clicks.append((x, y))
+        hit = [url for (bx, by), url in landings.items() if abs(bx - x) < 5 and abs(by - y) < 5]
+        assert hit, (x, y)
+        hands.clipboard = page["now"] = hit[0]
+
+    hands.paste, hands.click = paste, click
+    text = POSTED_URL.replace("openceo2025", "morusukochan").replace("timeout: 20",
+                                                                     "timeout: 60")
+    outcome = runner.run(load_scenario(write(tmp_path, text)), {"本文": MORUSUKO_1113_BODY})
+    return outcome, clicks
+
+
+# 一覧で押す所（本文の 1 行目の字。@ID・時刻の行ではない）
+TODAY_SPOT = MORUSUKO_1113_TODAY[2].center   # 「高市首相が出席し、」
+PAST_SPOT = MORUSUKO_1111_PAST[5].center     # 「食高料市首品の…」
+STARTED = 1_794_000_000.0
+NEW_URL = _snowflake("morusukochan", STARTED + 9)  # ctrl+enter は始まりの数秒あと
+OLD_URL = _snowflake("morusukochan", STARTED - 2 * 86400)
+
+
+def test_the_new_post_is_confirmed_by_the_time_in_its_url_when_the_screen_time_is_unread(
+        tmp_path):
+    """2026-11-13 の画面そのまま: 時刻は読めないが、開いた URL の ID が実行の
+    始まりより後なので、今回の投稿として URL を返す（outcome_unknown にしない）。"""
+    outcome, clicks = _run_morusuko(
+        tmp_path, lambda _c: MORUSUKO_1113_TODAY + MORUSUKO_1111_PAST,
+        {TODAY_SPOT: NEW_URL, PAST_SPOT: OLD_URL}, started=STARTED)
+    assert outcome.ok, outcome.failed[0].detail if outcome.failed else ""
+    assert outcome.outputs == {"投稿のURL": NEW_URL}
+    assert clicks == [TODAY_SPOT]
+
+
+def test_a_similar_past_post_is_opened_but_never_returned(tmp_path):
+    """今回の投稿がまだ一覧に無く、書き出しの似た前の投稿（2026-11-11）だけが見える。
+    開いて ID の時刻が実行の始まりより前と分かったら、その URL は返さない（P24）。"""
+    outcome, clicks = _run_morusuko(tmp_path, lambda _c: MORUSUKO_1111_PAST,
+                                    {PAST_SPOT: OLD_URL}, started=STARTED)
+    assert not outcome.ok
+    failed = outcome.failed[0]
+    assert failed.reason == "not_confirmed" and "投稿し直さず" in failed.detail
+    assert "前の投稿" in failed.detail
+    assert outcome.outputs.get("投稿のURL") is None
+    assert clicks == [PAST_SPOT]  # 同じ前の投稿を何度も開き直さない
+
+
+def test_after_a_past_post_the_new_post_above_it_is_taken(tmp_path):
+    """前の投稿を開いて戻ったら、今回の投稿が上に載っていた。前の投稿は飛ばし、
+    今回の投稿を開いて URL を返す。"""
+    outcome, clicks = _run_morusuko(
+        tmp_path,
+        lambda c: MORUSUKO_1113_TODAY + MORUSUKO_1111_PAST if c else MORUSUKO_1111_PAST,
+        {TODAY_SPOT: NEW_URL, PAST_SPOT: OLD_URL}, started=STARTED)
+    assert outcome.ok, outcome.failed[0].detail if outcome.failed else ""
+    assert outcome.outputs == {"投稿のURL": NEW_URL}
+    assert clicks == [PAST_SPOT, TODAY_SPOT]
 
 
 GONE = """

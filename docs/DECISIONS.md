@@ -3363,3 +3363,249 @@ Python は起動時に `r10.engine` を読み込むので、ソースを直し�
 古い engine で走る（11/11 07:45 の実行がこれで、直した文面も止まった画面も出なかった）。
 11/11 07:52 に Studio を起動し直し、新しい engine が読み込まれた。**直しが効くのは
 再起動のあとから**で、ソースとテストの成功だけでは確かめたことにならない。
+
+## D-090 載った投稿が「いま」かは、画面の時刻ではなく投稿の URL の ID の時刻で決める
+
+**起きたこと**: 2026-11-12〜15 の もるすこ の毎朝の投稿（と にっち の X）で、投稿欄は
+閉じて送信は済んだのに、step 12 の `verify_posted` が「書き出しの読める投稿はありましたが、
+@morusukochan のいまの投稿（now・N 秒・数分以内）とは確かめられませんでした」で止まり、
+Publisher の記録は毎回 outcome_unknown になった（例: `runs/20261115_073234_X_投稿する`、
+実物は https://x.com/morusukochan/status/2121733079417151654 、11/15 07:32）。
+
+**原因**:
+- 見出しの行の時刻（「2分」など）を、OCR が本文の字と交ぜて 1 つの箱に読む
+  （実測 11/13:「、6分今日13日から…」）。`_recent` が時刻と読めず、載った投稿を
+  「いまの投稿ではない」として捨てていた
+- 交ぜて読んだ箱が 1px 上にあると、見出しを探す横の範囲がその箱を基にずれ、左の
+  @ID の箱が範囲の外に出て「@ID が無い」でも落としていた
+- 本文に数字が続くと（「@morusukochan1%に…」）、比べる前に寄せた字で数字かを見て、
+  @ID を落としていた
+- OCR の読み違い（ボジョレー→ホジ/コ/レー、二礼二拍手→ニ礼ニ抱手、なぜ→なせ、｜→ー）で
+  書き出しが 8 割に届かないことがあった（にっち）
+
+**決めたこと**:
+- 開いて URL を読む `verify_posted`（`as` あり・`recent: true`）は、画面の時刻が読めない
+  投稿も候補にして開き、**URL の ID（Snowflake）の時刻**がこの実行の始まり −
+  `POSTED_SKEW`（15 秒）以降かで「今回の投稿」かを決める。時刻の読めた投稿を先に試す
+- ID の時刻が実行の始まりより前なら、それは書き出しの似た**前の投稿**（P24）。その URL は
+  返さず、押した本文の字を覚えて飛ばし、一覧に戻って次を探す（`OPEN_TRIES` 2→3）。
+  前の投稿しか開けなかったら not_confirmed で止め、文に「開いたのは前の投稿」と書く
+- 見出しの横の範囲は 1 行目の**左端**から取る。@ID の後ろの数字は寄せる前の字で見る
+- 書き出しは `_fold` で読み違えやすい字・濁点・小さい字・記号を寄せてから比べる
+- 実行の始まりは時計の時刻（`Runner.wall`、UNIX 秒）で持つ。`clock` は経過を測る時計で
+  日時と比べられない
+
+**確かめたこと**: `tests/test_x_posting.py` に、11/15 の実物の ID から 07:32 が出ること、
+時刻が読めなくても ID で今回の投稿と確かめること、前の似た投稿は開いても返さないこと、
+前の投稿のあと上に載った今回の投稿を取ること、OCR の読み違いを寄せること、などを足した。
+通常テストは 1261 通過・4 スキップ。**実機ではまだ確かめていない**（次の投稿で確かめる。
+Studio を起動し直すまで古い engine で走る。D-089 の「稼働中のプロセス」）。
+
+## D-091 実行結果の窓は 1 枚だけにし、しばらくしたら閉じる。Publisher の実行では出さない
+
+**起きたこと**: 社長の報告（2026-11-15）「完了したという窓が閉じられなくて、それが何窓も
+たくさん出て、影が分厚くなるような状態になるぐらい出しっぱなしになっている」。
+Studio の `_finished` → `_show_result` が、実行のたびに「実行結果」の窓（完了しました／
+止まりました／中断しました）を出し、閉じなかった。Publisher の依頼で毎朝・毎時に投稿が
+走るので、人が見ないまま窓が重なっていった。
+
+**決めたこと**:
+- 新しい結果を出す前に、出ている「実行結果」の窓を全部閉じる（`Studio.close_results`）
+- 出した窓も `RESULT_LINGER_MS`（2 分）で閉じる。完了・止まった・中断のどれも同じ。
+  結果は「履歴」と `runs/` に残っている
+- Publisher の依頼で走らせた実行（人が待っていない）は、窓を出さない（前の窓は閉じる）
+- いま残っている窓は `tools/close-result-windows.ps1 -Close` で閉じる（r10 の python の、
+  題名が「実行結果」の窓だけ。付けなければ数えるだけ）
+
+**確かめたこと**: `tests/test_studio_agent.py` に 3 件（重ねて出しても 1 枚、時間が来たら
+止まった窓も閉じる、Publisher の実行では出さない）。2026-11-16 に片付けスクリプトを
+数えるだけで動かし、Studio（pid 59616）に 1 枚残っているのを確かめた。直しが効くのは
+Studio を起動し直したあとから。
+
+## D-092 自分で起動した ComfyUI は、使い終わったらモデルを降ろしてプロセスも止める
+
+**起きたこと**: 社長の依頼（2026-11-23 22:36）「GPUは何が占有している？…GPUは使い終わったら
+解放するように…openceoの仕組みから修正して」。調べると、13:02 に note の見出し画像のバッチ
+（`tools/note_header.py`）が `illustration.ensure_server(launch=True)` で ComfyUI（port 8189）を
+起動し、19:07 の生成後も残って約 7.4GB を保持した（使用 9308/12288 MiB）。そのため 20:30 と
+22:00 の Shorts 生成が空き不足（3032/2829 MiB、目安 4000）で 2 回見送りになった。
+
+**決めたこと**:
+- `illustration.ensure_server` は、自分で起動したプロセスをサーバー URL ごとに覚える
+  （pid・実行ファイル・起動時刻・Popen）。戻り値の bool は変えない
+- `illustration.release_server(server)` を追加。覚えている（自分が起動した）ときだけ、
+  ① `POST /free`（`unload_models`, `free_memory`）、② `taskkill /PID <pid> /T /F` で
+  cmd と子の python を止める。止める前に起動時刻と実行ファイルを照合し、同じプロセスと
+  確かめたものだけ止める（P31。もともと動いていた ComfyUI には何もしない）
+- `POST /free` は 200 と空の本文を返す（JSON ではない）ので、本文は読まずに成功とする
+- `tools/note_header.py` の `generate` は try/finally にし、生成の成功・失敗・例外の
+  どれでも解放する（起動した場合だけ）。illustration の CLI も `--launch` で起動したら
+  終了時に解放し、`--keep` を付けたときだけ残す
+- 起動がタイムアウトしたときも、自分で片付けてから例外にする
+
+**確かめたこと**: `tests/test_illustration.py` と `tests/test_note_header.py` に、起動時の
+`/free`＋停止、起動していない場合は何もしない、PID が別人なら止めない、起動タイムアウトの
+片付け、CLI の解放・`--keep`・失敗時の解放、note_header の成功・失敗時の解放を追加
+（27 passed）。全体は 1290 passed・8 skipped・1 failed（`test_judge_revive` の既存失敗。
+単独でも落ちる）。実測（2026-11-24 未明、既存の ComfyUI pid 6980 は止めず、別ポート 8190・
+別ユーザーディレクトリで）: 起動 1829→2087 MiB、生成後 10190 MiB、解放後 1554 MiB
+（`stopped: true`、ポートも閉じた）。`/free` の空本文を JSON として読んでいたため最初は
+`freed: false` と記録したが、修正後の再確認では起動 1526→1795 MiB、解放後 1498 MiB、
+`freed: true`・`stopped: true`。ログは `operations/gpu-release-20261124-generate.log` と
+`operations/gpu-release-20261124-free.log`。
+
+**追記（2026-11-24）: 毎日バッチは1プロセスにまとめる**
+
+社長の指示（2026-11-24）「バッチを1プロセスにまとめる」。上の解放の修正で、単発の
+`generate` を8回呼ぶと1本ごとに ComfyUI を起動・解放し、モデルを読み込み直す
+（約3分×8回）ことになっていた。`tools/note_header.py` に `generate-batch` を足し、
+8記事ぶんの指定を JSON 1つで受けて、起動1回・解放1回でまとめて作る。
+
+- JSON は `[{"request_id", "slug", "prompt", "seed"?, "steps"?, "evidence"?}, ...]`
+  （`{"items": [...]}` でもよい）。`load_batch` が読む
+- `ensure_server(launch=True)` はバッチ全体で1回、`release_server()` も最後に1回だけ。
+  自分が起動したときだけ解放する（P31。もともと動いていた ComfyUI には触らない）
+- 1本の失敗（依頼フォルダ無し・slug 不正・prompt 空・生成失敗・declare 失敗）は、
+  その記事だけ `ok: false` にし、残りを続ける。最後に記事ごとの成否・画像パス・
+  エラーを JSON で出し、1本でも失敗なら終了コード2。失敗した記事は公開しない
+- ComfyUI を用意できないとき（起動失敗、`--launch` なしで未起動）は1本も作らず
+  終了コード2（無駄に GPU を起こさないよう、依頼フォルダと slug は起動前に見る）
+- 単発の `generate` / `check` の動きは変えない（`generate` は起動前に slug も
+  見るようになっただけ）
+- テスト: `tests/test_note_header.py` に8件追加（起動1回・解放1回、途中失敗でも
+  続行して解放、起動していないときは解放しない、declare が記事ごと、起動できない
+  ときは作らない、不正な記事の報告、JSON の読み方、CLI）。両ファイル 35 passed。
+  全体は 1298 passed・8 skipped・1 failed（`test_judge_revive` の既存失敗）
+- 実測（2026-11-24 00:59 JST 開始。GPU 空き 10644 MiB。既存の 8189 は止めず、
+  専用の 8190 で2記事）: GPU 起動前 1644 MiB → 生成中 約11.4GB → 解放後 1292 MiB。
+  `launched: true` が1回、`release: {freed: true, stopped: true, pid: 29852}` が1回。
+  1本目 51.2秒、2本目 36.2秒（モデルは1回だけ読み込み）。2本とも 1280×670・
+  rights confirmed・sha256 一致で declare され、終了コード0。解放後に 8190 は
+  応答なし、8189 はそのまま応答（触っていない）。ログは
+  `operations/nicchi-header-batch-20261124.log`、実測用の依頼は
+  `operations/header-batch-test-20261124/`（公開しない）
+- 手順は `docs/NICCHI_NOTE_HEADER.md` の「8本をまとめて作る（generate-batch）」
+
+**追記（2026-11-25）: 使い回した ComfyUI でも、終わりにモデルを降ろす**
+
+社長の質問（2026-11-24 23:25）「GPUはあいていなかったの？あいていないとしたら誰が占有して
+いた？」への調査と修正。11/24 20:30 の Shorts が空き不足（2,059〜2,293 MiB、目安 4,000
+未満）で止まったのは、**自前の ComfyUI（pid 6980、port 8189、`--lowvram`）に読み込まれた
+ままの Qwen モデル（約 7.4GB）** が占有していたため。
+
+- 11/23 13:02 に旧コードが起動した 8189 を、11/24 13:00 枠の `generate-batch` が
+  使い回してモデルを読み込んだ（1枚目 168.6 秒）。19:00 枠も使い回した。
+- `generate_batch` の解放は「自分が起動したとき」だけだった（`launched: false`、
+  `release: null`）ので、モデルを降ろさずに終了した。
+- 計算は 19:09 に終わっており、20:32〜20:36 の GPU 利用率は 3〜6%。Shorts の生成
+  プロセスも、ほかの社員や社長の作業でもなかった。にっちのパイプラインの残し。
+
+決めたこと:
+
+- `illustration.free_models(server)` を追加。`POST /free`
+  （`unload_models: true`, `free_memory: true`）でモデルだけ降ろす。プロセスは止めない（P31）
+- 降ろす前に `/queue` を読み、`queue_running` と `queue_pending` が 0 のときだけ降ろす。
+  ほかの生成が動いているときは降ろさない（`reason: queue_busy`）。読めなければ
+  `queue_unreadable` で降ろさない
+- 前後を `nvidia-smi` で測り、`gpu: {before, after, reduced}` を残す（P42）。`freed` は
+  /free が通ったか、`reason` は通らなかった理由
+- `tools/note_header.py` の `generate` と `generate_batch` は、自分が起動したときは
+  従来どおり `release_server`（`/free`＋プロセス停止）、使い回したときは、生成を
+  1本でも試みたなら `free_models` を finally で1回だけ呼ぶ。1本も描いていなければ
+  何もしない（`not_used`）
+- 結果に `release_mode`（`launched_stopped` / `reused_freed` / `reused_kept` /
+  `not_used`）と `release_reason` を出す。/free が失敗してもバッチの結果は返す
+  （`reused_kept`・`free_failed: …`）
+
+確かめたこと: `tests/test_illustration.py` と `tests/test_note_header.py` に11件追加
+（キューが空なら /free、前後の GPU、キューが混んでいれば降ろさない、キューが読めない、
+/free 失敗、nvidia-smi の読み方、使い回しのバッチ・単発で free、全部失敗でも free、
+1本も描かなければ触らない、free 失敗でも結果を返す）。両ファイル 46 passed。全体は
+1309 passed・8 skipped・1 failed（`test_judge_revive` の既知の失敗）。
+
+実測（2026-11-25 08:30 JST。既存 8189 にモデルが載ったままの状態から、`--launch` 付きの
+`generate-batch` で2本・steps 6）: `launched: false`・`release_mode: reused_freed`・
+`reason: freed`・`queue: {running: 0, pending: 0}`。GPU は解放前 9,409 MiB（空き 2,879）
+→ 解放直後 6,497 MiB（空き 5,791）、直後の再測定で 2,109 MiB（空き 9,976）。ComfyUI は
+200 で応答したまま（pid 6980 は止めていない）。1本目 33.4 秒・2本目 12.2 秒（モデルは
+読み込み済み）。2本とも 1280×670・rights confirmed で declare され、終了コード 0。
+ログは `operations/gpu-free-test-20261125.log`、実測用の依頼は
+`operations/gpu-free-test-20261125/`（公開しない）。同日 13:00 枠の note バッチから
+この動きで走る（20:30 の Shorts のためにモデルを残さない）。
+
+**運用ルール.** この決定の運用（対象・`release_mode` の読み方・毎回の確認・手動解放）は
+D-093 と [GPU_RELEASE.md](GPU_RELEASE.md) にまとめた。
+
+## D-093 GPUを使う仕事は、終わりに必ず解放し、結果に残して次の前に確かめる
+
+**起きたこと**: 社長の依頼（2026-11-25 07:05）「GPUを解放することをちゃんと明文化して
+次からも解放されるようにしてね」。D-092 で、自分で起動した ComfyUI はモデルを降ろして
+プロセスも止め、使い回した ComfyUI でもキューが空ならモデルだけ降ろすところまで実装した。
+2026-11-25 08:30 の実測（`reused_freed`・9,409→6,497 MiB）と、同日 13:00 枠の note バッチ
+（`reused_freed`・9,220→6,564 MiB）で、本番でも解放されることを確認した。ただし、ルールが
+D-092 の追記と手順書に分かれており、次に GPU を使う社員が「どこを見て、結果のどこで
+解放を確かめるか」を1か所で辿れなかった。
+
+**決めたこと**: D-092 の実装を、次の運用ルールとして明文化する。運用の1枚は
+[docs/GPU_RELEASE.md](GPU_RELEASE.md)。
+
+- GPU を使う仕事は、始める前に `reserve_foundation`（r10）で順番を取り、必要なモデルだけを
+  読み、終わったら（成功・失敗・例外のどれでも）必ず解放する。他人の GPU プロセスは
+  止めない（P31）
+- 対象は3つ。①ComfyUI の見出し画像（`tools/note_header.py`・`src/r10/illustration.py`）は、
+  自分で起動したら `release_server`（`POST /free`＋自分が起動した PID だけ `taskkill`）、
+  使い回したら `free_models`（`/queue` の running・pending が 0 のときだけ `POST /free`。
+  プロセスは止めない）。②r10 の judge llama-server は
+  [ON_DEMAND_MODELS.md](ON_DEMAND_MODELS.md) の on-demand ライフサイクル。
+  ③Shorts の H3/WanGP（`openceo-publisher/shorts`）は1本ごとの子プロセスが終わると
+  解放され、終了後に `nvidia-smi` で確かめる
+- 結果の `release_mode` は4値。`launched_stopped`（起動して止めた）/ `reused_freed`
+  （使い回してモデルを降ろした）/ `reused_kept`（降ろさなかった。`release_reason` に
+  `queue_busy`・`queue_unreadable`・`free_failed` など）/ `not_used`（1本も描いていない）。
+  `reused_kept` のときは次の GPU 仕事の前に `nvidia-smi` で空きを確かめ、
+  未確認を 0 と書かない
+- 毎回、仕事のあとに `release_mode` と `release.gpu`（before・after・reduced）と
+  `nvidia-smi` を見る。finally が走らなかったときの手動解放（`curl.exe` で `POST /free`、
+  `nvidia-smi` で再測定）も GPU_RELEASE.md に書く
+- 入口から辿れるようにする: README.md の docs 一覧、`docs/NICCHI_NOTE_HEADER.md`、
+  `docs/NOTE_PUBLISHING.md`、`docs/YOUTUBE_POSTING.md` から GPU_RELEASE.md を指す
+
+**確かめたこと**: 本番実測2件（上の 08:30 と 13:00 枠。ログ
+`operations/gpu-free-test-20261125.log` と
+`operations/nicchi-header-batch-20261125-1300.log`。13:00 枠は queue 0/0・
+`release.gpu.reduced: true`・`release_reason: freed` で、ComfyUI は応答したまま、
+pid 6980 は止めていない）。コードは変えていない。
+`python -m pytest tests/test_illustration.py tests/test_note_header.py` は 46 passed
+（全体の `tests/test_judge_revive.py` の既知の失敗は今回と無関係で、D-092 の時点でも
+単独で落ちていた）。
+
+## D-094 X改善案A — 単体ポストとその返信を、1本の依頼・1回の投稿操作で出す
+
+**起きたこと**: 社長の指示（2026-12-01）「にっちXの改善案Aを、今日から2週間のテストとして
+実装し、実行を始める」（承認の言葉「両方の最初の案（ヒカリ案1・リクA）を進めて」）。
+案A は、1日16本の告知のうち8本をリンクカードなしの単体ポストにし、note の実URL を
+「その投稿への自分のリプライ」に1本だけ置く。12月7日21:00 に中間サマリー。
+
+**決めたこと**（詳しくは [X_AB_20261201.md](X_AB_20261201.md)）:
+
+- 依頼の形（protocol）は変えない。単体ポストは `content.text` の中に目印
+  `<<リプライ>>` を1つ置き、走らせる直前に `inputs_for` が（1本目, リプライ）へ割る。
+  承認される本文にも目印が出るので、何がどこへ行くか読めば分かる
+- 目印があるときだけ `elements/x/リプライつきで投稿する`（新しい手順）を走らせる。
+  X の投稿欄で「＋（ポストを追加）」を押し、2本目に note の実URL を貼り、
+  **Ctrl+Enter 1回**で2本つづきのスレッドとして出す。戻れない一手は今までと同じ1回
+- 「＋」は文字では掴めない（OCR は Add another post を読まない。2026-12-01 実測）ので、
+  同じ拡大率で撮った絵（`ポストを追加.png`）で押す。2本目にカーソルが移ったことは、
+  貼ったあとの完全一致コピーで確かめる。2本できた目印はボタンが `Post all` に変わること
+- 画像つきの依頼（`media`）は今までどおり画像の手順のまま。目印があってもスレッドに
+  しない（画像を黙って落とさない）
+- 割り振りは各枠の中で交互（奇数本目＝単体、偶数本目＝従来）。`tools/x_ab_plan.py` が
+  その枠の plan を残し、1本ずつの実URL を `posts.jsonl` に残す
+- 計測は毎日22:00。X のポスト分析（Premium なしで Impressions / Profile visits /
+  Link clicks が読める。2026-12-01 実測）を1本ずつ撮り、読めた数字だけを
+  `operations/metrics/x-ab-20261201/daily/` に書く。読めない項目は null（0で埋めない）
+
+**確かめたこと**: 2026-12-01 08:5x、実機で投稿の手前まで通した（アカウント照合・1本目の
+完全一致・「＋」を絵で押す（一致度 1.00）・`Post all` を OCR で待つ・2本目の完全一致）。
+投稿はまだ（最初は同日13:00枠の1本目）。`python -m pytest tests/test_x_reply_posts.py
+tests/test_x_ab_plan.py` は 17 passed、Publisher の既存テスト 216 passed。

@@ -884,3 +884,78 @@ def test_a_voice_request_to_a_judge_without_ears_is_asked_in_writing(studio, mon
             break
         _t.sleep(0.02)
     assert started and started[0][2] == "OpenCEO で X に投稿して"
+
+
+# ---------------------------------------------------------------------------
+# D-091: 実行結果の窓は 1 枚だけ。重ねて残さない
+# ---------------------------------------------------------------------------
+
+
+def _results(studio) -> list:
+    from r10.studio.app import Result
+
+    return [w for w in studio.winfo_children() if isinstance(w, Result) and w.winfo_exists()]
+
+
+def test_a_new_result_closes_the_one_before(studio):
+    """実行のたびに「完了しました」が重なって、影が分厚くなった（社長の報告
+    2026-11-15）。新しい結果を出すときは、前の窓を閉じる。"""
+    from datetime import datetime
+
+    from r10.session import RunResult
+
+    studio.close_results()
+    for status in ("ok", "failed", "stopped", "ok"):
+        studio._show_result(RunResult("X.投稿する", datetime.now(), 1.0, status, status))
+        studio.update()
+    assert len(_results(studio)) == 1
+    assert studio.close_results() == 1
+    studio.update()
+    assert _results(studio) == []
+
+
+def test_a_result_window_closes_itself_after_a_while(studio, monkeypatch):
+    from datetime import datetime
+
+    import r10.studio.app as app_module
+    from r10.session import RunResult
+
+    studio.close_results()
+    later: list = []
+    real_after = app_module.Result.after
+
+    def after(self, ms, func=None, *args):
+        if ms == app_module.RESULT_LINGER_MS:
+            later.append(func)  # 時間が来たことにして、あとで呼ぶ
+            return "later"
+        return real_after(self, ms, func, *args)
+
+    monkeypatch.setattr(app_module.Result, "after", after)
+    studio._show_result(RunResult("X.投稿する", datetime.now(), 1.0, "failed", "x"))
+    studio.update()
+    assert len(_results(studio)) == 1 and len(later) == 1
+    later[0]()
+    studio.update()
+    assert _results(studio) == []  # 止まった実行の窓も残らない
+
+
+def test_a_run_for_publisher_shows_no_result_window(studio, monkeypatch):
+    """Publisher の依頼の実行は、人が待っていない。窓を出さず、前の窓も閉じる。"""
+    from datetime import datetime
+
+    from r10.session import RunResult
+
+    studio.close_results()
+    studio._show_result(RunResult("前の実行", datetime.now(), 1.0, "ok", "ok"))
+    studio.update()
+    assert len(_results(studio)) == 1
+    ended: list = []
+    monkeypatch.setattr(studio, "desk", SimpleNamespace(
+        end=lambda record, result, procedure: ended.append(result.status),
+        store=SimpleNamespace(get=lambda _id: SimpleNamespace(status="outcome_unknown"))),
+        raising=False)
+    studio._publication = (SimpleNamespace(request_id="20261115-morusuko-daily-x"), None)
+    studio._finished(RunResult("X.投稿する", datetime.now(), 1.0, "failed", "x"))
+    studio.update()
+    assert ended == ["failed"]
+    assert _results(studio) == []

@@ -86,21 +86,50 @@ WITH_IMAGE = {
                       ready_required=True, url_output="記事のURL",
                       url_prefix="https://note.com/{handle}/n/"),
 }
+# 単体ポスト（リンク無し）＋その返信（note の実URL）を、1回の Ctrl+Enter で
+# 2本つづきのスレッドとして出す手順（2026-12-01、X改善案A）。本文に目印
+# X_REPLY_MARKER があるときだけ、こちらを走らせる。戻れない一手は同じ Ctrl+Enter。
+WITH_REPLY = {
+    "x": Procedure(program="X/リプライつきで投稿する", element="x.リプライつきで投稿する",
+                   element_file="x/リプライつきで投稿する",
+                   url_output="投稿のURL", url_prefix="https://x.com/{handle}/status/"),
+}
 # 失敗の理由のうち、**何も送っていないなら**もう一度頼んでよいもの。
 RETRYABLE = ("wrong_window", "timeout", "not_found")
 
+# 2026-12-01 X改善案A（単体ポスト8本＋従来告知8本の2週間テスト）。
+# 単体ポストでは、note の実URL を「1本目への自分のリプライ」にだけ置く。
+# Publisher の依頼は content.text 1本なので、**本文の中に目印を1つ置き**、
+# 走らせる直前に2本へ割って要素へ渡す（依頼の形＝protocol は変えない）。
+# 承認される本文にも目印がそのまま出るので、何がどこへ行くかは読めば分かる。
+X_REPLY_MARKER = "\n\n<<リプライ>>\n\n"
+
+
+def is_reply_post(platform: str, text: str) -> bool:
+    """この依頼は「1本目＋その返信」のスレッドで出すか。"""
+    return platform == "x" and X_REPLY_MARKER in (text or "")
+
+
+def split_reply(text: str) -> tuple[str, str]:
+    """目印で本文を（1本目, リプライ）に割る。前後の空行は落とす。"""
+    main, _, reply = str(text).partition(X_REPLY_MARKER)
+    return main.rstrip(), reply.strip()
+
 
 def procedure_for(platform: str, *, existing: bool = False,
-                  media: bool = False) -> Procedure | None:
+                  media: bool = False, reply: bool = False) -> Procedure | None:
     if platform == "note" and existing:
         return EXISTING_NOTE
+    if reply and not media:
+        # 画像つきの依頼を黙ってスレッドの手順（画像を貼らない）に回さない。
+        return WITH_REPLY.get(platform)
     return (WITH_IMAGE if media else PROCEDURES).get(platform)
 
 
 def procedure_problem(root: Path, platform: str, *, existing: bool = False,
-                      media: bool = False) -> str:
+                      media: bool = False, reply: bool = False) -> str:
     """そのサービスの手順を、いま Publisher の依頼で走らせられない理由（無ければ空）。"""
-    procedure = procedure_for(platform, existing=existing, media=media)
+    procedure = procedure_for(platform, existing=existing, media=media, reply=reply)
     if procedure is None or not (root / "programs" / procedure.program / "program.r10").exists():
         return f"{platform} に投稿する手順が R10 にありません"
     if procedure.ready_required:
@@ -120,6 +149,9 @@ def has_procedure(root: Path, platform: str) -> bool:
 
 def inputs_for(record: Record) -> dict[str, Any]:
     inputs = {"アカウント": record.account_ref, "本文": record.text}
+    if is_reply_post(record.platform, record.text) and not record.media:
+        # 目印で（1本目, リプライ）に割って、要素へは2つに分けて渡す。
+        inputs["本文"], inputs["リプライ"] = split_reply(record.text)
     if record.media_copy:
         # 走らせる直前に確かめて R10 の記録の横に写した画像。元のファイルは使わない。
         copy = Path(record.media_copy)
@@ -148,6 +180,10 @@ def inputs_for(record: Record) -> dict[str, Any]:
 def secrets_of(record: Record) -> tuple[str, ...]:
     """ログで伏せる文字。本文そのものと、note なら貼って照合する形も。"""
     out = [record.text]
+    if is_reply_post(record.platform, record.text):
+        # 割った2本は本文そのものと違う文字列なので、それぞれも伏せる
+        # （貼り付けの記録に1本目・リプライがそのまま出てしまう）。
+        out += list(split_reply(record.text))
     if record.platform == "note" and record.text:
         from r10 import article
 
@@ -272,9 +308,10 @@ class Desk:
     # -- 受け口から --------------------------------------------------------
 
     def procedure_problem(self, platform: str, *, existing: bool = False,
-                          media: bool = False) -> str:
-        problem = procedure_problem(self.root, platform, existing=existing, media=media)
-        procedure = procedure_for(platform, existing=existing, media=media)
+                          media: bool = False, reply: bool = False) -> str:
+        problem = procedure_problem(self.root, platform, existing=existing, media=media,
+                                    reply=reply)
+        procedure = procedure_for(platform, existing=existing, media=media, reply=reply)
         if (problem and media and not existing and self.image_canary and procedure
                 and (self.root / "programs" / procedure.program / "program.r10").is_file()
                 and (self.root / "elements" / procedure.element_file / "element.yaml").is_file()):
@@ -308,7 +345,9 @@ class Desk:
             protocol.support(publication,
                              has_procedure=lambda p: self.procedure_problem(
                                  p, existing=bool(publication.content.get("existing_draft")),
-                                 media=bool(publication.media)))
+                                 media=bool(publication.media),
+                                 reply=is_reply_post(p, publication.text)
+                                 and not publication.media))
         except Refusal as refusal:
             if refusal.status == "manual_required":
                 record = self.store.remember_refusal(publication, refusal)
@@ -481,11 +520,16 @@ class Desk:
                     "code": refusal.code, "retryable": False, "message": refusal.message})
                 return None
         procedure = procedure_for(record.platform, existing=bool(record.existing_draft),
-                                  media=bool(record.media))
+                                  media=bool(record.media),
+                                  reply=is_reply_post(record.platform, record.text)
+                                  and not record.media)
         account = self.accounts_get(record.account_ref)
         if procedure is None or self.procedure_problem(record.platform,
                                                        existing=bool(record.existing_draft),
-                                                       media=bool(record.media)):
+                                                       media=bool(record.media),
+                                                       reply=is_reply_post(record.platform,
+                                                                           record.text)
+                                                       and not record.media):
             self.store.finish(record, "manual_required", error={
                 "code": "no_procedure", "retryable": False,
                 "message": f"{record.platform} に投稿する手順が R10 にありません"})

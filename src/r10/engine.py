@@ -986,6 +986,7 @@ class Runner:
         on_begin: "Callable[[Step], None] | None" = None,
         judge: "Any | None" = None,
         situation: "Callable[[], Any] | None" = None,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self.eyes = eyes
         self.hands = hands
@@ -996,6 +997,10 @@ class Runner:
         self.ask = ask
         self.log = log or (lambda _: None)
         self.clock = clock
+        # 時計の時刻（UNIX 秒）。投稿の URL の ID に入っている時刻と比べる（D-090）。
+        # clock は経過を測る時計で、日時とは比べられない。
+        self.wall = wall
+        self._run_wall: float | None = None
         self.sleeper = sleeper
         self.activate_windows = activate_windows
         # Pinning "now" makes a run reproducible: ${today} is otherwise read
@@ -1575,6 +1580,12 @@ class Runner:
         ``handle`` の ``/status/`` の URL になったこと・そのページに書き出しが
         読めることを確かめて、URL を ``as`` に入れる（Publisher に返す）。
 
+        ``as`` と ``recent`` があれば、「いま」かは**URL の ID の時刻**で決める
+        （D-090）。画面の「2分」は本文の字と交ぜて読まれ、読めないことが多い
+        （実測 2026-11-13〜15 の もるすこ）。そこで時刻の読めない投稿も開いてみて、
+        ID の時刻がこの実行の始まり（``POSTED_SKEW`` 秒の余裕）より前なら、
+        書き出しの似た**前の投稿**として使わず、一覧に戻って次を探す。
+
         一覧は 1 画面に収まらない。固定した投稿やリポストが上にあると、新しい
         投稿が折り返しの下に隠れる（実機 2026-11-10）。見つからないあいだは
         一覧を下へ送って探し、送り切ったら上へ戻る（``POSTED_SCROLLS``）。
@@ -1620,10 +1631,14 @@ class Runner:
 
         who = f"@{handle} の" if handle else ""
         what = "いまの投稿" if recent else "投稿"
+        # いまかを URL の ID の時刻で確かめる（開いて URL を読むときだけ）
+        by_id = bool(name) and recent
+        since = (self._run_wall if self._run_wall is not None else self.wall()) - POSTED_SKEW
         # 1 つのページで待つ長さ。検索は載るのが遅れることがあるので、次の
         # ページを開き、それでも無ければ最初から開き直す
         stay = step.timeout / max(1, len(pages)) if len(pages) > 1 else step.timeout
-        state = {"at": 0, "seen": False, "scrolled": 0}
+        state = {"at": 0, "seen": False, "scrolled": 0, "older": "",
+                 "rejected": set()}
         # 一覧（投稿の並ぶ欄）の上とみられる点。ここでホイールを回して下を見る。
         # 見当が付かないときは、いまのカーソルの下を回す（`scroll` の手順と同じ）
         feed = self._feed_point()
@@ -1640,8 +1655,17 @@ class Runner:
             depth = 0
             while True:
                 screen = self._look(fresh=True)
-                confirmed, matched, target = find_posted(screen, self.capture_region, head,
-                                                         handle, recent=recent)
+                matched, found = posted_candidates(screen, self.capture_region, head,
+                                                   handle, recent=recent)
+                if by_id:
+                    # 時刻が読めなくても開いて ID で確かめる。開いて前の投稿だった
+                    # もの（押した本文の字で見分ける）は飛ばす
+                    pool = [item for item in found
+                            if item[0] is None or _fold(item[0].text) not in state["rejected"]]
+                else:
+                    pool = [item for item in found if item[1]]
+                confirmed = bool(pool)
+                target = pool[0][0] if pool else None
                 state["seen"] = state["seen"] or matched
                 if confirmed:
                     spot = target.center if target is not None else None
@@ -1659,6 +1683,9 @@ class Runner:
                            + ("いまの投稿（now・N 秒・数分以内）とは" if recent else "投稿とは")
                            + "確かめられませんでした") if state["seen"] else \
                         "書き出しの読める投稿が、ページに見つかりません"
+                    if state["older"]:
+                        why += ("\n  開いたのは、書き出しの似た前の投稿でした（今回の投稿では"
+                                "ありません）")
                     raise StepFailure(
                         f"✗ {step.label}: 投稿が載ったことを確かめられません\n"
                         f"  {why}\n"
@@ -1722,9 +1749,27 @@ class Runner:
                 self._checkpoint()
             if status_url(address(), handle) != url:
                 return "", "投稿のページに留まっていません", url
+            if by_id:
+                posted = status_time(url)
+                if posted is None or posted < since:
+                    # 書き出しの似た前の投稿（P24）。この URL は返さない
+                    state["rejected"].add(_fold(target.text))
+                    state["older"] = url
+                    when = (datetime.fromtimestamp(posted).strftime("%m/%d %H:%M")
+                            if posted is not None else "時刻の読めない")
+                    return "", (f"開いた投稿は {when} の、書き出しの似た前の投稿で、"
+                                "今回の投稿ではありません"), url
             return url, "", url
 
         def unread(why: str, seen_url: str = "") -> StepFailure:
+            if seen_url and seen_url == state["older"]:
+                # 開けたのが前の投稿だけ。今回の投稿が載ったかは分からない
+                return StepFailure(
+                    f"✗ {step.label}: 投稿が載ったことを確かめられません\n  {why}\n"
+                    f"  開いた前の投稿: {seen_url[:120]}（今回の投稿の URL ではありません）\n"
+                    "  送ったかどうか r10 には分かりません。二重に投稿しないよう、自動で"
+                    "投稿し直さず、人が画面で確かめてください",
+                    reason="not_confirmed")
             return StepFailure(
                 f"✗ {step.label}: {who}{what}は載っていましたが、投稿の URL を確かめられ"
                 f"ません\n  {why}\n"
@@ -2879,6 +2924,7 @@ class Runner:
 
     def run(self, scenario: Scenario, inputs: dict[str, Any] | None = None) -> RunResult:
         self.source = scenario.path
+        self._run_wall = self.wall()
         steps = flatten(scenario)
         diagnostics = validate(scenario, steps)
         self._default_section = scenario.options.get("section")
@@ -3259,8 +3305,15 @@ POSTED_SHARE = 0.8
 POSTED_ROWS = 3
 # 投稿の欄の幅（px、実測で 520 ほど）。右の欄や知らせの窓の字を交ぜない。
 POSTED_COLUMN = 560
-# 見つけた投稿を開き直す回数。違う投稿を開いたら、一覧に戻ってもう一度押す。
-OPEN_TRIES = 2
+# 見つけた投稿を開き直す回数。違う投稿・前の似た投稿を開いたら、一覧に戻って
+# もう一度押す。
+OPEN_TRIES = 3
+# 投稿の URL の ID（Snowflake）に入っている時刻の基点（ミリ秒、X の決まり）。
+X_EPOCH_MS = 1288834974657
+# 「今回の投稿」とみなす、実行の始まりより前の余裕（秒）。PC と X の時計の
+# ずれの分。投稿は実行の始まりから数秒あとに出るので、前の投稿は入らない
+# （にっちは 30 秒おきに出すので、それより短くする。D-090）。
+POSTED_SKEW = 15
 # 投稿の一覧を下へ送って探す回数と、1 回に送る量（ノッチ）。投稿は 1 画面に
 # 収まらない。固定した投稿やリポストが上にあると、新しい投稿が折り返しの
 # 下に隠れる（2026-11-10 07:34 実測: プロフィールの先頭は 2025-03-25 の
@@ -3270,6 +3323,42 @@ POSTED_SCROLL_NOTCHES = 3
 # 投稿のページの URL。問い合わせ（?s=20 など）は落とす。
 _STATUS = re.compile(r"https://(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})/status/"
                      r"([0-9]{5,25})/?(?:[?#].*)?", re.IGNORECASE)
+
+
+# OCR が取り違える字を 1 つに寄せる（D-090）。実測 2026-11-15:「ボジョレー」を
+# 「ホジ」「コ」「レー」、「二礼二拍手」を「ニ礼ニ抱手」、「なぜ」を「なせ」、
+# 「｜」を「ー」と読んだ。濁点・半濁点は落とし、小さい字は大きい字にし、
+# 記号（句読点・｜・/・？）は数えない。両方を同じに寄せてから比べる。
+_FOLD = str.maketrans({
+    "ニ": "二", "ロ": "口", "ー": "一", "―": "一", "−": "一", "—": "一", "-": "一",
+    "カ": "力", "エ": "工", "ハ": "八", "タ": "夕", "ト": "卜", "ヘ": "へ",
+    "ぁ": "あ", "ぃ": "い", "ぅ": "う", "ぇ": "え", "ぉ": "お", "っ": "つ",
+    "ゃ": "や", "ゅ": "ゆ", "ょ": "よ", "ゎ": "わ",
+    "ァ": "ア", "ィ": "イ", "ゥ": "ウ", "ェ": "エ", "ォ": "オ", "ッ": "ツ",
+    "ャ": "ヤ", "ュ": "ユ", "ョ": "ヨ", "ヮ": "ワ",
+    "o": "0", "l": "1", "i": "1",
+})
+
+
+def _fold(text: str) -> str:
+    """書き出しを比べるための形。読み違えやすい字を寄せ、記号を落とす。"""
+    plain = unicodedata.normalize("NFKD", normalize(text))
+    # 濁点・半濁点（NFKD で分かれた結合文字 M）と記号（P・S）・空白（Z）を落とす
+    kept = "".join(ch for ch in plain if unicodedata.category(ch)[0] not in "PSZM")
+    return unicodedata.normalize("NFKC", kept).translate(_FOLD).translate(_FOLD)
+
+
+def status_time(url: str) -> float | None:
+    """投稿の URL の ID に入っている、投稿の時刻（UNIX 秒）。読めなければ None。
+
+    X の投稿の ID は Snowflake で、上位のビットが投稿のミリ秒の時刻（D-090）。
+    画面の「2分」「now」は本文と交ぜて読まれて崩れる（実測 2026-11-13:
+    「、6分今日13日から…」）が、ID は崩れない。
+    """
+    found = _STATUS.fullmatch(str(url or "").strip())
+    if not found:
+        return None
+    return ((int(found.group(2)) >> 22) + X_EPOCH_MS) / 1000.0
 
 
 def _readable(ch: str) -> bool:
@@ -3367,12 +3456,12 @@ def _head_windows(boxes: Sequence[Box], head: str):
     中に、書き出しの字が順に並んでいるかで見る。欄の外（右の欄・知らせの窓）の
     字は交ぜない。
     """
-    target = normalize(head)
+    target = _fold(head) or normalize(head)
     need = _needed(target)
     chars = set(target)
     tried: set[tuple[int, ...]] = set()
     for anchor in sorted(boxes, key=lambda b: (b.y, b.x)):
-        if not set(normalize(anchor.text)) & chars and "@" not in anchor.text:
+        if not set(_fold(anchor.text)) & chars and "@" not in anchor.text:
             continue
         near = [b for b in boxes if b.y >= anchor.y - 2
                 and anchor.x - 60 <= b.x <= anchor.x + POSTED_COLUMN]
@@ -3381,7 +3470,7 @@ def _head_windows(boxes: Sequence[Box], head: str):
         if key in tried:
             continue
         tried.add(key)
-        got = _in_order(target, "".join(normalize(b.text) for b in span))
+        got = _in_order(target, "".join(_fold(b.text) for b in span))
         if got >= need:
             yield span, got
 
@@ -3415,9 +3504,58 @@ def _same_posted_handle(expected: str, seen: list[str]) -> bool:
         got = key(token)
         if got == target:
             return True
-        if got.startswith(target) and got[len(target):].isdigit():
+        # 後ろの数字は、寄せる**前**の字で見る。寄せると本文の「1」が「l」になり、
+        # 「@morusukochan1%にする…」の @ID を落としていた（実測 2026-11-13、D-090）
+        if got.startswith(target) and token[len(target):].isdigit():
             return True
     return False
+
+
+def posted_candidates(screen: Screen, region: Region | None, head: str, handle: str = "",
+                      recent: bool = True) -> tuple[bool, list[tuple[Box | None, bool]]]:
+    """画面にある、書き出しが ``head`` の ``handle`` の投稿。
+
+    返すのは (書き出しの読める字はあった, [(押す箱, 時刻が「いま」と読めたか)])。
+    並びは、時刻が「いま」と読めたものが先、あとは上から（新しい順）。
+    書き出しの読める幅の 1 行目と、その少し上（名前・@ID・時刻が並ぶ行）を
+    見て、@ID と時刻を確かめる。``recent=False`` なら時刻は見ない（どれも True）。
+    押す箱は本文の字で、@ID・#タグ・URL ではないもの。
+    """
+    scoped = screen.within(region) if region is not None else screen
+    seen = False
+    found: list[tuple[float, bool, Box | None]] = []
+    posts: set[int] = set()
+    for span, _got in _head_windows(scoped.boxes, head):
+        seen = True
+        first = min(span, key=lambda b: (b.y, b.x))
+        top = min(b.y for b in span if b.y <= first.y1)
+        # 横の範囲は 1 行目の**左端**から。y が 1px 上の右の箱（交ぜて読んだ時刻
+        # 「、6分今日13日から…」）を基にすると、左の @ID の箱が範囲の外に出て、
+        # 載った投稿を「@ID が無い」で落としていた（実測 2026-11-13、D-090）
+        left = min(b.x for b in span if b.y <= first.y1)
+        reach = max(first.h, 12) * 3
+        above = [b for b in scoped.boxes
+                 if top - reach <= b.y and b.y <= first.y1
+                 and left - 120 <= b.x <= left + 900]
+        header = [b for b in above if handles_in([b], None, "anywhere")]
+        if handle:
+            header = [b for b in header
+                      if _same_posted_handle(handle, handles_in([b], None, "anywhere"))]
+        if handle and not header:
+            continue
+        # 同じ投稿を、別の箱から始めた幅で 2 度数えない（@ID の箱で見分ける）
+        mark = id(min(header, key=lambda b: (b.y, b.x))) if header else int(top) // 40
+        if mark in posts:
+            continue
+        posts.add(mark)
+        fresh = _recent([b.text for b in above]) if recent else True
+        # 押すのは本文のいちばん上の字。リンクの札（記事の題名）は本文より下にある
+        line = min((b.cy for b in header), default=top)
+        body = [b for b in span if b.cy > line + 3 and not _linkish(b.text)
+                and len(normalize(b.text)) >= 2]
+        found.append((top, fresh, min(body, key=lambda b: (b.y, b.x), default=None)))
+    found.sort(key=lambda item: (not item[1], item[0]))
+    return seen, [(box, fresh) for _top, fresh, box in found]
 
 
 def find_posted(screen: Screen, region: Region | None, head: str, handle: str = "",
@@ -3425,33 +3563,12 @@ def find_posted(screen: Screen, region: Region | None, head: str, handle: str = 
     """画面に、書き出しが ``head`` の「いまの投稿」があるか。
 
     返すのは (確かめられた, 書き出しの読める字はあった, 投稿を開くために押す箱)。
-    書き出しの読める幅の 1 行目と、その少し上（名前・@ID・時刻が並ぶ行）を
-    見て、@ID と時刻を確かめる。``recent=False`` なら時刻は見ない（前に出した
-    投稿を探し直すとき）。押す箱は本文の字で、@ID・#タグ・URL ではないもの。
+    ``recent`` なら、時刻が「いま」と読めた投稿だけを確かめられたとする。
     """
-    scoped = screen.within(region) if region is not None else screen
-    seen = False
-    for span, _got in _head_windows(scoped.boxes, head):
-        seen = True
-        first = min(span, key=lambda b: (b.y, b.x))
-        top = min(b.y for b in span if b.y <= first.y1)
-        reach = max(first.h, 12) * 3
-        above = [b for b in scoped.boxes
-                 if top - reach <= b.y and b.y <= first.y1
-                 and first.x - 120 <= b.x <= first.x + 900]
-        header = [b for b in above if handles_in([b], None, "anywhere")]
-        if handle:
-            header = [b for b in header
-                      if _same_posted_handle(handle, handles_in([b], None, "anywhere"))]
-        if handle and not header:
-            continue
-        if recent and not _recent([b.text for b in above]):
-            continue
-        # 押すのは本文のいちばん上の字。リンクの札（記事の題名）は本文より下にある
-        line = min((b.cy for b in header), default=top)
-        body = [b for b in span if b.cy > line + 3 and not _linkish(b.text)
-                and len(normalize(b.text)) >= 2]
-        return True, True, min(body, key=lambda b: (b.y, b.x), default=None)
+    seen, found = posted_candidates(screen, region, head, handle, recent)
+    for box, fresh in found:
+        if fresh:
+            return True, True, box
     return False, seen, None
 
 
