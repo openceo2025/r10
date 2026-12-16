@@ -99,6 +99,15 @@ def choose_run(ready_path: Path | None, run_root: Path) -> tuple[Path, str] | No
     return None
 
 
+def narrator(run: Path) -> str:
+    """声つきか無音かの1行（handoff.json から。前の形の run は無音）。"""
+    handoff = _read_json(Path(run) / "handoff.json")
+    if handoff.get("voice"):
+        return f"声つき（{handoff['voice']}）"
+    reason = str(handoff.get("voice_error") or "")
+    return "無音" + (f"（声つきにできなかった理由: {reason}）" if reason else "")
+
+
 def _parse_published(stdout: str) -> tuple[str, str]:
     url = ""
     at = ""
@@ -181,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     run, source = choice
     print(f"選びました（{source}）: {run}")
+    print(f"声: {narrator(run)}")
     if args.dry_run:
         print("--dry-run のため公開しません。")
         return 0

@@ -1,4 +1,4 @@
-"""選定された上位3本を、夜の3時〜5時に Shorts にする（投稿はしない）。
+"""選定の1位を、夜の3時〜5時に声つきの Shorts にする（投稿はしない）。
 
 pick_shorts.py が作った selection JSON を読み、順位順に
 openceo-publisher の ``shorts/nicchi_short.py`` で 1 本ずつ作る。
@@ -18,7 +18,12 @@ openceo-publisher の ``shorts/nicchi_short.py`` で 1 本ずつ作る。
   - 開始前と各本の前に GPU の空きを測る。9000MiB 未満なら ComfyUI のモデルだけを
     降ろし（/queue が空のときだけ /free。プロセスは止めない。P31/P42/P44）、
     それでも 6000MiB 未満なら作らずに止まる
-  - 05:00 までに 1 本（目安 25 分）が終わらない見込みなら、次の本を始めない
+  - 1日1本・声つき（2026-12-17 社長決定）。既定は --count 1 --voice nicchi-b。
+    plan → generate → voice → render の順。caption（画面の文）か narration（読む文）が
+    空の行があれば、映像の指示が空のときと同じ needs_prompts で、GPU を使う前に止まる
+  - 声が作れない・読み間違いが残る・時間が足りない日は、無音の1本を作り、
+    理由を voice_error に残す（ready.json と handoff.json）
+  - 05:00 までに 1 本（目安 25 分＋声 5 分）が終わらない見込みなら、次の本を始めない
   - 同じ request_id の run が final.mp4 と upload.json つきで既にあれば作り直さない
   - 各 run に handoff.json、operations/shorts-selection/<date>-ready.json に結果を残す
 """
@@ -48,6 +53,9 @@ SCHEMA_READY = "nicchi-shorts-ready/v1"
 SCHEMA_HANDOFF = "nicchi-shorts-handoff/v1"
 JST = timezone(timedelta(hours=9))
 ESTIMATE_SECONDS = 25 * 60
+VOICE_SECONDS = 5 * 60
+DEFAULT_COUNT = 1
+DEFAULT_VOICE = "nicchi-b"
 FREE_TRY_MIB = 9000
 MAX_AGE_HOURS = 18
 
@@ -124,7 +132,7 @@ def load_selection(path: Path) -> dict[str, Any]:
     for item in articles:
         if not isinstance(item, dict) or not item.get("request_id") or not item.get("article_path"):
             raise ShortsError("selection_bad_article", f"選定の記事の行が不完全です: {item!r}")
-    articles = sorted(articles, key=lambda item: int(item.get("rank") or 0))
+    data["articles"] = sorted(articles, key=lambda item: int(item.get("rank") or 0))
     return data
 
 
@@ -246,28 +254,40 @@ def pending_plan(run_root: Path, request_id: str) -> Path | None:
     return found[-1] if found else None
 
 
-def empty_prompt_lines(run: Path) -> list[str]:
-    """plan.json の lines のうち visual_prompt が空の行の id。"""
-    plan = _load_plan(run)
-    lines = plan.get("lines")
+def missing_text(run: Path, *, voice: str | None = None) -> str:
+    """plan.json にまだ書かれていないもの。そろっていれば空。"""
+    lines = _load_plan(run).get("lines")
     if not isinstance(lines, list) or not lines:
-        return ["plan.json が読めません"]
-    missing: list[str] = []
-    for line in lines:
-        if not isinstance(line, dict):
-            missing.append("?")
-        elif not str(line.get("visual_prompt") or "").strip():
-            missing.append(str(line.get("id") or "?"))
-    return missing
+        return "plan.json が読めません"
+    fields = ["visual_prompt"] + (["caption", "narration"] if voice else [])
+    problems = []
+    for field in fields:
+        empty = [
+            str(line.get("id") or "?") if isinstance(line, dict) else "?"
+            for line in lines
+            if not isinstance(line, dict) or not str(line.get(field) or "").strip()
+        ]
+        if empty:
+            problems.append(f"{field} が空: " + ", ".join(empty))
+    return " / ".join(problems)
 
 
-def run_nicchi_short_run(mode: str, run_dir: Path) -> subprocess.CompletedProcess:
-    """nicchi_short.py の run フォルダ向けの手順（generate / render）。"""
+def _reason(completed: subprocess.CompletedProcess, otherwise: str) -> str:
+    """終わりの3行。最後の1行だけだと「もう一度…」で、肝心の理由が消える。"""
+    tail = [line.strip() for line in (completed.stderr or completed.stdout or "").splitlines()]
+    return (" / ".join([line for line in tail if line][-3:]) or otherwise)[:400]
+
+
+def run_nicchi_short_run(mode: str, run_dir: Path, *,
+                         voice: str | None = None) -> subprocess.CompletedProcess:
+    """nicchi_short.py の run フォルダ向けの手順（generate / voice / render）。"""
     command = [
         sys.executable,
         "-X", "utf8", str(NICCHI_SHORT), mode,
         "--run", str(run_dir),
     ]
+    if voice:
+        command += ["--voice", voice]
     return subprocess.run(
         command,
         cwd=str(PUBLISHER_HOME),
@@ -327,6 +347,8 @@ def _write_handoff(run_dir: Path, selection_path: Path, article: dict[str, Any],
         "gpu_before": record["gpu_before"],
         "gpu_after": record["gpu_after"],
         "release_mode": record["release_mode"],
+        "voice": record["voice"],
+        "voice_error": record["voice_error"],
         "created_at": moment.isoformat(timespec="seconds"),
         "selection": str(Path(selection_path).resolve()),
         "error": record["error"],
@@ -340,6 +362,8 @@ def make_ready(
     run_root: Path,
     out_path: Path,
     plan_only: bool = False,
+    count: int | None = None,
+    voice: str | None = None,
     deadline: str = "05:00",
     min_free_mib: int = 6000,
     now: datetime | None = None,
@@ -348,7 +372,10 @@ def make_ready(
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
     run_runner: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> dict[str, Any]:
-    """選定の3本を作り、ready.json を書く（試運転では plan_only=True）。"""
+    """選定の上から count 本を作り、ready.json を書く（試運転では plan_only=True）。
+
+    voice を渡すと声つきで作る。声だけが失敗したら、同じ映像で無音の1本にする。
+    """
     measure = measure or gpu_memory
     release = release or free_models
     runner = runner or run_nicchi_short
@@ -361,6 +388,11 @@ def make_ready(
     moment = (now or _now()).astimezone(JST)
     limit = _deadline_moment(moment, deadline)
     started = time.monotonic()
+
+    def clock() -> datetime:
+        return moment + timedelta(seconds=time.monotonic() - started)
+
+    estimate = timedelta(seconds=ESTIMATE_SECONDS + (VOICE_SECONDS if voice else 0))
     runs: list[dict[str, Any]] = []
     overall_gpu: dict[str, int] | None = None
     attempted = False
@@ -369,7 +401,7 @@ def make_ready(
     if not plan_only and moment >= limit:
         status = "deadline"
 
-    for article in selection["articles"]:
+    for article in selection["articles"][:count]:
         rank = int(article.get("rank") or len(runs) + 1)
         request_id = str(article["request_id"])
         record: dict[str, Any] = {
@@ -382,6 +414,8 @@ def make_ready(
             "gpu_after": None,
             "release_mode": "not_used",
             "seconds": None,
+            "voice": None,
+            "voice_error": "",
             "error": "",
         }
         runs.append(record)
@@ -422,7 +456,7 @@ def make_ready(
             continue
 
         # 生成の道: 05:00 までに1本が終わらない見込みなら、plan も作らない。
-        if moment + timedelta(seconds=ESTIMATE_SECONDS) > limit:
+        if clock() + estimate > limit:
             record["status"] = "skipped"
             status = "deadline"
             continue
@@ -450,18 +484,18 @@ def make_ready(
                     status = "partial"
                 continue
 
-        missing = empty_prompt_lines(run_dir)
+        missing = missing_text(run_dir, voice=voice)
         if missing:
             record["run"] = str(run_dir)
             record["status"] = "needs_prompts"
-            record["error"] = "visual_prompt が空: " + ", ".join(missing)
+            record["error"] = missing
             if status == "ok":
                 status = "needs_prompts"
             _write_handoff(run_dir, selection_path, article, request_id, rank,
                            record, moment)
             continue
 
-        if moment + timedelta(seconds=ESTIMATE_SECONDS) > limit:
+        if clock() + estimate > limit:
             record["status"] = "skipped"
             status = "deadline"
             continue
@@ -482,18 +516,30 @@ def make_ready(
         generated = run_runner("generate", run_dir)
         if int(generated.returncode or 0) != 0:
             record["status"] = "failed"
-            tail = (generated.stderr or generated.stdout or "").strip().splitlines()
-            record["error"] = (tail[-1] if tail else "generate が失敗")[:300]
+            record["error"] = _reason(generated, "generate が失敗")
             record["seconds"] = round(time.monotonic() - started_item, 1)
             if status in {"ok", "needs_prompts"}:
                 status = "partial"
             continue
-        rendered = run_runner("render", run_dir)
+        if voice:
+            if clock() + timedelta(seconds=VOICE_SECONDS) > limit:
+                record["voice_error"] = "期限までに声を作る時間がありませんでした"
+            else:
+                spoken = run_runner("voice", run_dir, voice=voice)
+                if int(spoken.returncode or 0) != 0:
+                    record["voice_error"] = _reason(spoken, "voice が失敗")
+            if not record["voice_error"]:
+                rendered = run_runner("render", run_dir, voice=voice)
+                if int(rendered.returncode or 0) == 0:
+                    record["voice"] = voice
+                else:
+                    record["voice_error"] = _reason(rendered, "声つきの render が失敗")
+        if not record["voice"]:
+            rendered = run_runner("render", run_dir)
         record["seconds"] = round(time.monotonic() - started_item, 1)
         if int(rendered.returncode or 0) != 0:
             record["status"] = "failed"
-            tail = (rendered.stderr or rendered.stdout or "").strip().splitlines()
-            record["error"] = (tail[-1] if tail else "render が失敗")[:300]
+            record["error"] = _reason(rendered, "render が失敗")
             if status in {"ok", "needs_prompts"}:
                 status = "partial"
             continue
@@ -525,6 +571,8 @@ def make_ready(
         "deadline": deadline,
         "min_free_mib": int(min_free_mib),
         "plan_only": bool(plan_only),
+        "count": count,
+        "voice": voice,
         "gpu_before": overall_gpu,
         "gpu_after": final_gpu,
         "release": final_release if not plan_only else None,
@@ -538,17 +586,24 @@ def make_ready(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="選定の上位3本を night window に Shorts にする（投稿はしない）")
+        description="選定の1位を夜の枠で声つきの Shorts にする（投稿はしない）")
     parser.add_argument("--selection", help="selection JSON（既定: 最新の 8 桁日付.json）")
     parser.add_argument("--run-root", default=str(DEFAULT_RUN_ROOT), help="run の置き場所")
     parser.add_argument("--plan-only", action="store_true",
                         help="plan とプレビューだけ作る（GPU 生成をしない）")
+    parser.add_argument("--count", type=int, default=DEFAULT_COUNT,
+                        help=f"順位の上から何本作るか（既定 {DEFAULT_COUNT}）")
+    parser.add_argument("--voice", default=DEFAULT_VOICE,
+                        help=f"語りの声（既定 {DEFAULT_VOICE}）")
+    parser.add_argument("--silent", action="store_true", help="声を入れない（前の形）")
     parser.add_argument("--deadline", default="05:00", help="この時刻までに終える（HH:MM）")
     parser.add_argument("--min-free-mib", type=int, default=6000,
                         help="この空きが無ければ作らない（MiB）")
     parser.add_argument("--out-dir", default=str(DEFAULT_SELECTION_DIR),
                         help="ready.json を置くフォルダ")
     args = parser.parse_args(argv)
+    if args.count < 1:
+        parser.error("--count は 1 以上です")
 
     try:
         selection_path = Path(args.selection) if args.selection else latest_selection(DEFAULT_SELECTION_DIR)
@@ -562,6 +617,8 @@ def main(argv: list[str] | None = None) -> int:
             run_root=Path(args.run_root),
             out_path=out_path,
             plan_only=args.plan_only,
+            count=args.count,
+            voice=None if args.silent else args.voice,
             deadline=args.deadline,
             min_free_mib=args.min_free_mib,
         )
@@ -572,11 +629,17 @@ def main(argv: list[str] | None = None) -> int:
     for record in ready["runs"]:
         run = record.get("run") or "-"
         print(f"  {record['rank']}. {record['status']}: {record['title']} → {run}")
+        if record["error"]:
+            print(f"     {record['error']}")
+        if record["voice"]:
+            print(f"     声つき: {record['voice']}")
+        elif record["voice_error"]:
+            print(f"     ⚠ 声つきにできず、無音の1本にしました: {record['voice_error']}")
     if ready["status"] == "needs_prompts":
         print(
-            "映像プロンプト（visual_prompt）が空の plan があります。"
-            "plan.json に英語で書いてから、もう一度走らせてください"
-            "（同じ run を引き継いで generate → render します）。"
+            "まだ書かれていない行があります。plan.json に visual_prompt（英語の映像指示）、"
+            "caption（画面の文）、narration（読む文）を書いてから、もう一度走らせてください"
+            "（同じ run を引き継いで generate → voice → render します）。"
         )
     if ready["status"] in {"blocked", "deadline", "needs_prompts"}:
         return 3

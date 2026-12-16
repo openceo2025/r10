@@ -1,18 +1,23 @@
-# にっち Shorts を毎日3本つくるルーチン
+# にっち Shorts を毎日1本、声つきでつくるルーチン
 
-2026-11-29 の社長の指示で、1日1本（20:30 作成・21:30 投稿）から、
-**前日の note 16本のインプレッション上位3本を、夜中に作って翌日に出す**形へ変えた。
+**いまの形（2026-12-17 から）: 1日1本・声つき（声B 男性、`nicchi-b`）。**
 
-日にちの流れ（例: 11/28 の note を 11/30 に出す）:
+- 社長の決定（2026-12-17 日本時間）:「④YouTube：3本立てで始める（Shortsは声つき1日1本、…）」
+  「YouTube①声：B（男性）にする」「YouTube②毎日のShorts：声つきに切り替える」
+- 前日の note のうちインプレッションがいちばん多い1本を、夜中に声つきで作り、朝に出す。
+  2位・3位は選定の記録に残すだけで、作らない。
+- 声がうまく作れない日は、無音の1本でつなぐ（ヒナの案。社長の言葉ではない）。
+- 2026-11-29〜12-16 は、無音で1日3本だった。下のほうの記録はその頃のもの。
+
+日にちの流れ（例: 12/16 の note を 12/18 に出す）:
 
 | いつ | 何を | どこ |
 |---|---|---|
-| 11/29 13:00 / 19:00 | 11/29 の note を 16本公開する（いつもの枠） | Publisher |
-| 11/29 21:00 | **11/28 の 16本**のインプレッションを読み、上位3本を選ぶ。できれば plan と映像プロンプトも用意する | `tools/pick_shorts.py`・`nicchi_short.py plan` |
-| 11/30 03:00〜05:00 | 選んだ3本の Shorts を作る（GPU を空けてから） | `tools/run_shorts_selection.py` |
-| 11/30 07:30 | 1本ずつ順番に、最大3本 YouTube へ公開する（07:30 の1枠だけ。11/29 社長決定） | `tools/upload_shorts_next.py` |
+| 12/17 21:00 | **12/16 の note**のインプレッションを読み、上位3本を記録する。1位の plan に、映像の指示と**読み上げ文**を書く | `tools/pick_shorts.py`・`tools/run_shorts_selection.py --plan-only` |
+| 12/18 03:00〜05:00 | 1位の1本を声つきで作る（GPU を空けてから） | `tools/run_shorts_selection.py` |
+| 12/18 07:30 | その1本だけを YouTube へ公開する | `tools/upload_shorts_next.py` |
 
-「前日」は、選定の回の日付の前日。11/29 の 21:00 の回なら 11/28 に公開した note。
+「前日」は、選定の回の日付の前日。12/17 の 21:00 の回なら 12/16 に公開した note。
 
 ## 使うもの
 
@@ -20,7 +25,7 @@
 |---|---|
 | note のダッシュボードの記事表を画像に残す | `elements/note/ダッシュボードの記事を読む/element.yaml` |
 | 画像の数字から上位3本を選ぶ | `tools/pick_shorts.py` |
-| 選んだ3本を plan → 生成 → 合成する | `tools/run_shorts_selection.py` |
+| 1位の1本を plan → 映像 → 声 → 合成する | `tools/run_shorts_selection.py` |
 | 未投稿を1本だけ公開する | `tools/upload_shorts_next.py` |
 | 1本を公開する既存の入口 | `tools/run_youtube_upload.py` |
 | 公開を upload.json に記録する | `tools/mark_youtube_uploaded.py` |
@@ -83,19 +88,36 @@
                   "impressions": 19, "page_views": 6}]}
    ```
 
-4. **映像プロンプトの用意（21:00 にできると、03:00 が生成だけになる）**
+4. **1位の1本の文を書く（必ず 21:00 に。03:00 は作るだけにする）**
 
-   `nicchi_short.py plan` は `lines[].visual_prompt`（H3 に渡す英語の映像指示）を
-   **空**で作る。空のまま `generate` すると GPU を使う前に止まる（Publisher の
-   `shorts/README.md` の決まり）。これまでの成功 run 8本も、すべて人が英語で
-   指示を書いていた。
+   ```bash
+   python -X utf8 tools/run_shorts_selection.py --plan-only
+   ```
 
-   21:00 に余裕があれば、選定の3本を `run_shorts_selection.py --plan-only`
-   （`--selection` は今の選定、`--run-root` は既定の Publisher の `shorts/runs`）で
-   plan にし、各 `plan.json` の `lines[].visual_prompt` を記事に合わせて英語で書いて、
-   `nicchi_short.py preview --run <run>` で確認する（GPU なし）。
-   21:00 にできないときは、03:00 の道具が plan を作って `status: needs_prompts`
-   で止まるので、同じく指示を書いてもう一度走らせる。
+   最新の選定の1位だけが plan になる（フォルダは画面に出る。Publisher の `shorts/runs` の中）。
+   その `plan.json` の `lines[]` の**全部の行**に、次の欄を書く。
+
+   | 欄 | 何 | 使うところ |
+   |---|---|---|
+   | `visual_prompt` | 英語の映像の指示（文字・ロゴ・実在人物を出さない） | 映像 |
+   | `caption` | 画面に大きく出す文 | 声つき |
+   | `narration` | 読み上げる文。中身は `caption` と同じ | 声つき |
+   | `detail` | 2行以内の説明（全体の `answer` は3行以内） | 声が作れない日の無音版 |
+
+   **読み上げ文の書き方**
+
+   - 1行目は、題名の言い直しではなく**意外な一言**。すぐ読み始めるので、前置きをしない。
+     例: 題名「赤鼻のトナカイは、なぜ赤い鼻？」→「赤鼻のトナカイは、もともと百貨店の広告でした。」
+   - 1行は `caption` で30文字くらいまで（約6秒）。長いと映像が最後の絵で止まる。
+   - `narration` は、読み間違えそうな漢字をひらがなにする。迷ったら全部ひらがなでよい。
+     例: 干した→ほした、豊作→ほうさく、百貨店→ひゃっかてん。
+   - 数字もひらがなで書く。例: 約240万部→やく、にひゃくよんじゅうまんぶ。
+   - 息つぎの場所に「、」を入れる。
+   - `caption` にない言葉を `narration` に足さない。事実は記事にあることだけ。
+
+   書いたら `nicchi_short.py preview --run <run>` で確認する（GPU なし。出るのは無音版の文字）。
+   空の欄があると、03:00 の道具は GPU を使う前に `status: needs_prompts`（終了コード 3）で
+   止まり、どの行の何が空かを出す。書いてからもう一度走らせると、同じ run で続きから進む。
 
 ## 2. 03:00〜05:00 生成
 
@@ -106,20 +128,28 @@ python -X utf8 tools/run_shorts_selection.py
 - 引数を省くと `operations/shorts-selection/` の最新の `YYYYMMDD.json` を読む。
   `created_at` が18時間より古ければ止まる（前日21:00の選定を翌03:00に使うため）。
 - `--selection` `--run-root` `--plan-only` `--deadline HH:MM`（既定 05:00）
-  `--min-free-mib`（既定 6000）。
-- 各記事を順位順に作る。run は Publisher の `shorts/runs`（既定）。
+  `--min-free-mib`（既定 6000）`--count`（既定 1）`--voice`（既定 `nicchi-b`）
+  `--silent`（声を入れない前の形）。
+- 順位の上から `--count` 本を作る。run は Publisher の `shorts/runs`（既定）。
   標準出力の `run: ` の行から run のフォルダを取る。
 - **作り方**: まず同じ記事の plan が `--run-root` にあればそれを引き継ぐ。無ければ
   `nicchi_short.py plan` で作る。`visual_prompt` が空なら GPU を使わずに
-  `status: needs_prompts` で止まり、書き込まれてからもう一度走らせると、同じ run で
-  `nicchi_short.py generate` → `render` を行う（既存の `nicchi_short.py` は変えない）。
-- **止まったら**: ready.json の `runs[].run` の `plan.json` に英語の映像指示を書き、
+  `status: needs_prompts` で止まり（`caption`・`narration` が空のときも同じ）、
+  書き込まれてからもう一度走らせると、同じ run で
+  `nicchi_short.py generate` → `voice --voice nicchi-b` → `render --voice nicchi-b` を行う。
+- **声**: 行ごとに機械が聞き取り、読みがなにそろえて文と比べる。10% を超えるずれが
+  3回作り直しても残る・声が作れない・音量がそろわない・時間が足りないときは、
+  **同じ映像で無音の1本**を作る。`status` は `ok` のままで、理由は ready.json と handoff.json の
+  `voice_error`、画面の「⚠ 声つきにできず、無音の1本にしました」に出る。
+  **その日の報告に、無音にした理由を必ず書く。**
+- **止まったら**: ready.json の `runs[].run` の `plan.json` に足りない文を書き、
   `nicchi_short.py preview --run <run>` で文字を確かめてから、同じコマンドをもう一度。
 - **GPU**: 開始前と各本の前に `r10.illustration.gpu_memory()` で測る。
   9000MiB 未満なら `free_models()` を試す（`/queue` が空のときだけ `/free`。
   プロセスは止めない = P31/P42/P44）。それでも 6000MiB 未満なら `status: blocked`
   で止まり、作った分だけ記録する。
-- **期限**: 05:00 までに1本（目安25分）が終わらない見込みなら、次の本を始めない。
+- **期限**: 05:00 までに1本（目安25分＋声5分）が終わらない見込みなら、始めない。
+  つまり 04:30 を過ぎると作らない。
   3時〜5時の間に終わらない状態を作らない。
 - **冪等**: 同じ `request_id` の run が `final.mp4` と `upload.json` つきで既にあれば
   作り直さない。
@@ -136,13 +166,17 @@ python -X utf8 tools/run_shorts_selection.py --plan-only \
   --run-root operations/shorts-test-runs
 ```
 
-## 3. 07:30 / 11:30 / 17:00 投稿
+## 3. 07:30 投稿（1日1本）
 
 ```bash
 python -X utf8 tools/upload_shorts_next.py --dry-run   # 選ぶだけ
 python -X utf8 tools/upload_shorts_next.py             # 1本だけ公開する
 ```
 
+- **公開は1日1本。成功したら2回目は実行しない**（もう一度実行すると、残っている別の1本が出る）。
+  選んだ1本について「声: 声つき（nicchi-b）」か「声: 無音（理由）」が出る。
+- 説明文は `upload.json` のまま入る。声つきの日は「映像とナレーションはAIで生成しています。」、
+  無音の日は「映像はAIで生成しています。」。
 - 最新の `*-ready.json` の順位順に、`upload.json` が `notUploaded: true` で
   `final.mp4` がある run を1本選ぶ。無ければ Publisher の `shorts/runs` で
   いちばん古い未投稿を選ぶ。
@@ -150,7 +184,7 @@ python -X utf8 tools/upload_shorts_next.py             # 1本だけ公開する
   「公開ページ:」「公開日時:」を読んで `tools/mark_youtube_uploaded.py` で記録する。
 - 二重投稿しない: `notUploaded: true` の run だけを選び、`run_youtube_upload.py`
   自身が RSS で同じ題名を確かめる。失敗・結果不明（URL が読めない）なら再送しない。
-- 3回の回で最大3本。1本も残っていなければ「投稿する未投稿の Shorts はありません」で
+- ready にその日の1本があれば、残っている古い動画より先に選ぶ。1本も残っていなければ「投稿する未投稿の Shorts はありません」で
   正常終了する。
 
 - 公式の API で出す方法もある（`tools/youtube_upload.json` の `backend`。既定は `r10` のまま）。
