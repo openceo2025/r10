@@ -11,8 +11,16 @@ R10 の要素を --input で走らせる。題名や説明に改行や引用符�
    （2026-11-27、公開後に「動画の公開日時」の窓が出ず、要素が step 36 で止まった。
     動画は公開されていた。出し直すと二重投稿になるところだった）
 
+送り方は2つあり、tools/youtube_upload.json の backend で選ぶ（既定は r10）:
+ ・r10 … いままでどおり、画面の操作で出す
+ ・api … 公式の YouTube Data API で出す（tools/youtube_api.py、docs/YOUTUBE_API.md）
+どちらでも、最後に出す「公開ページ:」「公開日時:」の行と終了コードの意味は同じ。
+ 0 = 公開を確かめた ／ 3 = 同じ題名がすでにある ／ それ以外 = 公開を確かめられていない
+
 使い方:
     python tools/run_youtube_upload.py <run のフォルダ> [要素の yaml]
+    python tools/run_youtube_upload.py <run のフォルダ> --backend api --check
+                                        # API で送れる状態かだけを見る（送らない）
 
 要素の既定は elements/youtube/動画をアップロードする/element.yaml。
 --yes を付けて confirm を飛ばす（Publisher で承認済みのときと同じ扱い）。
@@ -35,6 +43,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import youtube_api  # noqa: E402
+
 DEFAULT_ELEMENT = ROOT / "elements" / "youtube" / "動画をアップロードする" / "element.yaml"
 
 CHANNEL_ID = "UC4bSE89_-3JGK3HmBcSXtNw"
@@ -172,6 +184,30 @@ def verify_public(url: str, title: str) -> dict | None:
         return None
 
 
+def upload_with_api(
+    run_dir: Path, video: Path, data: dict, config: dict, *, force: bool, check: bool
+) -> int:
+    """公式の API で1本出す。画面は使わない。"""
+    client = youtube_api.Client(youtube_api.load_credentials())
+    uploader = youtube_api.Uploader(run_dir, video, data, config, client, force=force)
+    for line in youtube_api.describe(uploader.resource):
+        print(line)
+    if check:
+        same = uploader.check()
+        if same:
+            print(f"同じ題名の動画がすでにあります（動画 ID {'、'.join(same)}）。")
+            return 3
+        print("鍵・チャンネル・中身に問題はありません。送っていません。")
+        return 0
+    outcome = uploader.run()
+    if outcome.already:
+        print("同じ題名の動画がすでにチャンネルにあります。二重投稿しないため、出さずに止めます。")
+    for note in outcome.notes:
+        print("注意:", note)
+    report_published(outcome.item, run_dir)
+    return 3 if outcome.already else 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", help="shorts/runs/<run> のフォルダ")
@@ -180,6 +216,16 @@ def main(argv: list[str]) -> int:
         "--force",
         action="store_true",
         help="題名が同じ動画がすでにチャンネルにあっても出す（二重投稿になるのでふだんは使わない）",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=youtube_api.BACKENDS,
+        help="送り方（既定: tools/youtube_upload.json の backend）",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="api のとき、送れる状態かだけを見て終わる（送らない）",
     )
     args = parser.parse_args(argv[1:])
 
@@ -195,6 +241,32 @@ def main(argv: list[str]) -> int:
         print(f"動画がありません: {video}")
         return 2
     title = str(data.get("title") or "")
+
+    try:
+        config = youtube_api.load_config()
+        backend = args.backend or config["backend"]
+        if args.check and backend != "api":
+            parser.error("--check は --backend api と一緒に使ってください")
+        if backend == "api":
+            print("送り方: YouTube Data API")
+            print("動画:", video)
+            print("題名:", title)
+            return upload_with_api(
+                run_dir, video, data, config, force=args.force, check=args.check
+            )
+        # API で送りかけた・送った動画を、画面の操作で重ねて出さない。
+        journal = youtube_api.Journal(run_dir)
+        if journal.state == youtube_api.PUBLISHED:
+            print("この動画は API で公開済みです。")
+            report_published(journal.item(), run_dir)
+            return 0
+        if journal.state in youtube_api.IN_FLIGHT:
+            print("この動画は API で送った途中です。二重投稿を避けるため、画面の操作では出しません。")
+            return 2
+    except youtube_api.ApiStop as stop:
+        print(f"止めました: {stop}")
+        return 2
+
     shots = run_dir / "check"
     shots.mkdir(exist_ok=True)
     inputs = {
