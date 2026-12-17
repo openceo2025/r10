@@ -13,7 +13,7 @@
 
 | いつ | 何を | どこ |
 |---|---|---|
-| 12/17 21:00 | **12/16 の note**のインプレッションを読み、上位3本を記録する。1位の plan に、映像の指示と**読み上げ文**を書く | `tools/pick_shorts.py`・`tools/run_shorts_selection.py --plan-only` |
+| 12/17 21:00 | **12/16 の note**のインプレッションを読み、上位3本を記録する。1位の plan に、映像の指示と**読み上げ文**を書き、**声を作って読みを確かめる** | `tools/pick_shorts.py`・`tools/run_shorts_selection.py --plan-only`・`nicchi_short.py voice` |
 | 12/18 03:00〜05:00 | 1位の1本を声つきで作る（GPU を空けてから） | `tools/run_shorts_selection.py` |
 | 12/18 07:30 | その1本だけを YouTube へ公開する | `tools/upload_shorts_next.py` |
 
@@ -109,13 +109,33 @@
    - 1行目は、題名の言い直しではなく**意外な一言**。すぐ読み始めるので、前置きをしない。
      例: 題名「赤鼻のトナカイは、なぜ赤い鼻？」→「赤鼻のトナカイは、もともと百貨店の広告でした。」
    - 1行は `caption` で30文字くらいまで（約6秒）。長いと映像が最後の絵で止まる。
-   - `narration` は、読み間違えそうな漢字をひらがなにする。迷ったら全部ひらがなでよい。
-     例: 干した→ほした、豊作→ほうさく、百貨店→ひゃっかてん。
+   - `narration` は、読み間違えそうな漢字をひらがなにする。例: 干した→ほした、豊作→ほうさく。
+   - ただし、言葉の中の「は」「へ」は**カタカナ**にする。ひらがなだと「わ」「え」と読むことがある。
+     例: 赤鼻→アカハナ（「あかはな」は「あかわな」と読まれた。2026-12-17 実測）。
+   - 行の頭の語が崩れたら、前に言葉を足す（`caption` も同じに直す）。
+     例: 「からかわれた赤い鼻が」→「みんなにからかわれた赤い鼻が」。
    - 数字もひらがなで書く。例: 約240万部→やく、にひゃくよんじゅうまんぶ。
    - 息つぎの場所に「、」を入れる。
    - `caption` にない言葉を `narration` に足さない。事実は記事にあることだけ。
 
    書いたら `nicchi_short.py preview --run <run>` で確認する（GPU なし。出るのは無音版の文字）。
+
+5. **声を作って、読みを確かめる（21:00 のうちに）**
+
+   `reserve_foundation` r10 を取り、Publisher のフォルダで走らせて、終わったら `release_foundation`。
+   映像がまだ無くても作れる。3行で1〜3分。使ったモデルは自分で降りる。
+
+   ```bash
+   python -X utf8 shorts/nicchi_short.py voice --run <run>
+   ```
+
+   - 終了コード 0: 全部の行が合った。この声は 03:00 にそのまま使われる（文を変えなければ作り直さない）。
+   - 終了コード 7: 合わない行が出る（`line-01「…」`）。その行の `narration` の書き方を変えて、もう一度
+     走らせる。直した行と合わなかった行だけ作り直す。4回直しても合わなければ、その行を言いかえる。
+   - 聞こえた文との違いが**書き方だけ**（同じ音）だと確かめたときだけ、`--accept line-02` で通す。
+     本当の読み間違いには使わない。
+   - それでも合わなければ、そのまま終えてよい。03:00 の道具が無音の1本でつなぐ。報告に残す。
+
    空の欄があると、03:00 の道具は GPU を使う前に `status: needs_prompts`（終了コード 3）で
    止まり、どの行の何が空かを出す。書いてからもう一度走らせると、同じ run で続きから進む。
 
@@ -137,8 +157,8 @@ python -X utf8 tools/run_shorts_selection.py
   `status: needs_prompts` で止まり（`caption`・`narration` が空のときも同じ）、
   書き込まれてからもう一度走らせると、同じ run で
   `nicchi_short.py generate` → `voice --voice nicchi-b` → `render --voice nicchi-b` を行う。
-- **声**: 行ごとに機械が聞き取り、読みがなにそろえて文と比べる。10% を超えるずれが
-  3回作り直しても残る・声が作れない・音量がそろわない・時間が足りないときは、
+- **声**: 行ごとに機械が聞き取り、読みがなにそろえて文と比べる。音が1つでも違う行が
+  5回作り直しても残る・声が作れない・音量がそろわない・時間が足りないときは、
   **同じ映像で無音の1本**を作る。`status` は `ok` のままで、理由は ready.json と handoff.json の
   `voice_error`、画面の「⚠ 声つきにできず、無音の1本にしました」に出る。
   **その日の報告に、無音にした理由を必ず書く。**
@@ -740,3 +760,20 @@ python -X utf8 tools/upload_shorts_next.py             # 1本だけ公開する
 - `upload_shorts_next.py` が3本とも mark_youtube_uploaded.py まで実行し、`upload.json` は3本とも notUploaded:false・publishedUrl / publishedAt 記録済み。実行後の `--dry-run` は「投稿する未投稿の Shorts はありません」。
 - `record_schedule_result`: occurrenceId a865771a-717b-43ff-a046-f2c15261b649（current/daily とも videos_uploaded 3、outcome success、reason=three_shorts_uploaded、state=uploaded_public）。
 - 次: 今夜 12/16 21:00 の選定枠（12/15 の note 16本）→ 12/17 03:00 生成 → 12/17 07:30 投稿。
+
+## 投稿: 12/17 07:30 枠（10:01 に発火）— 0本
+
+- `python -X utf8 tools/upload_shorts_next.py --dry-run` は「投稿する未投稿の Shorts はありません」（exit 0）。見た ready は `20261215-ready.json`（plan_only=true、赤鼻のトナカイ・厄年・還暦の3本とも planned、final.mp4 なし）。
+- 12/17 03:00 の生成枠は 05:01 に始まり締切 05:00 を過ぎたため生成0本だった。R10 は使っていない（reserve なし）。
+- `record_schedule_result`: occurrenceId ddb849c4-62f3-4d55-9aa3-72aef3433adc（current/daily とも videos_uploaded 0、outcome none、reason=no_unuploaded_video、state=nothing_to_upload）。
+- AI開示の欄（ヒナへの返事）は、投稿がなかったので今回は見ていない。次に実際に出す回で見る。
+
+## 声つきの通しの試し（2026-12-17、公開なし）
+
+- 記事は 12/15 選定1位の赤鼻のトナカイ。置き場所は `runs/hina-shorts-trial/`（投稿の枠が拾わない所）。
+- 06:43〜06:58: `run_shorts_selection.py` で 映像3本 → 声 → 合成まで1回で通った（status=ok）。約15分。
+- 聞き取りで「あかはな」が「赤罠」になった。違いが 4% で合格になっていたので、
+  音が1つでも違えば不合格に変えた。「、」の有無や長音（おう/おー）の違いは数えない。
+- 10:32: 文を直し、同じ映像で声と合成をやり直した。3行とも違い 0、1回目で合格、37秒。
+  final.mp4 は 1080×1920・15.5秒・-14.3 LUFS。説明文に「映像とナレーションはAIで生成しています。」。
+- GPU は前後とも空き 11,114 MiB。公開・アップロードはしていない。
