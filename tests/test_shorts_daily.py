@@ -469,6 +469,129 @@ def test_run_selection_resumes_a_plan_whose_prompts_are_filled(tmp_path: Path):
     assert modes == ["generate", "render"]
 
 
+def _spoken_plan(tmp_path: Path, selection: Path, **blank: str) -> Path:
+    """1位の記事の、声つき用に書き終えた plan（blank で1行目の欄を空にできる）。"""
+    first = json.loads(selection.read_text(encoding="utf-8"))["articles"][0]
+    run = _make_plan_run(tmp_path / "runs" / f"20261217-210000-{first['request_id']}",
+                         first["article_path"])
+    plan = json.loads((run / "plan.json").read_text(encoding="utf-8"))
+    for line in plan["lines"]:
+        line.update(caption="画面の文。", narration="がめんのぶん。")
+    plan["lines"][0].update(blank)
+    (run / "plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    return run
+
+
+def _make_spoken(tmp_path: Path, selection: Path, run_runner, **options):
+    options.setdefault("now", datetime(2026, 12, 18, 3, 0, tzinfo=JST))
+    return run_shorts_selection.make_ready(
+        selection,
+        run_root=tmp_path / "runs",
+        out_path=tmp_path / "20261128-ready.json",
+        count=1,
+        voice="nicchi-b",
+        runner=lambda *args: pytest.fail("用意した plan を作り直した"),
+        run_runner=run_runner,
+        measure=lambda: {"used_mib": 1000, "total_mib": 16000, "free_mib": 15000},
+        release=lambda **kwargs: {"freed": True},
+        **options,
+    )
+
+
+def _fake_steps(calls: list, fail: dict | None = None):
+    fail = fail or {}
+
+    def run_runner(mode, run_dir, *, voice=None):
+        calls.append((mode, voice))
+        message = fail.get((mode, voice))
+        if message:
+            return subprocess.CompletedProcess([], 7, stdout="", stderr=message + "\n")
+        return _completed("ok\n")
+
+    return run_runner
+
+
+def test_daily_run_makes_only_the_first_article_with_the_voice(tmp_path: Path):
+    selection = _make_selection(tmp_path)
+    run = _spoken_plan(tmp_path, selection)
+    calls: list = []
+    ready = _make_spoken(tmp_path, selection, _fake_steps(calls))
+
+    assert calls == [("generate", None), ("voice", "nicchi-b"), ("render", "nicchi-b")]
+    assert ready["status"] == "ok"
+    assert [(item["rank"], item["status"], item["voice"]) for item in ready["runs"]] == [
+        (1, "created", "nicchi-b")]
+    handoff = json.loads((run / "handoff.json").read_text(encoding="utf-8"))
+    assert handoff["voice"] == "nicchi-b" and handoff["voice_error"] == ""
+    assert upload_shorts_next.narrator(run) == "声つき（nicchi-b）"
+
+
+@pytest.mark.parametrize("blank", ["caption", "narration"])
+def test_daily_run_stops_before_the_gpu_without_the_words(tmp_path: Path, blank: str):
+    selection = _make_selection(tmp_path)
+    _spoken_plan(tmp_path, selection, **{blank: " "})
+    ready = _make_spoken(tmp_path, selection,
+                         lambda *args, **kwargs: pytest.fail("文がないのに作り始めた"))
+    assert ready["status"] == "needs_prompts"
+    assert ready["runs"][0]["error"] == f"{blank} が空: line-01"
+
+
+@pytest.mark.parametrize("step", ["voice", "render"])
+def test_a_failed_voice_leaves_one_silent_short_and_the_reason(tmp_path: Path, step: str):
+    selection = _make_selection(tmp_path)
+    run = _spoken_plan(tmp_path, selection)
+    calls: list = []
+    ready = _make_spoken(tmp_path, selection, _fake_steps(
+        calls, {(step, "nicchi-b"): "読み間違いが残りました: line-02"}))
+
+    assert calls[0] == ("generate", None) and calls[-1] == ("render", None)
+    record = ready["runs"][0]
+    assert (ready["status"], record["status"], record["voice"]) == ("ok", "created", None)
+    assert "line-02" in record["voice_error"]
+    assert upload_shorts_next.narrator(run).startswith("無音（声つきにできなかった理由: 読み間違い")
+
+
+def test_the_voice_counts_toward_the_deadline(tmp_path: Path):
+    selection = _make_selection(tmp_path)
+    _spoken_plan(tmp_path, selection)
+    late = datetime(2026, 12, 18, 4, 32, tzinfo=JST)  # 無音なら間に合う時刻
+    ready = _make_spoken(tmp_path, selection, now=late, run_runner=lambda *args, **kwargs:
+                         pytest.fail("間に合わないのに作り始めた"))
+    assert ready["status"] == "deadline"
+
+
+def test_the_voice_is_skipped_when_the_video_took_too_long(tmp_path: Path, monkeypatch):
+    selection = _make_selection(tmp_path)
+    _spoken_plan(tmp_path, selection)
+    passed = [0.0]
+    monkeypatch.setattr(run_shorts_selection.time, "monotonic", lambda: passed[0])
+    calls: list = []
+    steps = _fake_steps(calls)
+
+    def slow(mode, run_dir, *, voice=None):
+        passed[0] += 3300 if mode == "generate" else 1
+        return steps(mode, run_dir, voice=voice)
+
+    ready = _make_spoken(tmp_path, selection, slow, now=datetime(2026, 12, 18, 4, 2, tzinfo=JST))
+    assert calls == [("generate", None), ("render", None)]
+    assert "期限" in ready["runs"][0]["voice_error"]
+
+
+def test_command_line_defaults_are_one_short_with_the_chosen_voice(tmp_path: Path, monkeypatch):
+    selection = _make_selection(tmp_path)
+    seen: list[dict] = []
+
+    def fake(path, **options):
+        seen.append(options)
+        return {"status": "ok", "runs": []}
+
+    monkeypatch.setattr(run_shorts_selection, "make_ready", fake)
+    common = ["--selection", str(selection), "--out-dir", str(tmp_path)]
+    assert run_shorts_selection.main(common) == 0
+    assert run_shorts_selection.main([*common, "--silent", "--count", "3"]) == 0
+    assert [(item["count"], item["voice"]) for item in seen] == [(1, "nicchi-b"), (3, None)]
+
+
 def test_latest_selection_stops_when_the_choice_is_stale(tmp_path: Path):
     old = datetime(2026, 11, 29, 3, 0, tzinfo=JST)
     selection = _make_selection(tmp_path)
@@ -518,6 +641,25 @@ def test_upload_choice_falls_back_to_the_oldest_unposted_run(tmp_path: Path):
     ready.write_text(json.dumps({"runs": []}), encoding="utf-8")
     assert upload_shorts_next.choose_run(ready, runs) == (
         oldest, "runs のいちばん古い未投稿")
+
+
+def test_upload_choice_takes_todays_narrated_short_before_older_silent_ones(tmp_path: Path):
+    runs = tmp_path / "runs"
+    _make_run(runs, "20261201-030000-silent-old-note", unposted=True)
+    _make_run(runs, "20261217-030000-silent-yesterday-note", unposted=True)
+    today = _make_run(runs, "20261217-210000-spoken-note", unposted=True)
+    (tmp_path / "20261215-ready.json").write_text(json.dumps({
+        "created_at": "2026-12-17T03:00:00+09:00",
+        "runs": [{"rank": 1, "run": str(runs / "20261217-030000-silent-yesterday-note")}],
+    }), encoding="utf-8")
+    newest = tmp_path / "20261216-ready.json"
+    newest.write_text(json.dumps({
+        "created_at": "2026-12-18T03:00:30+09:00",
+        "runs": [{"rank": 1, "run": str(today)}],
+    }), encoding="utf-8")
+    ready = upload_shorts_next.latest_ready(tmp_path)
+    assert ready == newest
+    assert upload_shorts_next.choose_run(ready, runs) == (today, "ready.json の 1 位")
 
 
 def test_upload_choice_is_none_when_everything_is_posted(tmp_path: Path):
