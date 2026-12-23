@@ -97,7 +97,8 @@ R10 が**何を見て、何をしようとして、何をしたか**を、ひと
 | `r10/pet/tray.py` | 通知領域のアイコン（隠す／表示する・呼び戻す・頭・クリック性能テスト・終わる） |
 | `r10/loadsets.py` | ロードセット（モデル・量子化＋読み込み方＋使い方）。組み込みの組と `loadsets/*.json` |
 | `r10/clickbench.py` | クリック性能テスト（問題を描く・測る・数える・残す・表にする） |
-| `bench/click/` | クリック性能テストの問題（画面・正解・依頼） |
+| `bench/click/` | クリック性能テストの問題（画面・正解・依頼・投稿の画面） |
+| `r10/aim.py` | 毎日の投稿で、押す場所をモデルに言わせる手伝い（[INKLING.md](INKLING.md)、D-095） |
 | `tools/pointing/try_pointing.py` | 押す場所の実験（モデルごとに何か所当たるか） |
 
 ## 頭（ロードセット）の選び方
@@ -151,6 +152,7 @@ Qwen3.6-35B-A3Bは **Q4_K_M／IQ2_S／IQ1_M** ごとに分け、その下で
 ```bash
 python -m r10.cli clickbench run --loadset qwen36-35b [--quick] [--only done|talk]
 python -m r10.cli clickbench report
+python -m r10.cli clickbench scoreboard   # モデルごとに 1 行、速さと正確さだけの表（D-095）
 ```
 
 結果は `runs/clickbench/`。測り終えると、**ロードセットを横並びで比べる表**（`compare.html`）が開く。

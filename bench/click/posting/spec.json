@@ -1,0 +1,434 @@
+{
+ "version": "p1",
+ "note": "毎日の投稿で押す画面をまねて描いた問題（D-095）。text は、いまの手順が文字読み取りで探す文字（無いものは絵の照合か、投稿では押さない所）。use は、その場所を押す実行要素。言葉（say）は r10.aim.wording が本番の手順から作る言い方にそろえる。",
+ "pages": [
+  {
+   "name": "editor_empty",
+   "file": "editor_empty.html",
+   "targets": [
+    {
+     "id": "title",
+     "say": "題名の欄（「記事タイトル」と書いてある所）",
+     "kind": "入力欄",
+     "text": "記事タイトル",
+     "use": "note.公開する"
+    },
+    {
+     "id": "header",
+     "say": "題名の上の「見出し画像」のアイコン",
+     "kind": "アイコン",
+     "use": "note.見出し画像つきで公開する"
+    },
+    {
+     "id": "draft",
+     "say": "「下書き保存」と書いてあるボタンか欄",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "下書き保存"
+    },
+    {
+     "id": "go",
+     "say": "「公開に進む」と書いてあるボタンか欄",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "公開に進む"
+    },
+    {
+     "id": "plus",
+     "say": "本文の左の丸い「＋」のボタン",
+     "kind": "アイコン"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "editor_filled",
+   "file": "editor_filled.html",
+   "targets": [
+    {
+     "id": "header",
+     "say": "題名の上の「見出し画像」のアイコン",
+     "kind": "アイコン",
+     "use": "note.見出し画像つきで公開する"
+    },
+    {
+     "id": "draft",
+     "say": "「下書き保存」と書いてあるボタンか欄",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "下書き保存",
+     "use": "note.公開する"
+    },
+    {
+     "id": "go",
+     "say": "「公開に進む」と書いてあるボタンか欄",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "公開に進む",
+     "use": "note.公開する"
+    },
+    {
+     "id": "title",
+     "say": "題名の欄",
+     "kind": "入力欄"
+    },
+    {
+     "id": "plus",
+     "say": "本文の左の丸い「＋」のボタン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "help",
+     "say": "右下のヘルプ（？）のボタン",
+     "kind": "アイコン"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "editor_menu",
+   "file": "editor_menu.html",
+   "targets": [
+    {
+     "id": "upload",
+     "say": "メニューの「画像をアップロード」",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "画像をアッ",
+     "occurrence": 1,
+     "use": "note.見出し画像つきで公開する"
+    },
+    {
+     "id": "pick",
+     "say": "メニューの「記事にあう画像を選ぶ」",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "記事にあう画像を選ぶ"
+    },
+    {
+     "id": "past",
+     "say": "メニューの「過去の画像から選ぶ」",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "過去の画像から選ぶ"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "editor_crop",
+   "file": "editor_crop.html",
+   "targets": [
+    {
+     "id": "save",
+     "say": "切り抜きはそのままで「保存」",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "use": "note.見出し画像つきで公開する"
+    },
+    {
+     "id": "cancel",
+     "say": "切り抜きの窓の「キャンセル」のボタン",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "キャンセル"
+    },
+    {
+     "id": "zoom",
+     "say": "切り抜きの窓の、大きさを変えるつまみ",
+     "kind": "アイコン"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "publish",
+   "file": "publish.html",
+   "targets": [
+    {
+     "id": "post",
+     "say": "「投稿する」と書いてあるボタンか欄",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ],
+     "text": "投稿する",
+     "use": "note.公開する"
+    },
+    {
+     "id": "cancel",
+     "say": "「キャンセル」と書いてあるボタンか欄",
+     "kind": "文字",
+     "text": "キャンセル"
+    },
+    {
+     "id": "tag",
+     "say": "ハッシュタグを追加する欄",
+     "kind": "入力欄",
+     "text": "ハッシュタグを追加する"
+    },
+    {
+     "id": "free",
+     "say": "記事タイプの「無料」",
+     "kind": "チェック",
+     "text": "無料"
+    },
+    {
+     "id": "paid",
+     "say": "記事タイプの「有料」",
+     "kind": "チェック",
+     "text": "有料"
+    },
+    {
+     "id": "add2",
+     "say": "「コーヒーの話」のマガジンの「追加」のボタン",
+     "kind": "文字",
+     "flags": [
+      "行",
+      "似たもの"
+     ]
+    },
+    {
+     "id": "schedule",
+     "say": "「日時を指定して投稿する」のスイッチ",
+     "kind": "チェック",
+     "flags": [
+      "行"
+     ]
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "published",
+   "file": "published.html",
+   "targets": [
+    {
+     "id": "close",
+     "say": "公開の知らせの窓の右上の閉じる（×）",
+     "kind": "アイコン"
+    },
+    {
+     "id": "copy",
+     "say": "「記事の URL をコピー」と書いてあるボタンか欄",
+     "kind": "文字",
+     "text": "記事の URL をコピー"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "compose_empty",
+   "file": "compose_empty.html",
+   "targets": [
+    {
+     "id": "text",
+     "say": "投稿欄（「いまどうしてる？」と書いてある所）",
+     "kind": "入力欄",
+     "text": "いまどうしてる"
+    },
+    {
+     "id": "add",
+     "say": "投稿欄の右下の「＋」（ポストを追加）のボタン",
+     "kind": "アイコン",
+     "use": "x.リプライつきで投稿する"
+    },
+    {
+     "id": "image",
+     "say": "投稿欄の下の、画像を添付するアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "drafts",
+     "say": "投稿の窓の右上の「下書き」",
+     "kind": "文字",
+     "text": "下書き"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "compose_ja",
+   "file": "compose_ja.html",
+   "targets": [
+    {
+     "id": "send",
+     "say": "投稿の窓の右下の「ポストする」のボタン（左のメニューのほうではない）",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "add",
+     "say": "投稿欄の右下の「＋」（ポストを追加）のボタン",
+     "kind": "アイコン",
+     "use": "x.リプライつきで投稿する"
+    },
+    {
+     "id": "text",
+     "say": "投稿欄の本文",
+     "kind": "入力欄"
+    },
+    {
+     "id": "who",
+     "say": "投稿の窓の「全員が返信できます」",
+     "kind": "文字",
+     "text": "全員が返信できます"
+    },
+    {
+     "id": "close",
+     "say": "投稿の窓の左上の閉じる（×）",
+     "kind": "アイコン"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "compose_en",
+   "file": "compose_en.html",
+   "targets": [
+    {
+     "id": "send",
+     "say": "投稿の窓の右下の「Post」のボタン（左のメニューのほうではない）",
+     "kind": "文字",
+     "flags": [
+      "似たもの"
+     ]
+    },
+    {
+     "id": "add",
+     "say": "投稿欄の右下の「＋」（ポストを追加）のボタン",
+     "kind": "アイコン",
+     "use": "x.リプライつきで投稿する"
+    },
+    {
+     "id": "image",
+     "say": "投稿欄の下の、画像を添付するアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "face",
+     "say": "投稿欄の下の、絵文字のアイコン",
+     "kind": "アイコン"
+    },
+    {
+     "id": "drafts",
+     "say": "投稿の窓の右上の「Drafts」",
+     "kind": "文字",
+     "text": "Drafts"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "compose_thread",
+   "file": "compose_thread.html",
+   "targets": [
+    {
+     "id": "send",
+     "say": "「Post all」と書いてあるボタンか欄",
+     "kind": "文字",
+     "text": "Post all"
+    },
+    {
+     "id": "text2",
+     "say": "2 本目の投稿の本文の欄",
+     "kind": "入力欄",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "text",
+     "say": "1 本目の投稿の本文の欄",
+     "kind": "入力欄",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "add",
+     "say": "投稿欄の右下の「＋」（ポストを追加）のボタン",
+     "kind": "アイコン"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "my_posts",
+   "file": "my_posts.html",
+   "targets": [
+    {
+     "id": "now",
+     "say": "12 秒前の投稿の本文",
+     "kind": "文字",
+     "flags": [
+      "行",
+      "似たもの"
+     ],
+     "use": "x.投稿する（載った投稿を開く）"
+    },
+    {
+     "id": "yesterday",
+     "say": "23 時間前の投稿の本文",
+     "kind": "文字",
+     "flags": [
+      "行",
+      "似たもの"
+     ]
+    },
+    {
+     "id": "now_reply",
+     "say": "いちばん上の投稿の返信（ふきだし）のアイコン",
+     "kind": "アイコン",
+     "flags": [
+      "行"
+     ]
+    },
+    {
+     "id": "search",
+     "say": "右上の検索の欄",
+     "kind": "入力欄"
+    }
+   ],
+   "scale": 1.0
+  },
+  {
+   "name": "editor_filled@125",
+   "file": "editor_filled.html",
+   "scale": 1.25,
+   "same_as": "editor_filled"
+  },
+  {
+   "name": "publish@125",
+   "file": "publish.html",
+   "scale": 1.25,
+   "same_as": "publish"
+  },
+  {
+   "name": "compose_ja@125",
+   "file": "compose_ja.html",
+   "scale": 1.25,
+   "same_as": "compose_ja"
+  }
+ ]
+}

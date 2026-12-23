@@ -66,6 +66,8 @@ class Profile:
     start_timeout: float = START_TIMEOUT
     request_timeout: float = 60.0
     note: str = ""
+    llama_dir: str = ""  # このモデルだけ別の llama.cpp で動かすときの、フォルダの名前
+    answer_first: bool = False  # 考える段を開かせず、答えから書かせる（D-095）
 
 
 PROFILES = (
@@ -91,6 +93,15 @@ PROFILES = (
             args=("--fit", "on"),
             gpu_layers=False, start_timeout=900.0, request_timeout=300.0,
             note="12GB の VRAM に載らない MoE。--fit で動かす。耳は無い"),
+    # Inkling 2 Mini（D-095）。10 月の llama.cpp では読めないので、並べて置いた新しいほうで
+    # 動かす。読み込み方の理由はロードセット（r10.loadsets の _INKLING）に書いた。
+    Profile("inkling-2-mini",
+            args=("-ngl", "99", "-ot", r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps=CPU",
+                  "-fa", "on", "--image-max-tokens", "1300", "--parallel", "1",
+                  "--cache-ram", "0"),
+            gpu_layers=False, start_timeout=900.0, request_timeout=180.0,
+            llama_dir="llama.cpp-v1.2.0", answer_first=True,
+            note="12GB の VRAM に載らない MoE。3 回まわる層だけ GPU に置く。耳は無い"),
 )
 
 
@@ -156,7 +167,17 @@ class Settings:
 # ---------------------------------------------------------------------------
 
 
-def find_exe() -> Path | None:
+def find_exe(folder: str = "") -> Path | None:
+    """llama-server の場所。``folder`` は、その組だけ別の llama.cpp を使うときの名前。
+
+    名前を言われたら**そこだけ**を見る。無いからといっていつもの llama.cpp で立ち上げると、
+    読めないモデルを読ませて分かりにくい止まり方をするか、違う版で測ってしまう（D-095）。
+    """
+    if folder:
+        places = [Path(folder)] if Path(folder).is_absolute() else \
+            [Path(root).parent / folder for root in (os.environ.get(ENV_LLAMA), *LLAMA_DIRS)
+             if root]
+        return next((place / EXE for place in places if (place / EXE).exists()), None)
     configured = os.environ.get(ENV_LLAMA)
     roots = [configured] if configured else list(LLAMA_DIRS)
     roots.append(str(Path(__file__).resolve().parents[4] / "tools" / "llama.cpp"))
@@ -269,6 +290,16 @@ class Server:
         model = self.model or pick_model(self.settings)
         return profile_for(model.path if model else self.settings.model)
 
+    def llama_dir(self) -> str:
+        """この組だけの llama.cpp のフォルダの名前。空ならいつものもの。"""
+        if self.loadset is not None:
+            return getattr(self.loadset, "llama_dir", "")
+        return self.profile().llama_dir
+
+    def exe(self) -> Path | None:
+        folder = self.llama_dir()
+        return find_exe(folder) if folder else find_exe()
+
     def command(self, exe: Path, model: Model) -> list[str]:
         """llama-server を立ち上げる行（実行ファイルから）。"""
         port = self.settings.url.rsplit(":", 1)[-1].strip("/")
@@ -296,7 +327,7 @@ class Server:
         控えが無い（r10 の外で立ち上げた・前の版の r10 が立ち上げた）なら、
         違うものとして扱う。同じモデルでも読み込み方が違えば立て直す。
         """
-        exe, model = find_exe(), pick_model(self.settings)
+        exe, model = self.exe(), pick_model(self.settings)
         if exe is None or model is None:
             return False
         try:
@@ -309,7 +340,9 @@ class Server:
     def client(self) -> Llama:
         if self.loadset is not None:
             return self.loadset.client(self.settings.url, self.settings.model)
-        return Llama(self.settings.url, model="", timeout=self.profile().request_timeout)
+        profile = self.profile()
+        return Llama(self.settings.url, model="", timeout=profile.request_timeout,
+                     answer_first=profile.answer_first)
 
     def _ready(self, client: Llama) -> Llama:
         """返す判定器に、落ちたら立て直す道を付ける。"""
@@ -412,7 +445,7 @@ class Server:
 
     def start(self, *, log=None) -> None:
         say = log or (lambda _m: None)
-        exe = find_exe()
+        exe = self.exe()
         if exe is None:
             raise JudgeUnavailable(explain("llama-server が見つかりません", self))
         model = pick_model(self.settings)
@@ -583,8 +616,15 @@ def explain(detail: str, server: "Server | None" = None) -> str:
     settings = server.settings if server else Settings.load()
     lines = ["判定器（SLM）を使えません", f"  理由: {detail}", ""]
 
-    exe = find_exe()
-    if exe is None:
+    folder = server.llama_dir() if server else ""
+    exe = find_exe(folder) if folder else find_exe()
+    if exe is None and folder:
+        lines += [
+            f"  ■ このモデルは、並べて置いた llama.cpp（{folder}）で動かします。",
+            "    入れ方は docs/INKLING.md にあります。いつもの llama.cpp は変えません",
+            "",
+        ]
+    elif exe is None:
         lines += [
             "  ■ llama.cpp を入れてください（CUDA 版の zip を展開するだけです）:",
             "    https://github.com/ggml-org/llama.cpp/releases",

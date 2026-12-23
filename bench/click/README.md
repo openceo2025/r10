@@ -96,6 +96,26 @@ Jev-Omniの試験手順は [docs/JEV_OMNI.md](../../docs/JEV_OMNI.md)。画像�
 - 部品が画面からはみ出さないようにする（はみ出すと止まる）
 - 開いたメニューなどで、押してほしい部品を隠さない（隠れていると止まる）
 
+## 投稿の画面（D-095）
+
+`posting/` は、毎日の投稿で押す画面（記事の編集・見出し画像の切り抜き・公開の設定・投稿の窓）を
+まねて描いた 66 か所です。標準とは別の組で、版も別（`p1`）。標準の点数とは混ぜません。
+
+```bash
+python -m r10.cli clickbench run --set 投稿の画面 --loadset inkling2-mini
+python -m r10.cli clickbench run --set 投稿の画面 --loadset ocr   # いまの投稿のやり方（文字読み取り）
+python -m r10.cli clickbench scoreboard                           # モデルごとに 1 行の、速さと正確さの表
+python -m r10.cli clickbench build --set 投稿の画面               # 描き直す
+```
+
+- `text`: いまの手順が文字読み取りで探す文字。文字読み取り（`ocr`）は、これのある 28 か所だけを測る。
+  表の「文字の所だけ」の列が、モデルと文字読み取りを同じ問題で比べた数字
+- `use`: 本番でその場所を押す実行要素。`say` は、本番でモデルに渡す言葉（`r10.aim.wording`）と同じにする
+- 本物のサイトの絵や名前は使っていない（部品の並びと言葉だけを似せて描いた）
+
+`--set 実際の投稿` は、本番の投稿で押した画面（`runs/clickbench/posted/`）。押す場所の手伝い
+（[docs/INKLING.md](../../docs/INKLING.md)）を使っていると、1 か所ずつたまります。私物を含むので追跡しません。
+
 ## この PC だけの実画面
 
 `runs/clickbench/local/` に、その PC の実際の画面（`codex.png` など）と `set.json`（形は `v1/set.json`

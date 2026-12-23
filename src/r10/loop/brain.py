@@ -297,7 +297,11 @@ class Brain:
 
         ``k``    左上 (0,0)・右下 (1000,1000) の {"x","y"}
         ``box``  同じ目盛りの {"bbox_2d": [x1,y1,x2,y2]}（Qwen-VL の流儀）
+        ``px``   1 枚目の画像のピクセルの {"x","y"}（Inkling 2。作った側は答え方の決まりを
+                 書いていないが、1280×800 の画面をピクセルで答えさせて 11 手とも当たった
+                 報告がある。D-095）
         """
+        size = png_size(png) if style == "px" else (0, 0)
         lines = [f"1 枚目の画像の上で、次のものを探してください: {target}"]
         if note:
             lines.append(note)
@@ -309,6 +313,11 @@ class Brain:
             lines.append("それを囲む四角を、1 枚目の画像の左上を (0,0)、右下を (1000,1000) とした"
                          '座標で答えてください。{"bbox_2d": [x1, y1, x2, y2]} の JSON だけを書く。')
             schema = BOX_SCHEMA
+        elif style == "px":
+            lines.append(f"1 枚目の画像の大きさは、幅 {size[0]}・高さ {size[1]} ピクセルです。それの"
+                         "真ん中の位置を、画像の左上を (0,0) としたピクセルの座標で答えて"
+                         'ください。{"x": 整数, "y": 整数} の JSON だけを書く。')
+            schema = POINT_SCHEMA
         else:
             lines.append("それの真ん中の位置を、1 枚目の画像の左上を (0,0)、右下を (1000,1000) とした"
                          '座標で答えてください。{"x": 整数, "y": 整数} の JSON だけを書く。')
@@ -320,10 +329,18 @@ class Brain:
             raise  # 頭が落ちて立て直せなかった。「見つからない」ではない
         except JudgeUnavailable:
             return None
-        return read_point(raw, style)
+        return read_point(raw, style, size)
 
 
-def read_point(raw: str, style: str) -> tuple[float, float] | None:
+def png_size(png: bytes) -> tuple[int, int]:
+    """PNG の幅と高さ（先頭の IHDR に書いてある）。"""
+    if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n":
+        return 0, 0
+    return int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+
+
+def read_point(raw: str, style: str,
+               size: tuple[int, int] = (0, 0)) -> tuple[float, float] | None:
     numbers = [float(n) for n in re.findall(r"(?<![A-Za-z_])-?\d+(?:\.\d+)?", raw or "")]
     if style == "box":
         if len(numbers) < 4:
@@ -334,6 +351,11 @@ def read_point(raw: str, style: str) -> tuple[float, float] | None:
         if len(numbers) < 2:
             return None
         x, y = numbers[:2]
+    if style == "px":
+        width, height = size
+        if not (width and height and 0 <= x <= width and 0 <= y <= height):
+            return None
+        return x / width, y / height
     if not (0 <= x <= 1000 and 0 <= y <= 1000):
         return None
     return x / 1000, y / 1000

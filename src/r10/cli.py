@@ -606,7 +606,15 @@ def cmd_clickbench(args: argparse.Namespace) -> int:
     from r10 import clickbench, loadsets
 
     if args.action == "build":
-        print(f"標準の画面を描きました: {clickbench.build()}")
+        base = clickbench.POSTING_BENCH if args.set == clickbench.POSTING else None
+        print(f"{args.set if base else '標準'}の画面を描きました: {clickbench.build(base=base)}")
+        return 0
+    if args.action == "scoreboard":
+        path = clickbench.write_scoreboard()  # モデルごとに 1 行、速さと正確さだけ（D-095）
+        print(clickbench.scoreboard_text())
+        print(path)
+        if not args.no_open:
+            clickbench.open_page(path)
         return 0
     if args.action == "report":
         clickbench.write_index()
@@ -616,7 +624,13 @@ def cmd_clickbench(args: argparse.Namespace) -> int:
             clickbench.open_page(path)  # .html の関連付けではなく、ブラウザで開く
         return 0
     chosen = loadsets.load_all(args.workspace)
-    if args.loadset != "all":
+    posting = args.set in (clickbench.POSTING, clickbench.POSTED)
+    if args.loadset == clickbench.OCR:
+        if not posting:
+            print("✗ 文字読み取りで測れるのは --set 投稿の画面 だけです")
+            return 2
+        chosen = [clickbench.ocr_loadset()]
+    elif args.loadset != "all":
         chosen = [ls for ls in chosen if ls.id == args.loadset]
         if not chosen:
             print(f"✗ ロードセット「{args.loadset}」がありません（python -m r10.cli loadsets）")
@@ -625,7 +639,8 @@ def cmd_clickbench(args: argparse.Namespace) -> int:
         chosen = [ls for ls in chosen if ls.resolve()]
     only = "done" if args.only_done else (args.only or "")
     for ls in chosen:
-        total = clickbench.count(args.quick, only, writes=ls.backend == "llama")
+        total = clickbench.count(args.quick, only, writes=ls.backend == "llama") \
+            if not posting else len(clickbench.load(args.set)[0][::4 if args.quick else 1])
         if not total:
             print("✗ 問題がありません（済んだかの見分けは python -m r10.cli clickbench build の"
                   "あとで測れます）")
@@ -645,10 +660,11 @@ def cmd_clickbench(args: argparse.Namespace) -> int:
         folder = clickbench.measure(ls, quick_only=args.quick, which=args.set, only=only,
                                     progress=progress)
         summary = json.loads((folder / "result.json").read_text(encoding="utf-8"))["summary"]
-        standard = summary.get(clickbench.STANDARD, {})
-        if standard:
-            print(f"  指す力（標準）: {standard.get('hits')}/{standard.get('n')}"
-                  f"　1 か所 {standard.get('sec_mean')} 秒")
+        for name in clickbench.SETS:
+            score = summary.get(name, {})
+            if score:
+                print(f"  指す力（{name}）: {score.get('hits')}/{score.get('n')}"
+                      f"　1 か所 {score.get('sec_mean')} 秒")
         done = summary.get("済んだか", {})
         if done:
             print(f"  済んだかの見分け: {done.get('hits')}/{done.get('n')}"
@@ -658,6 +674,37 @@ def cmd_clickbench(args: argparse.Namespace) -> int:
             print(f"  話しかけの振り分け: {talk.get('hits')}/{talk.get('n')}"
                   f"　迷わずに取り違えた {talk.get('wrong_sure')}・迷った {talk.get('unsure')}")
         print(f"  → {folder / 'report.html'}")
+    return 0
+
+
+def cmd_clickmodel(args: argparse.Namespace) -> int:
+    """毎日の投稿で、押す場所をモデルに言わせるか（D-095）。"""
+    from dataclasses import replace
+
+    from r10 import aim, clickbench, loadsets
+
+    settings = aim.AimSettings.load()
+    if args.mode or args.loadset:
+        loadset = loadsets.find(args.loadset or settings.loadset, args.workspace)
+        if loadset is None:
+            print(f"✗ ロードセット「{args.loadset}」がありません（python -m r10.cli loadsets）")
+            return 2
+        settings = replace(settings, mode=args.mode or settings.mode, loadset=loadset.id)
+        if settings.mode == aim.LEAD and loadset.resolve() is None:
+            print(f"✗ 「{loadset.name}」のモデルがこの PC に見つかりません（docs/INKLING.md）")
+            return 2
+        settings.save()
+    does = {aim.OFF: "使わない（文字読み取りと絵の照合だけ）",
+            aim.RECORD: "押すのは今までどおり。押した画面だけ残す",
+            aim.LEAD: "モデルが先に指し、文字か絵で確かめて押す"}
+    print(f"毎日の投稿の押す場所: {does[settings.mode]}")
+    print(f"  モデル: {settings.loadset}　対象: {'・'.join(settings.elements)}")
+    print(f"  設定: {aim.settings_path()}")
+    kept = len(clickbench.load(clickbench.POSTED)[0])
+    print(f"  ためた本番の画面: {kept} か所")
+    for name, row in aim.tally(Path(args.workspace)).items():
+        print(f"  {name}: 本番で {row['same']}/{row['n']} か所がいまのやり方と同じ・"
+              f"1 か所 {row['sec']} 秒・モデルだけで押した {row['rescued']}")
     return 0
 
 
@@ -778,12 +825,17 @@ def build_parser() -> argparse.ArgumentParser:
     sets.set_defaults(func=cmd_loadsets)
 
     bench = sub.add_parser("clickbench", help="クリック性能テスト（押す場所を当てる力を測る）")
-    bench.add_argument("action", nargs="?", default="run", choices=("run", "report", "build"))
+    bench.add_argument("action", nargs="?", default="run",
+                       choices=("run", "report", "build", "scoreboard"))
     bench.add_argument("--loadset", default="qwen36-35b",
                        help="測るロードセットの id（all でこの PC の全部）")
     bench.add_argument("--quick", action="store_true", help="4 問に 1 問だけ（手早く）")
-    bench.add_argument("--set", default="all", choices=("all", "標準", "実画面"),
-                       help="測る画面の組")
+    bench.add_argument("--set", default="all",
+                       type=lambda name: {"standard": "標準", "local": "実画面", "posting": "投稿の画面",
+                                          "posted": "実際の投稿"}.get(name, name),
+                       choices=("all", "標準", "実画面", "投稿の画面", "実際の投稿"),
+                       help="測る画面の組（投稿の画面 = posting と 実際の投稿 = posted は、毎日の投稿で押す場所だけ。"
+                            "--loadset ocr でいまのやり方も測れる）")
     bench.add_argument("--workspace", default=".", help="loadsets/ を置いた場所")
     bench.add_argument("--only", choices=("done", "talk", "point"),
                        help="done: 済んだかの見分けだけ（終わりどきの基準を決める）・"
@@ -791,6 +843,14 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--only-done", action="store_true", help="--only done と同じ")
     bench.add_argument("--no-open", action="store_true", help="report で表を開かない")
     bench.set_defaults(func=cmd_clickbench)
+
+    aims = sub.add_parser("clickmodel", help="毎日の投稿で、押す場所をモデルに言わせるか")
+    aims.add_argument("mode", nargs="?", choices=("off", "record", "lead"),
+                      help="off: 使わない・record: 押した画面だけ残す・lead: モデルが先に指し、"
+                           "文字か絵で確かめて押す（省くと、いまの設定と数字を出す）")
+    aims.add_argument("--loadset", help="使うロードセットの id（既定 inkling2-mini）")
+    aims.add_argument("--workspace", default=".", help="runs/ と loadsets/ を置いた場所")
+    aims.set_defaults(func=cmd_clickmodel)
 
     loop = sub.add_parser("loopbench", help="連続作業の達成・誤完了・相談を測る")
     loop.add_argument("action", nargs="?", default="run", choices=("run", "report", "teach"))

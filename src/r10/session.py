@@ -495,6 +495,18 @@ class Session:
         return JudgeContext(now=now_line(), trail=self.trail.lines(),
                             knowledge=learned)
 
+    def _aim(self, scenario):
+        """押す場所の手伝い（D-095）。設定していない・押す手が無い実行要素なら None。"""
+        from r10.aim import Aim, AimSettings
+
+        settings = AimSettings.load()
+        if self.dry or not settings.covers(scenario.name) or \
+                not any(step.verb in ("click", "image") for step in flatten(scenario)):
+            return None
+        aim = Aim(settings, scenario.name, self.workspace.root, log=self.journal.write)
+        aim.warm()
+        return aim
+
     def _run_element(self, call: Call) -> dict[str, Any]:
         assert self.journal is not None
         scenario = load_scenario(call.folder / "element.yaml")
@@ -525,6 +537,7 @@ class Session:
                                   f"{call.name}_{outcome.step.index}",
                                   runner.capture_region)
 
+        aim = self._aim(scenario)
         runner = Runner(
             eyes,
             hands,
@@ -539,12 +552,16 @@ class Session:
             judge=self.judging(required=False) if _marked(scenario) else None,
             situation=self.situation,
             x_work_id=self.x_work_id,
+            aim=aim,
         )
         self.control.enter(total)
+        outcome = None
         try:
             outcome = runner.run(scenario, call.inputs)
         finally:
             self.control.leave()
+            if aim is not None:
+                aim.finish(outcome is not None and outcome.ok)
         self.steps_total += len(outcome.outcomes)
 
         if not outcome.ok:

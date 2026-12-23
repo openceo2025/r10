@@ -252,6 +252,7 @@ python -m r10.cli judge "いま見えているのは何ですか" "勤務表" "�
 | [docs/AGENT_PLAN.md](docs/AGENT_PLAN.md) | 常駐の作り直しの手順（1〜7、すべて済） |
 | [docs/X_POSTING.md](docs/X_POSTING.md) | X に投稿する設計（想定・照合・止まったとき） |
 | [docs/PUBLISHER.md](docs/PUBLISHER.md) | Publisher → R10 投稿実行プロトコル（R10 側の仕様） |
+| [docs/INKLING.md](docs/INKLING.md) | 押す場所を Inkling 2 Mini に言わせる（入れ方・測り方・毎日の投稿での使い方） |
 | [docs/GPU_RELEASE.md](docs/GPU_RELEASE.md) | GPU を使う仕事の解放ルール（終わりに必ず解放し、結果で確かめる） |
 
 ## 練習用のモック業務システム

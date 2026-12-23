@@ -470,6 +470,8 @@ def measure(args):
         raise ValueError(f"測定用ポート {server.port()} は使用中です。別の --url を指定してください")
     source_files = ("loop/agent.py", "loop/brain.py", "loop/pointer.py", "loadsets.py", "loopbench.py", "loopbench_app.py")
     source_hashes = {name: digest(Path(__file__).parent / name) for name in source_files}
+    # 並べて置いた llama.cpp で動くロードセット（D-095）は、その実行ファイルを控える
+    exe_folder = [loadset.llama_dir] if getattr(loadset, "llama_dir", "") else []
     provenance = {"version": VERSION, "label": args.label, "host": platform.node(),
                   "platform": platform.platform(), "loadset": loadset.as_json(),
                   "model": str(model.path), "mode": "desktop-copy" if args.desktop else "model-copy",
@@ -480,7 +482,7 @@ def measure(args):
                   "automatic_dream": False, "source_sha256": source_hashes,
                   "memory_seed_teaching": json.loads((seed / "teaching.json").read_text(encoding="utf-8"))
                   if seed and (seed / "teaching.json").is_file() else None,
-                  "command": server.command(find_exe(), model),
+                  "command": server.command(find_exe(*exe_folder), model),
                   "started": datetime.now().astimezone().isoformat(), "resources_before": resources()}
     if args.resume:
         previous = json.loads((folder / "run.json").read_text(encoding="utf-8"))

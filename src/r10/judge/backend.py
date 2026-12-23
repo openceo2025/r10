@@ -118,8 +118,14 @@ class Llama:
     name = "llama"
 
     def __init__(self, url: str = DEFAULT_URL, *, timeout: float = 60.0,
-                 model: str = "", revive: Callable[[str], bool] | None = None) -> None:
+                 model: str = "", revive: Callable[[str], bool] | None = None,
+                 answer_first: bool = False, think_tokens: int = 0) -> None:
         self.url = url.rstrip("/")
+        # 考えるのを切れないモデル（Inkling 2）のための 2 つ（D-095）。answer_first は、
+        # 答えの段を開いた続きから書かせる。think_tokens は、文を書かせるときだけ、答える
+        # 前にこの数まで浅く考えさせる（選ばせるときは 1 トークンで比べるので考えさせない）
+        self.answer_first = answer_first
+        self.think_tokens = int(think_tokens)
         self.timeout = timeout
         self.model = model
         # 聞いている最中に llama-server が落ちたら（接続を切られた・断られた）、これで
@@ -181,7 +187,7 @@ class Llama:
         labels = list(labels)
         ask = self.fit(ask)
         body = {
-            "messages": [{"role": "user", "content": _content(ask)}],
+            "messages": self._messages(ask, answer=self.answer_first),
             "temperature": 0.0,
             "max_tokens": 1,
             "logprobs": True,
@@ -206,23 +212,39 @@ class Llama:
     def say(self, ask: Ask, *, limit: int = 200, schema: dict[str, Any] | None = None) -> str:
         """``schema`` を渡すと、その JSON の形でしか書けないように縛る（D-072）。"""
         ask = self.fit(ask)
+        thinks = self.think_tokens > 0
         body = {
-            "messages": [{"role": "user", "content": _content(ask)}],
+            "messages": self._messages(ask, answer=self.answer_first and not thinks),
             "temperature": 0.0,
-            "max_tokens": int(limit),
+            "max_tokens": int(limit) + max(0, self.think_tokens),
         }
         if schema is not None:
             body["response_format"] = {"type": "json_schema",
                                        "json_schema": {"name": "answer", "schema": schema}}
         if self.model:
             body["model"] = self.model
-        found = self._chat(body)
+        found = self._chat(body, effort="minimal" if thinks else "none")
         message = (found.get("choices") or [{}])[0].get("message") or {}
         return str(message.get("content") or "").strip()
 
     # -- HTTP --------------------------------------------------------------
 
-    def _chat(self, body: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _messages(ask: Ask, *, answer: bool = False) -> list[dict[str, Any]]:
+        """聞く文。``answer`` なら、答えの段を開いたところまでをこちらで書いておく。
+
+        llama.cpp は、最後が assistant の発言ならその続きを書かせる。Inkling 2 の返事は
+        「考える段」と「答えの段」に分かれ、どちらを開くかから書き始めるので、空の答えの段を
+        渡すと考えずに答える。**中身は空の文字列ではなく、空の文を 1 つ持つ並びにする**——
+        空の文字列だと llama.cpp v1.2.0 はこの発言ごと捨て、何も変わらない（2026-12-23、
+        v1.2.0 を建てて、同じひな型の作りもののモデルで確かめた。D-095）。
+        """
+        messages: list[dict[str, Any]] = [{"role": "user", "content": _content(ask)}]
+        if answer:
+            messages.append({"role": "assistant", "content": [{"type": "text", "text": ""}]})
+        return messages
+
+    def _chat(self, body: dict[str, Any], effort: str = "none") -> dict[str, Any]:
         """考える合図を止めて聞く。止められないモデルなら、そのまま聞く。"""
         if self._thinking_kwarg:
             try:
@@ -231,7 +253,7 @@ class Llama:
                 return self._post("/v1/chat/completions",
                                   {**body, "chat_template_kwargs":
                                       {"enable_thinking": False,
-                                       "reasoning_effort": "none"}})
+                                       "reasoning_effort": effort}})
             except JudgeGone:
                 raise
             except JudgeUnavailable:

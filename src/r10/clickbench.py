@@ -57,6 +57,21 @@ W, H = 1920, 1080
 NEAR = 12  # 四角の外でも、これ（px）以内なら「惜しい」
 SMALL = 24  # 短い辺がこれ（px）より小さければ「小さい」
 STANDARD, REAL = "標準", "実画面"
+# 毎日の投稿で押す場所（D-095）。標準とは問題も版も別にし、混ぜない（標準の版を上げると、
+# 前に測ったモデルを全部測り直すことになる）。
+#   投稿の画面  投稿で押す画面をまねて描いたもの。リポジトリに入っていて、どの PC でも同じ
+#   実際の投稿  本番の投稿で押した画面。「押す場所の手伝い」（r10.aim）が 1 枚ずつためる。
+#               正解は、そのとき押して投稿が最後まで通った場所。私物を含むので追跡しない
+POSTING, POSTED = "投稿の画面", "実際の投稿"
+POSTING_BENCH = BENCH / "posting"
+POSTING_VERSION = "p1"
+SETS = (STANDARD, REAL, POSTING, POSTED)
+
+
+def _set_file(name: str) -> Path:
+    """その組の問題（set.json）の場所。"""
+    return {STANDARD: BENCH / VERSION, REAL: LOCAL, POSTING: POSTING_BENCH / POSTING_VERSION,
+            POSTED: RUNS / "posted"}[name] / "set.json"
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +91,8 @@ class Item:
     kind: str
     flags: tuple[str, ...]
     box: tuple[int, int, int, int]
+    text: str = ""  # いまの投稿の手順が、文字読み取りで探す文字（絵で探すものは空）
+    occurrence: int | None = None
 
     @property
     def key(self) -> str:
@@ -118,14 +135,16 @@ def distance(point: Sequence[float] | None, box: Sequence[int]) -> float | None:
 
 
 def load(which: str = "all") -> tuple[list[Item], list[Task]]:
-    """問題を読む。``which`` は 標準 / 実画面 / all。"""
+    """問題を読む。``which`` は 標準 / 実画面 / all（この 2 つ）/ 投稿の画面 / 実際の投稿。"""
     items: list[Item] = []
     tasks: list[Task] = []
     sets: list[tuple[str, Path]] = []
     if which in ("all", STANDARD, "standard"):
-        sets.append((STANDARD, BENCH / VERSION / "set.json"))
+        sets.append((STANDARD, _set_file(STANDARD)))
     if which in ("all", REAL, "local"):
-        sets.append((REAL, LOCAL / "set.json"))
+        sets.append((REAL, _set_file(REAL)))
+    if which in (POSTING, POSTED):
+        sets.append((which, _set_file(which)))
     for name, path in sets:
         if not path.exists():
             continue
@@ -138,7 +157,7 @@ def load(which: str = "all") -> tuple[list[Item], list[Task]]:
                 boxes[(page, target["id"])] = box
                 items.append(Item(name, page, image, target["id"], target["say"],
                                   target.get("kind", "文字"), tuple(target.get("flags", ())),
-                                  box))
+                                  box, str(target.get("text") or ""), target.get("occurrence")))
         for task in data.get("tasks", []):
             page = task["page"]
             entry = data["pages"][page]
@@ -261,53 +280,61 @@ def chrome() -> Path | None:
     return None
 
 
-def build(log: Callable[[str], None] = print) -> Path:
+def _draw_with_chrome(name: str, html: str, scale: float, image: Path, marked: Path,
+                      tmp: Path) -> dict[str, list[float]]:
+    """画面と、枠線つきの確かめ用の絵を描き、部品の四角（ページの座標）を返す。"""
+    exe = chrome()
+    if exe is None:
+        raise RuntimeError("Chrome が見つかりません（標準の画面を描くのに使います）")
+    size = f"--window-size={round(W / scale)},{round(H / scale)}"
+    common = [str(exe), "--headless", "--disable-gpu", "--hide-scrollbars",
+              "--no-first-run", f"--force-device-scale-factor={scale}", size,
+              f"--user-data-dir={tmp / 'chrome'}", "--virtual-time-budget=2000"]
+    steady = STEADY.format(w=round(W / scale), h=round(H / scale))
+    stem = tmp / _slug(name)
+
+    def variant(suffix: str, extra: str) -> Path:
+        path = stem.with_name(f"{stem.name}{suffix}.html")
+        path.write_text(html.replace("</body>", steady + extra + "</body>"), encoding="utf-8")
+        return path
+
+    subprocess.run(common + [f"--screenshot={image}", variant("", "").as_uri()],
+                   capture_output=True, timeout=120)
+    subprocess.run(common + [f"--screenshot={marked}", variant("-m", MARKS).as_uri()],
+                   capture_output=True, timeout=120)
+    dom = subprocess.run(common + ["--dump-dom", variant("-r", RECTS).as_uri()],
+                         capture_output=True, timeout=120).stdout.decode("utf-8", "replace")
+    found = re.search(r'<pre id="__rects"[^>]*>(.*?)</pre>', dom, re.S)
+    if not found:
+        raise RuntimeError(f"{name}: 画面か正解の四角が取れませんでした")
+    return json.loads(found.group(1).replace("&quot;", '"'))
+
+
+def build(log: Callable[[str], None] = print, *, base: Path | None = None,
+          draw: Callable[..., dict[str, list[float]]] = _draw_with_chrome) -> Path:
     """``bench/click/pages`` を描いて、``bench/click/<版>/`` に画面と正解を置く。
+
+    ``base`` に ``bench/click/posting`` を渡せば、投稿の画面を描く。
 
     Edge の headless はこの PC では何も返さなかったので Chrome を使う（D-072）。
     倍率 1.25 の画面は、窓を 1/1.25 にして倍率をかけ、1920×1080 に揃える。
     """
-    exe = chrome()
-    if exe is None:
-        raise RuntimeError("Chrome が見つかりません（標準の画面を描くのに使います）")
-    spec = json.loads((BENCH / "spec.json").read_text(encoding="utf-8"))
-    out = BENCH / spec.get("version", VERSION)
+    base = base or BENCH
+    spec = json.loads((base / "spec.json").read_text(encoding="utf-8"))
+    out = base / spec.get("version", VERSION)
     out.mkdir(parents=True, exist_ok=True)
     defined = {p["name"]: p for p in spec["pages"] if "targets" in p}
     pages: dict[str, Any] = {}
     with tempfile.TemporaryDirectory() as tmp:
-        profile = Path(tmp) / "chrome"
         for page in spec["pages"]:
             name, scale = page["name"], float(page.get("scale", 1.0))
             targets = page.get("targets") or defined[page["same_as"]]["targets"]
-            html = (BENCH / "pages" / page["file"]).read_text(encoding="utf-8")
-            size = f"--window-size={round(W / scale)},{round(H / scale)}"
-            common = [str(exe), "--headless", "--disable-gpu", "--hide-scrollbars",
-                      "--no-first-run", f"--force-device-scale-factor={scale}", size,
-                      f"--user-data-dir={profile}", "--virtual-time-budget=2000"]
-
-            steady = STEADY.format(w=round(W / scale), h=round(H / scale))
-            stem = Path(tmp) / _slug(name)
-
-            def variant(suffix: str, extra: str, stem=stem, html=html, steady=steady) -> Path:
-                path = stem.with_name(f"{stem.name}{suffix}.html")
-                path.write_text(html.replace("</body>", steady + extra + "</body>"),
-                                encoding="utf-8")
-                return path
-
+            html = (base / "pages" / page["file"]).read_text(encoding="utf-8")
             image = out / f"{_slug(name)}.png"
             marked = Path(tmp) / f"{_slug(name)}-marked.png"
-            subprocess.run(common + [f"--screenshot={image}", variant("", "").as_uri()],
-                           capture_output=True, timeout=120)
-            subprocess.run(common + [f"--screenshot={marked}", variant("-m", MARKS).as_uri()],
-                           capture_output=True, timeout=120)
-            dom = subprocess.run(common + ["--dump-dom", variant("-r", RECTS).as_uri()],
-                                 capture_output=True, timeout=120).stdout.decode("utf-8",
-                                                                                 "replace")
-            found = re.search(r'<pre id="__rects"[^>]*>(.*?)</pre>', dom, re.S)
-            if not found or not image.exists() or not marked.exists():
+            rects = draw(name, html, scale, image, marked, Path(tmp))
+            if not image.exists() or not marked.exists():
                 raise RuntimeError(f"{name}: 画面か正解の四角が取れませんでした")
-            rects = json.loads(found.group(1).replace("&quot;", '"'))
             entry = []
             for target in targets:
                 left, top, right, bottom = rects[target["id"]]
@@ -412,9 +439,14 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
         if stop() or failed_native:
             break
         clock = time.perf_counter()
-        error = ""
+        error, checking = "", []
+        # 確かめ（赤い丸の 2 択）に入った時刻。場所を言うまでの時間を分けて数える（D-095）
+        watch = lambda kind, _where: checking.append(time.perf_counter()) if kind == "check" else None  # noqa: E731
         try:
-            spot = pointer.find(picture(item.image), item.say)
+            if getattr(pointer, "reads_text", False):
+                spot = pointer.find(picture(item.image), item.text, occurrence=item.occurrence)
+            else:
+                spot = pointer.find(picture(item.image), item.say, watch=watch)
         except Exception as exc:  # noqa: BLE001 - 1 問の失敗で全体を止めない
             spot, error = None, str(exc)[:200]
             failed_native = isinstance(exc, JudgeUnavailable) and not getattr(brain.backend, "writes", True)
@@ -426,6 +458,7 @@ def run(brain, pointer, items: Sequence[Item], tasks: Sequence[Task], *,
             "small": item.small, "box": list(item.box), "point": point,
             "hit": inside(point, item.box), "near": inside(point, item.box, NEAR),
             "dist": distance(point, item.box), "sec": round(took, 2),
+            "find_sec": round(checking[0] - clock, 2) if checking else round(took, 2),
             "sure": None if spot is None else spot.sure, "how": spot.how if spot else "",
             "error": error})
         evidence(records[-1])
@@ -528,7 +561,7 @@ def summarize(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     points = [r for r in records if r["type"] == "point"]
     tasks = [r for r in records if r["type"] == "task"]
     out: dict[str, Any] = {}
-    for name in (STANDARD, REAL):
+    for name in SETS:
         mine = [r for r in points if r["set"] == name]
         if not mine:
             continue
@@ -635,6 +668,8 @@ def _score(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return {"n": len(rows), "hits": hits, "rate": round(hits / len(rows), 3),
             "near": sum(1 for r in rows if r.get("near") and not r["hit"]),
             "missing": sum(1 for r in rows if not r.get("point")),
+            # 別の物を押したか、何も無い所を押した数。見つからない（missing）は押さないので別
+            "wrong": sum(1 for r in rows if r.get("point") and not r["hit"]),
             "dist_median": _pct(dists, 0.5), "dist_p90": _pct(dists, 0.9),
             "sec_mean": _mean(secs), "sec_p90": _pct(secs, 0.9)}
 
@@ -683,26 +718,29 @@ def _order(values: Iterable[str]) -> list[str]:
 def measure(loadset, *, brain=None, quick_only: bool = False, which: str = "all",
             only: str = "", progress: Progress | None = None,
             stop: Callable[[], bool] | None = None,
-            log: Callable[[str], None] = print) -> Path:
+            log: Callable[[str], None] = print, url: str | None = None) -> Path:
     """ロードセットで測って、``runs/clickbench/<日時>_<id>/`` に残す。そのフォルダを返す。
 
     ``brain`` を渡せば（ペットが使っている頭）、立ち上げ直さずにそれを使う。
     ``only="done"`` なら、済んだかの見分けだけを測る（終わりどきの基準を決めるため）。
+    ``url`` は、いつものポート（ペットの頭）と分けて測るとき。
     """
     from r10.loop.brain import Brain
 
     started = datetime.now()
     server = None
+    if loadset.backend == OCR:
+        brain = brain or _OcrBrain()
     if brain is None:
         model = loadset.resolve()
         if model is None:
             raise RuntimeError(f"「{loadset.name}」のモデル（{loadset.model}）がこの PC に"
                                "見つかりません")
-        server = loadset.server(model)
+        server = loadset.server(model, url) if url else loadset.server(model)
         clock = time.perf_counter()
         brain = Brain(server.ensure(log=log))
         log(f"立ち上げ {time.perf_counter() - clock:.0f} 秒")
-    pointer = loadset.pointer(brain)
+    pointer = TextPointer(brain.engine) if loadset.backend == OCR else loadset.pointer(brain)
     items, tasks = load(which)
     skipped_tasks = 0
     if not getattr(brain.backend, "writes", True):
@@ -711,6 +749,14 @@ def measure(loadset, *, brain=None, quick_only: bool = False, which: str = "all"
         items, tasks = quick(items, tasks)
     dones = load_done(quick_only)
     talks = load_talk()
+    skipped_points = 0
+    if loadset.backend == OCR:
+        # 文字読み取りは、文字で探す手順のものだけ。絵で探すもの（見出し画像のアイコンなど）は、
+        # 描いた画面では本番の部品の絵と比べられないので、測らずに数だけ残す
+        kept = [item for item in items if item.text]
+        skipped_points, items = len(items) - len(kept), kept
+    if which in (POSTING, POSTED):
+        only, tasks, dones, talks = "point", [], [], []
     if only == "done":
         items, tasks, talks = [], [], []
     if only == "talk":
@@ -724,19 +770,82 @@ def measure(loadset, *, brain=None, quick_only: bool = False, which: str = "all"
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now().isoformat(timespec="seconds"),
         "complete": len(records) == len(items) + len(tasks) + len(dones) + len(talks),
-        "skipped_tasks": skipped_tasks,
+        "skipped_tasks": skipped_tasks, "skipped_points": skipped_points, "set": which,
+        "set_version": POSTING_VERSION if which == POSTING else VERSION,
         "loadset": loadset.as_json(), "model": brain.describe(),
-        "command": _command(server.port() if server else int(
+        "command": [] if loadset.backend == OCR else _command(server.port() if server else int(
             getattr(brain.backend, "url", "http://localhost:8089").rsplit(":", 1)[-1])),
-        "llama_cpp": _llama_version(), "gpu": _gpu(),
+        "llama_cpp": "" if loadset.backend == OCR else _llama_version(loadset.llama_dir), "gpu": _gpu(),
         "r10": _commit(), "host": socket.gethostname(),
     }
     return save(records, meta)
 
 
+# ---------------------------------------------------------------------------
+# いまのやり方（文字読み取り）も、同じ問題で測る（D-095）
+# ---------------------------------------------------------------------------
+
+
+OCR = "ocr"
+
+
+class TextPointer:
+    """毎日の投稿の ``click:`` と同じ探し方。画面を読み、文字が合う所の真ん中を返す。"""
+
+    reads_text = True
+    shown = W
+
+    def __init__(self, engine):
+        self.engine = engine
+
+    def find(self, image, text: str, *, occurrence: int | None = None):
+        from r10.loop.pointer import Spot
+        from r10.matching import Intent, MatchPolicy, find, narrow
+        from r10.types import Screen
+
+        screen = Screen.of(self.engine.read(image), width=image.width, height=image.height,
+                           source=getattr(self.engine, "name", "ocr"))
+        found = find(screen, text, policy=MatchPolicy.for_intent(Intent.LOCATE),
+                     occurrence=occurrence)
+        if not found.ok or found.box is None:
+            return None  # 見つからない・同じ文字が 2 つある。投稿でも押さずに止まる
+        x, y = narrow(found.box, found.needle).center
+        return Spot(x, y, "文字読み取り")
+
+
+class _OcrBrain:
+    """文字読み取りを、頭の形に合わせる（:func:`measure` が同じ流れで測れるように）。"""
+
+    def __init__(self, name: str = "windows"):
+        from r10 import ocr
+
+        self.engine = ocr.select(name)
+        self.backend = self
+        self.writes = True
+
+    def describe(self) -> str:
+        return f"{getattr(self.engine, 'name', 'ocr')} OCR"
+
+    def where(self, _png: bytes, _target: str, **_kw) -> None:
+        """慣らし。最初の 1 回だけ遅い読み込みを、測る前に済ませる。"""
+        from PIL import Image
+
+        self.engine.read(Image.new("RGB", (W, H), "white"))
+
+
+def ocr_loadset():
+    """文字読み取りを、比べる表の 1 行にするための名札。ペットの献立には出さない。"""
+    from r10.loadsets import LoadSet
+
+    return LoadSet("ocr", "いまの投稿（文字読み取り）", "windows-ocr", backend=OCR,
+                   note="毎日の投稿の click: と同じ探し方。モデルは使わない", check=False,
+                   pet_compatible=False, builtin=False)
+
+
 def save(records: Sequence[dict[str, Any]], meta: dict[str, Any]) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    kind = (f"_{meta['only']}" if meta.get("only") else "") + ("_quick" if meta.get("quick") else "")
+    part = {POSTING: "posting", POSTED: "posted"}.get(meta.get("set", ""), meta.get("only"))
+    kind = (f"_{part}" if part else "") + ("_quick" if meta.get("quick") else "")
     folder = RUNS / f"{stamp}_{meta['loadset']['id']}{kind}"
     folder.mkdir(parents=True, exist_ok=True)
     summary = summarize(records)
@@ -772,10 +881,10 @@ def _quiet(command: list[str]) -> str:
     return (done.stdout + done.stderr).decode("utf-8", "replace").strip()
 
 
-def _llama_version() -> str:
+def _llama_version(folder: str = "") -> str:
     from r10.judge.server import find_exe
 
-    exe = find_exe()
+    exe = find_exe(folder) if folder else find_exe()
     text = _quiet([str(exe), "--version"]) if exe else ""
     found = re.search(r"version:?\s*(\S+.*)", text)
     return found.group(1).strip() if found else text[:80]
@@ -834,7 +943,7 @@ def _draw_misses(folder: Path, records: Sequence[dict[str, Any]]) -> None:
 
 
 def _image_of(record: dict[str, Any]) -> Path | None:
-    base = BENCH / VERSION if record["set"] == STANDARD else LOCAL
+    base = _set_file(record["set"]).parent
     try:
         data = json.loads((base / "set.json").read_text(encoding="utf-8"))
         return base / data["pages"][record["page"]]["image"]
@@ -895,7 +1004,7 @@ def run_page(folder: Path, meta: dict[str, Any], summary: dict[str, Any],
             f"<tr><th>llama.cpp・GPU</th><td>{escape(meta.get('llama_cpp', ''))}　／　"
             f"{escape(meta.get('gpu', ''))}</td></tr>",
             "</table>"]
-    for name in (STANDARD, REAL):
+    for name in SETS:
         score = summary.get(name)
         if not score:
             continue
@@ -1025,7 +1134,7 @@ def write_index() -> Path:
             "<p class='mute'>比べるのは「指す力（標準）」。同じ問題（版）どうしで比べる。"
             "手早くは 4 問に 1 問だけ。<a href='compare.html'>ロードセットを横並びで比べる</a></p>",
             "<table><tr><th>日時</th><th>ロードセット</th><th>指す力（標準）</th>"
-            "<th>依頼から押す</th><th>実画面</th><th>1 か所</th><th>読み込み方・使い方</th>"
+            "<th>依頼から押す</th><th>実画面</th><th>投稿の画面</th><th>1 か所</th><th>読み込み方・使い方</th>"
             "<th>問題</th></tr>"]
     for folder, data in runs():
         meta, summary = data.get("meta", {}), data.get("summary", {})
@@ -1040,8 +1149,8 @@ def write_index() -> Path:
         rows.append(
             f"<tr><td><a href='{folder.name}/report.html'>{escape(meta.get('started', ''))}</a>"
             f"</td><td>{escape(ls.get('name', ''))}</td>{_rate_cell(standard)}"
-            f"{_rate_cell(task)}{_rate_cell(real)}"
-            f"<td class='n'>{_num((standard or {}).get('sec_mean'))} 秒</td>"
+            f"{_rate_cell(task)}{_rate_cell(real)}{_rate_cell(summary.get(POSTING))}"
+            f"<td class='n'>{_num((standard or summary.get(POSTING) or {}).get('sec_mean'))} 秒</td>"
             f"<td>{how}</td><td>{escape(meta.get('bench', ''))}・{kind}</td></tr>")
     rows.append("</table>")
     path = RUNS / "index.html"
@@ -1527,3 +1636,126 @@ def _edge() -> Path | None:
         if candidate.exists():
             return candidate
     return None
+
+
+# ---------------------------------------------------------------------------
+# 勝ち負けの表（モデルごとに 1 行。速さと正確さだけ、D-095）
+# ---------------------------------------------------------------------------
+
+
+BOARD_SETS = (POSTING, POSTED, STANDARD)
+
+
+def scoreboard() -> list[dict[str, Any]]:
+    """モデルごとに 1 行。組ごとに、全部の問題を測りきった**いちばん新しい回**の数字。
+
+    問題がそろっていない回（手早く・途中で止めた）は入れない。文字読み取りだけは、文字で
+    探すものしか測れないので、測った数（n）がほかより少ない。
+    """
+    rows: dict[str, dict[str, Any]] = {}
+    wanted = {}
+    for name in BOARD_SETS:
+        items = [i for i in load(name)[0] if i.set == name]
+        wanted[name] = ({("point", name, i.page, i.id) for i in items},
+                        {("point", name, i.page, i.id) for i in items if i.text})
+    for folder, data in runs():  # 新しい順
+        meta = data.get("meta", {})
+        ls = meta.get("loadset", {})
+        if not ls.get("id") or meta.get("bench") != VERSION:
+            continue
+        records = None
+        for name in BOARD_SETS:
+            everything, by_text = wanted[name]
+            keys = by_text if ls.get("backend") == OCR else everything
+            if not keys or name in rows.get(ls["id"], {}).get("sets", {}):
+                continue
+            if name == POSTING and meta.get("set_version", POSTING_VERSION) != POSTING_VERSION:
+                continue
+            records = _records(folder) if records is None else records
+            mine = [r for r in records if _key(r) in keys]
+            if {_key(r) for r in mine} != keys:
+                continue
+            score = _score(mine)
+            # 文字読み取りと同じ土俵: 文字で探せる所だけに絞った数字も添える
+            lettered = _score([r for r in mine if _key(r) in by_text]) if by_text else None
+            row = rows.setdefault(ls["id"], {"id": ls["id"], "name": ls.get("name", ls["id"]),
+                                             "sets": {}})
+            row["sets"][name] = {
+                "n": score["n"], "hits": score["hits"], "rate": score["rate"],
+                "wrong": score["wrong"], "missing": score["missing"],
+                "sec": score["sec_mean"], "sec_p90": score["sec_p90"],
+                "find_sec": _mean(r["find_sec"] for r in mine if r.get("find_sec") is not None),
+                "text_n": lettered["n"] if lettered else 0,
+                "text_hits": lettered["hits"] if lettered else 0,
+                "measured": meta.get("started", "")[:16].replace("T", " "),
+                "llama_cpp": meta.get("llama_cpp", ""), "host": meta.get("host", ""),
+                "folder": folder.name}
+    return sorted(rows.values(), key=lambda r: tuple(
+        -(r["sets"].get(name, {}).get("rate") or 0) for name in (POSTING, STANDARD)))
+
+
+def scoreboard_text(rows: Sequence[dict[str, Any]] | None = None) -> str:
+    """表を、そのまま読める文字にしたもの（端末・メール用）。"""
+    rows = scoreboard() if rows is None else rows
+    lines = []
+    for name in BOARD_SETS:
+        mine = [r for r in rows if name in r["sets"]]
+        if not mine:
+            continue
+        lines.append(f"■ {name}")
+        for r in sorted(mine, key=lambda r: (-r["sets"][name]["rate"], r["sets"][name]["sec"] or 0)):
+            v = r["sets"][name]
+            lines.append(f"・{r['name']}: {v['hits']}/{v['n']}（{_pct_text(v['rate'])}）、"
+                         f"1 か所 {_num(v['sec'])} 秒"
+                         + (f"（場所を言うまで {_num(v['find_sec'])} 秒）"
+                            if v["find_sec"] is not None and v["find_sec"] != v["sec"] else "")
+                         + f"、押し間違い {v['wrong']}・見つからない {v['missing']}"
+                         + (f"。文字の所だけなら {v['text_hits']}/{v['text_n']}"
+                            if 0 < v["text_n"] < v["n"] else ""))
+        lines.append("")
+    return "\n".join(lines).strip() or "まだ、全部の問題を測りきった回がありません"
+
+
+def write_scoreboard() -> Path:
+    """``runs/clickbench/scoreboard.html``（と同じ数字の json・txt）。"""
+    RUNS.mkdir(parents=True, exist_ok=True)
+    rows = scoreboard()
+    body = ["<h1>押す場所を当てる力 — モデルごとの速さと正確さ</h1>",
+            "<p class='mute'>どれもこの PC で測った数字。1 か所の時間は、場所を言い、押す前の"
+            "確かめ（ある組だけ）まで済ませた平均。「押し間違い」は違う所を押した数、"
+            "「見つからない」は押さずに止まった数。文字読み取りは、文字で探すものだけを"
+            "測っている（アイコンなどは今は絵の照合で押している）。文字読み取りと比べるときは"
+            "「文字の所だけ」の列を見る。</p>"]
+    about = {POSTING: "毎日の投稿で押す画面をまねて描いたもの",
+             POSTED: "本番の投稿で押した画面（正解は、押して投稿が最後まで通った場所）",
+             STANDARD: "業務・表・予定表など、いろいろな画面"}
+    for name in BOARD_SETS:
+        mine = [r for r in rows if name in r["sets"]]
+        if not mine:
+            continue
+        rates = [r["sets"][name]["rate"] for r in mine]
+        secs = [r["sets"][name]["sec"] for r in mine if r["sets"][name]["sec"] is not None]
+        body.append(f"<h2>{name}</h2><p class='mute'>{about[name]}</p><table><tr><th>やり方</th>"
+                    "<th>当たり</th><th>文字の所だけ</th><th>押し間違い</th><th>見つからない</th><th>1 か所の時間</th>"
+                    "<th>場所を言うまで</th><th>測った日時</th></tr>")
+        for r in sorted(mine, key=lambda r: (-r["sets"][name]["rate"], r["sets"][name]["sec"] or 0)):
+            v = r["sets"][name]
+            body.append(
+                f"<tr><th><a href='{v['folder']}/report.html'>{escape(r['name'])}</a></th>"
+                + _rate_td(v["rate"], f"<br><span class='mute'>{v['hits']}/{v['n']}</span>",
+                           max(rates) if len(rates) > 1 else None)
+                + (f"<td class='n'>{v['text_hits']}/{v['text_n']}</td>" if v["text_n"]
+                   else "<td class='n'>—</td>")
+                + f"<td class='n'>{v['wrong']}</td><td class='n'>{v['missing']}</td>"
+                + _value_td(v["sec"], min(secs) if len(secs) > 1 else None, "秒")
+                + _value_td(v["find_sec"], None, "秒")
+                + f"<td>{escape(v['measured'])}</td></tr>")
+        body.append("</table>")
+    if len(body) == 2:
+        body.append("<p>まだ、全部の問題を測りきった回がありません。</p>")
+    path = RUNS / "scoreboard.html"
+    path.write_text(_page("押す場所を当てる力の比べ", "\n".join(body)), encoding="utf-8")
+    (RUNS / "scoreboard.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1),
+                                          encoding="utf-8")
+    (RUNS / "scoreboard.txt").write_text(scoreboard_text(rows) + "\n", encoding="utf-8")
+    return path

@@ -65,6 +65,15 @@ class LoadSet:
     pet_compatible: bool = True
     quantization: str = ""  # 空なら従来の部分一致。指定時は量子化名も照合する
     preset: str = ""  # 同じモデル・量子化の中で選ぶ運用設定
+    # この組だけ別の llama.cpp で動かすときの、フォルダの名前（``C:\\tools`` の下）。空なら
+    # いつもの llama.cpp。新しいモデルのためにいつもの版を上げると、ほかの組の速さと答えまで
+    # 変わり、前の測定と比べられなくなるので、並べて置く（D-095）
+    llama_dir: str = ""
+    # 考える段を開かせず、答えの段から書き始めさせる（考えるのを切れないモデル、D-095）
+    answer_first: bool = False
+    # 0 より大きければ、場所を言う前にこのトークン数まで考えさせる（浅く考える、D-095）
+    think_tokens: int = 0
+    vram_mib: int = 0  # 立ち上げに要る GPU の空き（分かっているときだけ）
 
     # -- 読み書き -------------------------------------------------------------
 
@@ -172,7 +181,8 @@ class LoadSet:
     def client(self, url, model):
         from r10.judge.backend import JudgeUnavailable, Llama
         if self.backend == "llama":
-            return Llama(url, timeout=self.request_timeout)
+            return Llama(url, timeout=self.request_timeout, answer_first=self.answer_first,
+                         think_tokens=self.think_tokens)
         if self.backend == "jev-omni" and self.embedding:
             from r10.judge.jev_omni import JevOmni
             return JevOmni(url, head=Path(model).parent / self.head,
@@ -236,6 +246,42 @@ BUILTIN += tuple(
                  "運用設定はQ4と共通、済んだかの基準は未測定時の2.0。会社PCで測って選ぶ")
     for quantization, short in (("IQ2_S", "iq2s"), ("IQ1_M", "iq1m"))
     for base in BUILTIN if base.model == "Qwen3.6-35B-A3B" and base.quantization == "Q4_K_M"
+)
+
+
+# Inkling 2 Mini（Thinking Machines、26.4B の MoE。24 層のうち真ん中の 12 層を 3 回まわす）。
+# 2026-12-23、利用者の指示で、押す場所を言う役に採る（D-095）。**速さも当たりもこの PC では
+# まだ測っていない。** 測ったら note を実測に書き換える。
+#
+# * 読み込み方: 3 回まわる 6〜17 層の専門家を GPU に、残りを CPU に置く。12GB の GPU の
+#   Windows で動いた報告（RTX 3060、2026-11-20）と同じ置き方。``--fit`` は層を同じ重さで
+#   数えるので使わない
+# * ``--cache-ram 0``: 既定（8GB）のままだと、画面を 1 枚見せるたびに RAM の控えが増える
+# * 画像は 40px 四方で 1 トークン。1920×1080 は 1296 トークンで、llama.cpp の既定の上限
+#   （1024）だと黙って縮められ、ピクセルで答えさせた座標がずれる → 上限を上げる
+# * 考えるのを 0 にしても考えることがある（作った側の説明）→ answer_first
+# * NVFP4: 作った側が配っている 4 ビットの重みのまま。同じ 17.6GB の IQ4_NL より元に近い
+#   （配布元の表で KL 0.0029 と 0.0095）
+_INKLING = LoadSet(
+    "inkling2-mini", "Inkling 2 Mini NVFP4（標準）", "Inkling-2-Mini",
+    quantization="NVFP4", preset="標準", llama_dir="llama.cpp-v1.2.0",
+    note="画面をそのままの大きさで見せ、ピクセルの座標を 1 回言わせる。耳なし。この PC では未測定",
+    gpu_layers=99, context=8192, flash_attn=True, image_max_tokens=1300,
+    extra=("-ot", r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps=CPU",
+           "--parallel", "1", "--cache-ram", "0"),
+    start_timeout=900.0, request_timeout=180.0, vram_mib=10500,
+    shown=1920, pointing="direct", style="px", answer_first=True)
+BUILTIN += (
+    _INKLING,
+    replace(_INKLING, id="inkling2-mini-zoom", name="Inkling 2 Mini NVFP4（拡大つき）",
+            preset="拡大つき", shown=1280, pointing="zoom",
+            note="1280px で 1 回言わせ、その周りを拡大してもう一度言わせる。耳なし。この PC では未測定"),
+    replace(_INKLING, id="inkling2-mini-k", name="Inkling 2 Mini NVFP4（0〜1000 の目盛り）",
+            preset="0〜1000 の目盛り", style="k",
+            note="標準と同じ見せ方で、ほかのモデルと同じ 0〜1000 の目盛りで答えさせる。耳なし。この PC では未測定"),
+    replace(_INKLING, id="inkling2-mini-think", name="Inkling 2 Mini NVFP4（少し考える）",
+            preset="少し考える", think_tokens=600,
+            note="標準から、答える前に少し考えさせたもの。遅いぶん当たるかを見る。耳なし。この PC では未測定"),
 )
 
 

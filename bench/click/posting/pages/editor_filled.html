@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>記事の編集</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Yu Gothic UI","Meiryo","Noto Sans CJK JP",sans-serif; color: #222; background: #fff; }
+button { font-family: inherit; cursor: pointer; }
+.bar { position: absolute; left: 0; top: 0; width: 100%; height: 56px; border-bottom: 1px solid #eee; display: flex; align-items: center; padding: 0 20px; background: #fff; }
+.bar .sp { flex: 1; }
+.bar .back { font-size: 14px; color: #555; }
+.bar .draft { border: 0; background: none; font-size: 14px; color: #222; padding: 9px 14px; }
+.bar .go { border: 0; background: #222; color: #fff; font-size: 14px; border-radius: 4px; padding: 9px 16px; margin-left: 6px; }
+.count { font-size: 12px; color: #999; margin-right: 14px; }
+.toc { position: absolute; left: 24px; top: 84px; width: 210px; font-size: 13px; color: #777; line-height: 2.1; }
+.toc b { color: #444; }
+.doc { position: absolute; left: 50%; top: 96px; width: 640px; margin-left: -320px; }
+.pic { width: 44px; height: 44px; border-radius: 50%; border: 0; background: #f2f2f2; display: flex; align-items: center; justify-content: center; }
+.title { font-size: 32px; font-weight: bold; margin: 22px 0 26px; line-height: 1.5; }
+.ph { color: #b8b8b8; }
+.doc p { font-size: 18px; line-height: 1.95; margin: 0 0 24px; }
+.doc h2 { font-size: 24px; margin: 34px 0 16px; }
+.plus { position: absolute; left: -56px; width: 34px; height: 34px; border-radius: 50%; border: 1px solid #ccc; background: #fff; font-size: 20px; color: #777; line-height: 1; }
+.help { position: absolute; right: 26px; top: 780px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid #ddd; background: #fff; font-size: 18px; color: #666; }
+.shade { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
+.modal { position: absolute; left: 50%; background: #fff; border-radius: 10px; }
+</style>
+</head>
+<body>
+<div class="bar"><span class="back" data-t="back">← 記事一覧</span><span class="sp"></span><span class="count">412 文字</span>
+  <button class="draft" data-t="draft">下書き保存</button><button class="go" data-t="go">公開に進む</button></div><div class="toc"><b>目次</b><br>はじめに<br>公開に進む前に見るところ<br>投稿するときの気持ち<br>おわりに</div>
+<div class="doc"><button class="pic" data-t="header"><svg width="22" height="22" viewBox="0 0 24 24"><rect x="2" y="5" width="16" height="15" rx="2" fill="none" stroke="#888" stroke-width="1.8"/><path d="M3 17l4-4 3 3 3-4 5 5" fill="none" stroke="#888" stroke-width="1.8"/><path d="M20 2v7M16.5 5.5h7" stroke="#888" stroke-width="1.8"/></svg></button>
+  <div class="title" data-t="title">朝のコーヒーと 3 行日記を、30 日つづけて分かったこと</div>
+  <button class="plus" data-t="plus" style="top:216px">＋</button>
+  <h2>はじめに</h2>
+  <p>毎朝コーヒーを淹れながら、昨日のことを 3 行だけ書くようにしています。続けるこつは、うまく書こうとしないこと。下書き保存を押したら、もう勝ちです。</p>
+  <h2>公開に進む前に見るところ</h2>
+  <p>題名は短いか。最初の 1 文で何の話か分かるか。画像は合っているか。この 3 つだけ見て、あとは直しません。</p>
+  <h2>投稿するときの気持ち</h2>
+  <p>「投稿する」を押す前に、いつも少し手が止まります。それでも、書いたものは出してみないと分かりません。無料で読めるようにして、気が向いたら続きを書きます。</p></div><button class="help" data-t="help">?</button>
+</body>
+</html>

@@ -994,7 +994,10 @@ class Runner:
         wall: Callable[[], float] = time.time,
         x_work_id: str | None = None,
         x_account: str | None = None,
+        aim: "Any | None" = None,
     ) -> None:
+        # 押す場所の手伝い（r10.aim、D-095）。無ければ今までどおり
+        self.aim = None if dry else aim
         self.eyes = eyes
         self.hands = hands
         self.dry = dry
@@ -1489,8 +1492,15 @@ class Runner:
         # A page can finish loading and move a target after wait succeeds,
         # without any input invalidating Eyes' cache (note's title field).
         # Resolve against a new capture immediately before clicking.
+        # 手伝いのモデルには、その前に聞く（答えに数秒かかり、そのあいだに画面が動きうる）
+        guess = self.aim.ask(step, self._aim_frame) if self.aim is not None else None
         result, region, _ = self._find(step, step.argument, fresh=True)
         if not result.ok or result.box is None:
+            point = self.aim.rescue(step, guess, self._aim_frame) if self.aim is not None else None
+            if point is not None:
+                self.hands.click(*point)
+                self.eyes.blink()
+                return f"「{guess.want}」 {point}（文字では見つからず、手伝いのモデルが指した所）"
             raise StepFailure(describe(step, f"click {step.argument!r}", result, region),
                               reason=result.status.value)
         # OCR が隣のボタンとつないで読んだら、その真ん中ではなく探した文字の所を押す
@@ -1498,9 +1508,19 @@ class Runner:
         x, y = box.center
         if self.dry:
             return f"解決: 「{box.text}」 ({x}, {y})"
+        if self.aim is not None:
+            x, y = self.aim.settle(step, (box.x, box.y, box.x1, box.y1), (x, y), guess,
+                                   self._aim_frame)
         self.hands.click(x, y)
         self.eyes.blink()
         return f"「{box.text}」 ({x}, {y})"
+
+    def _aim_frame(self):
+        """手伝いのモデルに見せる、いまの画面（見るときと同じ見張りを通す）。"""
+        problem = self._guard_for_looking()
+        if problem:
+            raise RuntimeError(problem.splitlines()[0])
+        return self.eyes.capturer(self.capture_region)
 
     def _do_browser(self, step: Step) -> str:
         """``browser: {account:, url:}`` — 登録したアカウントの窓で URL を開く（D-063）。
@@ -2226,11 +2246,20 @@ class Runner:
 
         from PIL import Image
 
+        # ずらして押す手（offset）は、絵そのものの場所を押すのではないので手伝わせない
+        aim = self.aim if offset == (0, 0) else None
+        guess = aim.ask(step, self._aim_frame) if aim is not None else None
         frame = self._frame(step)
         with Image.open(part) as opened:
             needle = opened.convert("RGB")
         found = template.find_image(frame.image, needle, occurrence=occurrence)
 
+        if aim is not None and (not found.ok or found.peak is None):
+            point = aim.rescue(step, guess, self._aim_frame)
+            if point is not None:
+                self.hands.click(*point)
+                self.eyes.blink()
+                return f"「{guess.want}」 {point}（絵では見つからず、手伝いのモデルが指した所）"
         if found.status is MatchStatus.MULTIPLE:
             raise StepFailure(
                 f"✗ {step.label}:\n" + template.describe_many(name, found),
@@ -2270,6 +2299,9 @@ class Runner:
                   + f" 一致度 {found.peak.score:.2f}")
         if self.dry:
             return "解決: " + detail
+        if aim is not None:
+            x, y = aim.settle(step, (box[0] + left, box[1] + top, box[2] + left, box[3] + top),
+                              (x, y), guess, self._aim_frame)
         self.hands.click(x, y)
         self.eyes.blink()
         return detail
@@ -3101,6 +3133,10 @@ class Runner:
             return RunResult(False, [StepOutcome(start, Status.FAILED, str(exc), 0.0,
                                                  reason=exc.reason)], {}, {}, diagnostics)
 
+        if self.aim is not None:
+            # 確認の手がこの先にあるあいだだけ、モデルの点だけで押すことを許す
+            self.aim.confirmed = not any(step.verb == "confirm" for step in steps)
+
         default_window = scenario.options.get("window")
         if default_window and not self.dry:
             window_step = Step("window", default_window, {"say": "既定のウィンドウ"}, 0)
@@ -3287,6 +3323,8 @@ class Runner:
                 result = self._dispatch(step)
                 if step.verb in ("click", "click_near", "click_cell", "point", "image"):
                     self._before_x_input()
+                if step.verb == "confirm" and self.aim is not None:
+                    self.aim.confirmed = True  # ここから先は取り消せない手がある
                 return result
             except StepFailure as exc:
                 last = exc
