@@ -53,6 +53,21 @@ GPU がふさがっている間は待つ。時刻が変わったら `pc.py` の 
 - 17 問で選んだ動かし方を、その 17 問を含む 66 問で測るので、66 問の数字は少しだけ甘く出うる。
   135 問のほうは、選ぶのに使っていない
 
+### PC の Claude Code に頼むとき
+
+調べ物はせず、この 4 つだけを短く進める（使用枠を節約するため）。
+
+1. いまの r10 フォルダの中身（未コミットの変更も）は変えない。
+   `git fetch origin inkling-2-mini` のあと `git worktree add ../r10-inkling FETCH_HEAD`
+2. `../r10-inkling` で、いつもの r10 と同じ Python を使い `python tools/inkling/pc.py check`
+3. 空きが足りれば、バックグラウンドで
+   `python -u tools/inkling/pc.py all --yes --reuse <いつもの r10> > inkling.log 2>&1`。
+   数時間かかる。途中で見に行かず、終わりの知らせを待つ
+4. 終わったら `runs/clickbench/scoreboard.txt` の中身をそのまま返事に貼る。止まったら
+   `inkling.log` の最後の 30 行を貼って、そこで終わる（直そうとしない）
+
+ほかのプロセスは止めない。投稿はしない。`clickmodel` の設定は変えない。push もしない。
+
 ## 動かし方
 
 | id | 見せ方・答え方 |
