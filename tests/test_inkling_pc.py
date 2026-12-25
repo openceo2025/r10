@@ -9,6 +9,7 @@ import sys
 import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -203,6 +204,37 @@ def test_a_model_that_does_not_start_is_said_plainly(bench, capsys):
     monkeypatch.setattr(pc, "wake", wake)
     assert pc.main(["measure"]) == 1
     assert "メモリが足りません" in capsys.readouterr().out and cb.runs() == []
+
+
+@pytest.mark.parametrize("clock, until", [
+    ("07:50", None), ("07:56", "09:30"), ("09:29", "09:30"), ("09:30", None),
+    ("12:24", None), ("12:25", "14:00"), ("02:30", "04:00"), ("23:00", None)])
+def test_the_daily_jobs_get_the_gpu_first(clock, until):
+    hour, minute = map(int, clock.split(":"))
+    found = pc.busy_until(datetime(2026, 12, 26, hour, minute))
+    assert (found and f"{found:%H:%M}") == until
+
+
+def test_waiting_ends_when_the_job_is_over_and_the_gpu_is_free(monkeypatch):
+    clock = [datetime(2026, 12, 26, 8, 0)]
+    monkeypatch.setattr(pc, "room", lambda log=print: clock[0] >= datetime(2026, 12, 26, 9, 45))
+
+    def sleep(seconds):
+        clock[0] += timedelta(seconds=seconds)
+
+    assert pc.turn(SimpleNamespace(wait=True), sleep=sleep, now=lambda: clock[0])
+    assert clock[0] == datetime(2026, 12, 26, 9, 45)
+
+
+def test_one_command_goes_from_download_to_the_table(monkeypatch):
+    done: list[str] = []
+    monkeypatch.setattr(pc, "cmd_get", lambda a: done.append("get") or 0)
+    monkeypatch.setattr(pc, "cmd_try", lambda a: done.append(f"try{a.safe}") or int(not a.safe))
+    monkeypatch.setattr(pc, "cmd_measure", lambda a: done.append("measure") or 0)
+    assert pc.main(["all", "--yes"]) == 0
+    assert done == ["get", "tryFalse", "tryTrue", "measure"]  # 文字化けしたら、確かな読み込み方で
+    monkeypatch.setattr(pc, "cmd_get", lambda a: 2)
+    assert pc.main(["all"]) == 2 and done[-1] == "measure" and len(done) == 4
 
 
 def test_the_safe_way_covers_every_variant(tmp_path):

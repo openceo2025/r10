@@ -4,6 +4,7 @@
     python tools/inkling/pc.py get --yes      # モデルと、並べて置く llama.cpp を落とす（約 19 GB）
     python tools/inkling/pc.py try            # 立ち上げて 3 問だけ聞く（数分）
     python tools/inkling/pc.py measure        # 測って、比べる表を作る（1 時間半ほど。途中から続けられる）
+    python tools/inkling/pc.py all --yes --reuse <いつもの r10>   # 上の get から measure までを続けて
     python tools/inkling/pc.py remove         # 消すときの場所を言う（消すのは人）
 
 置くのは ``C:\\tools\\models\\Inkling-2-Mini`` と ``C:\\tools\\llama.cpp-v1.2.0`` の 2 つだけ。
@@ -25,6 +26,7 @@ import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,6 +47,10 @@ RIVALS = ("ocr", "gemma-e4b", "gemma-26b", "qwen38-flash")
 NEEDS_MIB = 10500
 # 測るときのポート。ペットの頭（8089）・投稿の手伝い（8095）と分け、動いているものを止めない
 URL = "http://127.0.0.1:8098"
+# 毎日の仕事が GPU を使い始める時刻（ショートの選定 3:00、note の見出し画像 8:30・13:00・19:00）。
+# all は、1 つ測る（長くて 25 分ほど）前にここへ食い込まないか見て、食い込むなら終わるまで待つ
+SLOTS = ("03:00", "08:30", "13:00", "19:00")
+BEFORE, AFTER = timedelta(minutes=35), timedelta(minutes=60)
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +244,34 @@ def prompt_ending(loadset) -> str:
         return json.load(reply)["prompt"][-40:]
 
 
+def busy_until(now: datetime, slots=SLOTS) -> datetime | None:
+    """毎日の仕事の時間に当たるなら、待ち終わる時刻。当たらなければ None。"""
+    for day in (now - timedelta(days=1), now, now + timedelta(days=1)):
+        for slot in slots:
+            hour, minute = map(int, slot.split(":"))
+            start = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if start - BEFORE <= now < start + AFTER:
+                return start + AFTER
+    return None
+
+
+def turn(args, *, sleep=time.sleep, now=datetime.now, limit=timedelta(hours=8)) -> bool:
+    """測り始めてよいか。all（wait）なら、毎日の仕事の時間と、GPU が空くのを待つ。"""
+    if not getattr(args, "wait", False):
+        return room()
+    begun, said = now(), ""
+    while now() - begun < limit:
+        until = busy_until(now())
+        if until is None and room(log=lambda _m: None):
+            return True
+        why = f"{until:%H:%M} まで、毎日の仕事に GPU をゆずる" if until else "GPU が空くのを待つ"
+        if why != said:
+            print(f"… {why}", flush=True)
+            said = why
+        sleep(60)
+    return room()
+
+
 def cmd_try(args) -> int:
     from PIL import Image
 
@@ -254,7 +288,7 @@ def cmd_try(args) -> int:
     if model is None:
         print(f"✗ モデルがありません（{MODEL_DIR}）。先に get")
         return 1
-    if not room():
+    if not turn(args):
         return 1
     items = cb.load(cb.POSTING)[0]
     asked = [items[0], items[3], items[len(items) // 2]]
@@ -401,7 +435,7 @@ def measure_all(args) -> int:
             if loadset is None or loadset.resolve() is None:
                 print(f"－ この PC にモデルが無いので飛ばす: {label}", flush=True)
                 return None
-            if not room():
+            if not turn(args):
                 raise SystemExit(1)
         clock = time.perf_counter()
         with job_scope():
@@ -441,6 +475,19 @@ def measure_all(args) -> int:
     return 0
 
 
+def cmd_all(args) -> int:
+    """落として、試して、測る。人が見ていなくても、毎日の仕事をじゃませずに終わりまで進む。"""
+    args.wait = True
+    if code := cmd_get(args):
+        return code
+    args.safe = False
+    if cmd_try(args):
+        args.safe = True
+        if code := cmd_try(args):
+            return code
+    return cmd_measure(args)
+
+
 def cmd_remove(_args) -> int:
     print(f"消すときは、この 2 つのフォルダを消すだけで元どおりです:\n  {MODEL_DIR}\n  {LLAMA_DIR}")
     return 0
@@ -465,6 +512,11 @@ def main(argv=None) -> int:
     measure.add_argument("--all", action="store_true", help="比べる相手の標準 135 問も、無ければ測る")
     measure.add_argument("--reuse", type=Path, help="前の測定結果がある、いつもの r10 フォルダ")
     measure.set_defaults(run=cmd_measure)
+    whole = sub.add_parser("all")
+    whole.add_argument("--yes", action="store_true", help="利用者の許可を取った")
+    whole.add_argument("--all", action="store_true", help="measure の --all と同じ")
+    whole.add_argument("--reuse", type=Path, help="measure の --reuse と同じ")
+    whole.set_defaults(run=cmd_all)
     sub.add_parser("remove").set_defaults(run=cmd_remove)
     args = parser.parse_args(argv)
     try:

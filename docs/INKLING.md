@@ -26,7 +26,12 @@ python tools/inkling/pc.py check       # 要る物と空き（何も変えない
 python tools/inkling/pc.py get --yes   # 落として置く（利用者の許可を取ってから）
 python tools/inkling/pc.py try         # 立ち上げて 3 問（数分）
 python tools/inkling/pc.py measure --reuse <いつもの r10 フォルダ>
+
+python tools/inkling/pc.py all --yes --reuse <いつもの r10 フォルダ>   # get から measure まで続けて
 ```
+
+`all` は、毎日の仕事が GPU を使う時間（3:00・8:30・13:00・19:00 の 35 分前から 1 時間後まで）と、
+GPU がふさがっている間は待つ。時刻が変わったら `pc.py` の `SLOTS` を直す。
 
 | 入れる物 | 大きさ | 場所 |
 |---|---|---|
