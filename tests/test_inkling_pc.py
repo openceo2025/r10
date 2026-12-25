@@ -180,19 +180,58 @@ def test_earlier_results_on_the_pc_are_reused(bench, tmp_path_factory):
     assert [p.name for p in (cb.RUNS / folder.name).iterdir()] == ["result.json"]
 
 
-def test_a_model_that_died_midway_is_not_counted(bench):
-    measured, _, monkeypatch = bench
-    calls: list[int] = []
+def dies(measured, monkeypatch, when):
+    """``when(id, 読み込み方)`` が真の回だけ、測り終えたあとに答えないモデル。"""
+    waking: list[str] = []
 
-    def wake(_ls):
-        calls.append(1)
-        if len(calls) == 2:  # 測り終えたあとの確かめで、答えない
-            raise JudgeUnavailable("落ちた")
+    def wake(ls):
+        waking.append(ls.id)
+        after = measured and measured[-1][0] == ls.id and waking[-2:] == [ls.id, ls.id]
+        if after:
+            waking.clear()
+            if when(ls.id, " ".join(ls.extra)):
+                raise JudgeUnavailable("落ちた")
 
     monkeypatch.setattr(pc, "wake", wake)
-    with pytest.raises(SystemExit, match="数えません"):
-        pc.main(["measure"])
-    assert cb.runs() == [] and len(measured) == 1
+    monkeypatch.setattr(pc, "last_words", lambda *_a: None)
+
+
+def test_a_model_that_died_gets_more_room_and_all_are_measured_again(bench, tmp_path_factory):
+    measured, _, monkeypatch = bench
+    monkeypatch.setattr(pc, "ROOT", tmp_path_factory.mktemp("r10"))
+    dies(measured, monkeypatch, lambda i, extra: i == "inkling2-mini-zoom" and "1[89]" in extra)
+    assert pc.main(["measure"]) == 0
+    quick = [m[0] for m in measured if m[2]]
+    # 1 つ目は通り、2 つ目で落ちたので、GPU を空けて 4 つとも測り直した
+    assert quick == ["inkling2-mini", "inkling2-mini-zoom", *pc.VARIANTS]
+    assert "1[7-9]" in " ".join(L.find("inkling2-mini", pc.ROOT).extra)
+
+
+def test_a_way_that_keeps_dying_is_left_out_and_the_rest_goes_on(bench, tmp_path_factory, capsys):
+    measured, _, monkeypatch = bench
+    monkeypatch.setattr(pc, "ROOT", tmp_path_factory.mktemp("r10"))
+    dies(measured, monkeypatch, lambda i, extra: i == "inkling2-mini-zoom")
+    assert pc.main(["measure"]) == 0
+    assert "外した動かし方: inkling2-mini-zoom" in capsys.readouterr().out
+    assert ("inkling2-mini", cb.STANDARD, False) in measured
+    assert not any(d["meta"]["loadset"]["id"] == "inkling2-mini-zoom" for _f, d in cb.runs())
+
+
+def test_numbers_from_another_way_of_loading_are_not_reused(bench):
+    was = L.find("inkling2-mini").as_json()
+    assert pc.same_way(was)
+    assert not pc.same_way({**was, "ubatch": 0})  # 12 月 26 日に落ちたときの読み込み方
+
+
+def test_why_it_died_is_shown_and_kept(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TEMP", str(tmp_path))
+    monkeypatch.setattr(cb, "RUNS", tmp_path / "runs")
+    log = tmp_path / "r10" / "llama-server-8098.log"
+    log.parent.mkdir()
+    log.write_text("始まり\n" * 40 + "CUDA error: out of memory\n", encoding="utf-8")
+    pc.last_words("前の回")
+    assert "out of memory" in capsys.readouterr().out
+    assert len(list((tmp_path / "runs" / "server-logs").iterdir())) == 1
 
 
 def test_a_model_that_does_not_start_is_said_plainly(bench, capsys):
@@ -228,6 +267,7 @@ def test_waiting_ends_when_the_job_is_over_and_the_gpu_is_free(monkeypatch):
 
 def test_one_command_goes_from_download_to_the_table(monkeypatch):
     done: list[str] = []
+    monkeypatch.setattr(pc, "last_words", lambda *_a: None)
     monkeypatch.setattr(pc, "cmd_get", lambda a: done.append("get") or 0)
     monkeypatch.setattr(pc, "cmd_try", lambda a: done.append(f"try{a.safe}") or int(not a.safe))
     monkeypatch.setattr(pc, "cmd_measure", lambda a: done.append("measure") or 0)

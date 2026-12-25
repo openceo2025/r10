@@ -256,6 +256,9 @@ BUILTIN += tuple(
 # * 読み込み方: 3 回まわる 6〜17 層の専門家を GPU に、残りを CPU に置く。12GB の GPU の
 #   Windows で動いた報告（RTX 3060、2026-11-20）と同じ置き方。``--fit`` は層を同じ重さで
 #   数えるので使わない
+# * ``-ub 256``: 既定（512）だと計算用の置き場が約 0.8GB 大きい（同じ報告の見積もり）。
+#   2026-12-26、既定のままこの PC で動かすと GPU の空きが 0.4GB しか残らず、17 問は通ったが、
+#   次の動かし方の途中で llama-server が落ちた
 # * ``--cache-ram 0``: 既定（8GB）のままだと、画面を 1 枚見せるたびに RAM の控えが増える
 # * 画像は 40px 四方で 1 トークン。1920×1080 は 1296 トークンで、llama.cpp の既定の上限
 #   （1024）だと黙って縮められ、ピクセルで答えさせた座標がずれる → 上限を上げる
@@ -266,7 +269,7 @@ _INKLING = LoadSet(
     "inkling2-mini", "Inkling 2 Mini NVFP4（標準）", "Inkling-2-Mini",
     quantization="NVFP4", preset="標準", llama_dir="llama.cpp-v1.2.0",
     note="画面をそのままの大きさで見せ、ピクセルの座標を 1 回言わせる。耳なし。この PC では未測定",
-    gpu_layers=99, context=8192, flash_attn=True, image_max_tokens=1300,
+    gpu_layers=99, context=8192, ubatch=256, flash_attn=True, image_max_tokens=1300,
     extra=("-ot", r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps=CPU",
            "--parallel", "1", "--cache-ram", "0"),
     start_timeout=900.0, request_timeout=180.0, vram_mib=10500,

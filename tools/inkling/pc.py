@@ -339,12 +339,19 @@ def safer(loadset):
     return replace(loadset, extra=(*loadset.extra, "--no-op-offload"))
 
 
-def write_safe(root: Path) -> Path:
+def roomier(loadset):
+    """17 層目の専門家も CPU に移し、GPU を 0.6GB ほど空ける（3 回まわる層なので少し遅くなる）。"""
+    return replace(loadset, extra=tuple(
+        item.replace("|1[89]|", "|1[7-9]|") for item in loadset.extra))
+
+
+def write_safe(root: Path, change=safer) -> Path:
+    """4 つの動かし方の読み込み方を変え、この PC の loadsets/ に書く（組み込みより先に使われる）。"""
     from r10 import loadsets
 
     path = root / loadsets.FOLDER / "inkling-safe.json"
     path.parent.mkdir(exist_ok=True)
-    kept = [safer(ls).as_json() for ls in loadsets.BUILTIN if ls.id in VARIANTS]
+    kept = [change(loadsets.find(v, root)).as_json() for v in VARIANTS]
     path.write_text(json.dumps(kept, ensure_ascii=False, indent=1), encoding="utf-8")
     return path
 
@@ -372,6 +379,16 @@ def bring_in(old: Path) -> int:
     return count
 
 
+def same_way(was: dict) -> bool:
+    """その回の読み込み方が、いまの読み込み方と同じか。"""
+    from r10 import loadsets
+
+    now = loadsets.find(was["id"], ROOT)
+    then = loadsets.LoadSet.of(was)
+    return then is not None and then.server_args() == now.server_args() \
+        and then.context == now.context
+
+
 def finished(loadset_id: str, which: str, quick: bool) -> dict | None:
     """もう測り終えた、いちばん新しい回の点（続きからできるように）。"""
     from r10 import clickbench as cb
@@ -381,6 +398,8 @@ def finished(loadset_id: str, which: str, quick: bool) -> dict | None:
         if meta["loadset"]["id"] != loadset_id or not meta.get("complete") \
                 or bool(meta.get("quick")) != quick or meta.get("bench") != cb.VERSION:
             continue
+        if loadset_id in VARIANTS and not same_way(meta["loadset"]):
+            continue  # 読み込み方を変える前の数字。速さが変わるので、測り直す
         if which == cb.POSTING and meta.get("set") != which:
             continue
         if which == cb.POSTING and meta.get("set_version") != cb.POSTING_VERSION:
@@ -391,6 +410,28 @@ def finished(loadset_id: str, which: str, quick: bool) -> dict | None:
     return None
 
 
+class Fell(Exception):
+    """測っている途中で llama-server が落ちた。"""
+
+
+def last_words(title: str, lines: int = 25) -> None:
+    """llama-server の記録の終わり。落ちたわけは、ここにしか残らない（次に起こすと流れる）。"""
+    from r10 import clickbench as cb
+    from r10.judge.server import Server, Settings
+
+    path = Server(Settings(url=URL)).log_file()
+    if not path.exists():
+        print(f"{title}: 記録がありません（{path}）", flush=True)
+        return
+    keep = cb.RUNS / "server-logs" / f"{time.strftime('%Y%m%d-%H%M%S')}.log"
+    keep.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(path, keep)
+    text = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    print(f"── {title}（{keep}）", flush=True)
+    print("\n".join("  | " + line[:200] for line in text[-lines:]), flush=True)
+    print("──", flush=True)
+
+
 def still_up(loadset, folder: Path) -> None:
     """測り終えてもモデルが答えるか。途中で落ちた回は、残りが全部外れに見えるので数えない。"""
     from r10.judge.backend import JudgeUnavailable
@@ -399,7 +440,9 @@ def still_up(loadset, folder: Path) -> None:
         wake(loadset)
     except JudgeUnavailable as exc:
         (folder / "result.json").rename(folder / "broken.json")
-        raise SystemExit(f"✗ 測っている途中でモデルが落ちました。この回は数えません: {exc}") from exc
+        print(f"✗ {loadset.id} の途中でモデルが落ちました。この回は数えません　{gpu_used()}", flush=True)
+        last_words("落ちた llama-server の記録の終わり")
+        raise Fell(str(exc)) from exc
 
 
 def pick(scores: dict[str, dict]) -> str:
@@ -417,6 +460,35 @@ def cmd_measure(args) -> int:
     except JudgeUnavailable as exc:
         print(f"✗ モデルが立ち上がりませんでした: {exc}")
         return 1
+    except Fell as exc:
+        print(f"✗ 落ちたので止めました。測り終えた分は残っています: {exc}")
+        return 1
+
+
+def try_variants(one) -> dict[str, dict]:
+    """4 つの動かし方を 17 問ずつ。落ちたら GPU を空けて全部やり直し、それでも落ちるものは外す。
+
+    読み込み方の違うものどうしは速さを比べられないので、変えるときは 4 つとも変える。
+    """
+    from r10 import clickbench as cb
+
+    scores: dict[str, dict] = {}
+    for spacious in (False, True):
+        scores, fell = {}, []
+        for variant in VARIANTS:
+            try:
+                if score := one(variant, cb.POSTING, quick=True):
+                    scores[variant] = score
+            except Fell:
+                fell.append(variant)
+                if not spacious:
+                    break
+        if not fell or spacious:
+            if fell:
+                print(f"－ 落ちるので外した動かし方: {'・'.join(fell)}", flush=True)
+            break
+        print(f"→ GPU を空けて、4 つとも測り直します: {write_safe(ROOT, roomier)}", flush=True)
+    return scores
 
 
 def measure_all(args) -> int:
@@ -454,7 +526,7 @@ def measure_all(args) -> int:
 
     if args.reuse:
         bring_in(args.reuse)
-    quick = {v: s for v in VARIANTS if (s := one(v, cb.POSTING, quick=True))}
+    quick = try_variants(one)
     if not quick:
         print("✗ Inkling 2 Mini が動いていません。先に get と try")
         return 1
@@ -478,6 +550,7 @@ def measure_all(args) -> int:
 def cmd_all(args) -> int:
     """落として、試して、測る。人が見ていなくても、毎日の仕事をじゃませずに終わりまで進む。"""
     args.wait = True
+    last_words("前の回の llama-server の記録の終わり")
     if code := cmd_get(args):
         return code
     args.safe = False
