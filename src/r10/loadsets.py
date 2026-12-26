@@ -257,8 +257,12 @@ BUILTIN += tuple(
 #   Windows で動いた報告（RTX 3060、2026-11-20）と同じ置き方。``--fit`` は層を同じ重さで
 #   数えるので使わない
 # * ``-ub 256``: 既定（512）だと計算用の置き場が約 0.8GB 大きい（同じ報告の見積もり）。
-#   2026-12-26、既定のままこの PC で動かすと GPU の空きが 0.4GB しか残らず、17 問は通ったが、
-#   次の動かし方の途中で llama-server が落ちた
+#   2026-12-26、既定のままこの PC で動かすと GPU の空きが 0.4GB しか残らなかった
+# * ``--no-cache-prompt --ctx-checkpoints 0``: 前の問いの計算を使い回さない。2026-12-26、この PC で
+#   落ちた記録（読めた 3 回とも）は、直前と同じ画像の問いを使い回し始めた行で切れていた
+# * 押す前の確かめ（check）はしない。同じ画像を続けて 2 回聞くので、使い回さないと 1 か所に
+#   10 秒ほど足される。当たりの数は確かめの答えを見ないので変わらない。投稿では、いまの
+#   やり方で見つけた四角で確かめる
 # * ``--cache-ram 0``: 既定（8GB）のままだと、画面を 1 枚見せるたびに RAM の控えが増える
 # * 画像は 40px 四方で 1 トークン。1920×1080 は 1296 トークンで、llama.cpp の既定の上限
 #   （1024）だと黙って縮められ、ピクセルで答えさせた座標がずれる → 上限を上げる
@@ -271,8 +275,8 @@ _INKLING = LoadSet(
     note="画面をそのままの大きさで見せ、ピクセルの座標を 1 回言わせる。耳なし。この PC では未測定",
     gpu_layers=99, context=8192, ubatch=256, flash_attn=True, image_max_tokens=1300,
     extra=("-ot", r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps=CPU",
-           "--parallel", "1", "--cache-ram", "0"),
-    start_timeout=900.0, request_timeout=180.0, vram_mib=10500,
+           "--parallel", "1", "--cache-ram", "0", "--no-cache-prompt", "--ctx-checkpoints", "0"),
+    start_timeout=900.0, request_timeout=180.0, vram_mib=10500, check=False,
     shown=1920, pointing="direct", style="px", answer_first=True)
 BUILTIN += (
     _INKLING,

@@ -20,7 +20,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 import urllib.request
@@ -272,6 +274,31 @@ def turn(args, *, sleep=time.sleep, now=datetime.now, limit=timedelta(hours=8)) 
     return room()
 
 
+def survives(pointer, item, rounds: int = 20) -> bool:
+    """12 月 26 日に落ちた並び（同じ画像を続けて 2 回聞く）を繰り返しても、落ちないか。4 分ほど。
+
+    そのときは、この並び 20 回足らずのうちに 1 回は落ちた。長く測る前に、ここで分かる。
+    """
+    from PIL import Image
+
+    from r10.judge.backend import Ask, JudgeUnavailable
+
+    picture = Image.open(item.image).convert("RGB")
+    middle = ((item.box[0] + item.box[2]) // 2, (item.box[1] + item.box[3]) // 2)
+    clock = time.perf_counter()
+    for n in range(1, rounds + 1):
+        pointer.confirm(picture, middle, item.say)
+        try:  # confirm は、つながらないことも「分からない」にする。生きているかは直に聞く
+            pointer.brain.backend.say(Ask("「はい」とだけ答えてください。"), limit=2)
+        except JudgeUnavailable as exc:
+            print(f"✗ 同じ画像を続けて聞くと、{n} 回目で落ちました: {exc}", flush=True)
+            last_words("落ちた llama-server の記録の終わり")
+            return False
+    print(f"  ○ 同じ画像を続けて聞くのを {rounds} 回くり返しても落ちない"
+          f"（{time.perf_counter() - clock:.0f} 秒）　{gpu_used()}", flush=True)
+    return True
+
+
 def cmd_try(args) -> int:
     from PIL import Image
 
@@ -315,6 +342,8 @@ def cmd_try(args) -> int:
                 and item.box[1] <= point[1] <= item.box[3]
             said, hits = said + (point is not None), hits + hit
             print(f"  {'○' if hit else '×'} {item.say} → {point}　{took:.1f} 秒　{gpu_used()}")
+        if not survives(pointer, asked[0]):
+            return 1
     if not said:
         print("✗ 1 問も座標を言えませんでした。")
         print("  この読み込み方でもだめでした。上の答えを添えて知らせてください" if args.safe else
@@ -339,10 +368,23 @@ def safer(loadset):
     return replace(loadset, extra=(*loadset.extra, "--no-op-offload"))
 
 
-def roomier(loadset):
-    """17 層目の専門家も CPU に移し、GPU を 0.6GB ほど空ける（3 回まわる層なので少し遅くなる）。"""
-    return replace(loadset, extra=tuple(
-        item.replace("|1[89]|", "|1[7-9]|") for item in loadset.extra))
+def careful(loadset):
+    """それでも落ちるとき: 17 層目の専門家も CPU に移して GPU を 0.6GB ほど空け、flash attention を切る。
+
+    どちらも少し遅くなる。flash attention は、Windows の CUDA で別のモデルが落ちた報告がある。
+    """
+    return replace(loadset, flash_attn=False, extra=(*(
+        item.replace("|1[89]|", "|1[7-9]|") for item in loadset.extra), "-fa", "off"))
+
+
+def drop_old_ways(root: Path) -> None:
+    """前の回が書いた読み込み方が、いまの対策を持っていなければ、わきへよける。"""
+    from r10 import loadsets
+
+    path = root / loadsets.FOLDER / "inkling-safe.json"
+    if path.exists() and "--no-cache-prompt" not in path.read_text(encoding="utf-8"):
+        os.replace(path, path.with_suffix(".old"))
+        print(f"前の回の読み込み方は使いません（{path.with_suffix('.old').name} に改名）", flush=True)
 
 
 def write_safe(root: Path, change=safer) -> Path:
@@ -414,6 +456,38 @@ class Fell(Exception):
     """測っている途中で llama-server が落ちた。"""
 
 
+def how_it_ended() -> None:
+    """落ちた llama-server の終了コードと、Windows が残した記録（どの部品で落ちたか）。読むだけ。"""
+    from r10.judge import lifecycle
+
+    manager = lifecycle._managers.get(URL)
+    process = getattr(getattr(manager, "server", None), "process", None)
+    code = process.poll() if process is not None else None
+    if code is not None:
+        print(f"  終了コード {code}（0x{code & 0xFFFFFFFF:08X}）", flush=True)
+    if os.name != "nt":
+        return
+    query = "*[System[(EventID=1000)]] and *[EventData[Data='llama-server.exe']]"
+    try:
+        found = subprocess.run(["wevtutil", "qe", "Application", f"/q:{query}", "/c:6", "/rd:true",
+                                "/f:xml"], capture_output=True, timeout=30).stdout
+        lines = windows_events(found.decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001 - 記録が読めなくても、測るほうは続ける
+        lines = [f"読めませんでした: {exc}"]
+    print("  Windows の記録（新しい順、時刻は UTC）: " + ("" if lines else "ありません"), flush=True)
+    print("\n".join(f"  | {line}" for line in lines), flush=True)
+
+
+def windows_events(xml: str) -> list[str]:
+    """1 件を 1 行に: 時刻・アプリと版・落ちた部品と版・例外の番号・部品の中の位置。"""
+    lines = []
+    for event in re.findall(r"<Event .*?</Event>", xml, re.S):
+        when = re.search(r"SystemTime=['\"]([^'\"]+)", event)
+        data = re.findall(r"<Data(?: [^>]*)?>([^<]*)</Data>", event)
+        lines.append(" ".join([when[1][:19] if when else "?", *data[:8]])[:240])
+    return lines
+
+
 def last_words(title: str, lines: int = 25) -> None:
     """llama-server の記録の終わり。落ちたわけは、ここにしか残らない（次に起こすと流れる）。"""
     from r10 import clickbench as cb
@@ -429,6 +503,7 @@ def last_words(title: str, lines: int = 25) -> None:
     text = path.read_text(encoding="utf-8", errors="replace").splitlines()
     print(f"── {title}（{keep}）", flush=True)
     print("\n".join("  | " + line[:200] for line in text[-lines:]), flush=True)
+    how_it_ended()
     print("──", flush=True)
 
 
@@ -469,11 +544,14 @@ def try_variants(one) -> dict[str, dict]:
     """4 つの動かし方を 17 問ずつ。落ちたら GPU を空けて全部やり直し、それでも落ちるものは外す。
 
     読み込み方の違うものどうしは速さを比べられないので、変えるときは 4 つとも変える。
+    もう ``careful`` で動かしているなら、変えるものは無い。
     """
     from r10 import clickbench as cb
+    from r10 import loadsets
 
     scores: dict[str, dict] = {}
-    for spacious in (False, True):
+    already = "off" in loadsets.find(VARIANTS[0], ROOT).extra
+    for spacious in ((True,) if already else (False, True)):
         scores, fell = {}, []
         for variant in VARIANTS:
             try:
@@ -487,7 +565,7 @@ def try_variants(one) -> dict[str, dict]:
             if fell:
                 print(f"－ 落ちるので外した動かし方: {'・'.join(fell)}", flush=True)
             break
-        print(f"→ GPU を空けて、4 つとも測り直します: {write_safe(ROOT, roomier)}", flush=True)
+        print(f"→ 読み込み方を変えて、4 つとも測り直します: {write_safe(ROOT, careful)}", flush=True)
     return scores
 
 
@@ -526,17 +604,27 @@ def measure_all(args) -> int:
 
     if args.reuse:
         bring_in(args.reuse)
-    quick = try_variants(one)
-    if not quick:
-        print("✗ Inkling 2 Mini が動いていません。先に get と try")
-        return 1
-    best = pick(quick)
-    print(f"→ 動かし方は {best} を採る")
-    one(best, cb.POSTING)
+    quick = {} if getattr(args, "rivals_only", False) else try_variants(one)
+    best = None
+    while quick and best is None:
+        best = pick(quick)
+        print(f"→ 動かし方は {best} を採る")
+        try:
+            one(best, cb.POSTING)
+        except Fell:
+            print(f"－ 66 問の途中で落ちたので外す: {best}", flush=True)
+            del quick[best]
+            best = None
+    if best is None:
+        print("✗ Inkling 2 Mini は測りきれませんでした。比べる相手だけ測っておきます", flush=True)
     for rival in RIVALS:
         one(rival, cb.POSTING)
-    one(best, cb.STANDARD)
-    for rival in RIVALS[1:]:  # 前に測ったものがあれば、そのまま使う
+    if best:
+        try:
+            one(best, cb.STANDARD)
+        except Fell:
+            print(f"－ {best} は標準の 135 問の途中で落ちました。66 問の数字は残っています", flush=True)
+    for rival in RIVALS[1:] if best else ():  # 前に測ったものがあれば、そのまま使う
         if args.all or finished(rival, cb.STANDARD, False):
             one(rival, cb.STANDARD)
         else:
@@ -544,7 +632,7 @@ def measure_all(args) -> int:
     cb.write_index()
     page = cb.write_scoreboard()
     print("\n" + cb.scoreboard_text() + f"\n\n表: {page}")
-    return 0
+    return 0 if best else 1
 
 
 def cmd_all(args) -> int:
@@ -553,11 +641,13 @@ def cmd_all(args) -> int:
     last_words("前の回の llama-server の記録の終わり")
     if code := cmd_get(args):
         return code
+    drop_old_ways(ROOT)
     args.safe = False
     if cmd_try(args):
-        args.safe = True
-        if code := cmd_try(args):
-            return code
+        print(f"→ 読み込み方を変えて、もう一度試します: {write_safe(ROOT, careful)}", flush=True)
+        if cmd_try(args):
+            args.safe = True
+            args.rivals_only = bool(cmd_try(args))
     return cmd_measure(args)
 
 

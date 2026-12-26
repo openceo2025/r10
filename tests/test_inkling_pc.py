@@ -204,7 +204,8 @@ def test_a_model_that_died_gets_more_room_and_all_are_measured_again(bench, tmp_
     quick = [m[0] for m in measured if m[2]]
     # 1 つ目は通り、2 つ目で落ちたので、GPU を空けて 4 つとも測り直した
     assert quick == ["inkling2-mini", "inkling2-mini-zoom", *pc.VARIANTS]
-    assert "1[7-9]" in " ".join(L.find("inkling2-mini", pc.ROOT).extra)
+    line = " ".join(L.find("inkling2-mini", pc.ROOT).server_args())
+    assert "1[7-9]" in line and "-fa off" in line and "-fa on" not in line
 
 
 def test_a_way_that_keeps_dying_is_left_out_and_the_rest_goes_on(bench, tmp_path_factory, capsys):
@@ -215,6 +216,48 @@ def test_a_way_that_keeps_dying_is_left_out_and_the_rest_goes_on(bench, tmp_path
     assert "外した動かし方: inkling2-mini-zoom" in capsys.readouterr().out
     assert ("inkling2-mini", cb.STANDARD, False) in measured
     assert not any(d["meta"]["loadset"]["id"] == "inkling2-mini-zoom" for _f, d in cb.runs())
+
+
+def test_the_rivals_are_measured_even_when_inkling_keeps_dying(bench, tmp_path_factory, capsys):
+    """PC を使った回を無駄にしない。相手の数字は、Inkling が落ちても残る。"""
+    measured, _, monkeypatch = bench
+    monkeypatch.setattr(pc, "ROOT", tmp_path_factory.mktemp("r10"))
+    dies(measured, monkeypatch, lambda i, extra: "inkling" in i)
+    assert pc.main(["measure"]) == 1
+    assert {m[0] for m in measured if m[1:] == (cb.POSTING, False)} == set(pc.RIVALS)
+    assert "測りきれませんでした" in capsys.readouterr().out
+
+
+def test_dying_in_the_long_run_moves_on_to_the_next_way(bench, tmp_path_factory):
+    measured, _, monkeypatch = bench
+    monkeypatch.setattr(pc, "ROOT", tmp_path_factory.mktemp("r10"))
+    dies(measured, monkeypatch, lambda i, extra: i == "inkling2-mini" and not measured[-1][2])
+    assert pc.main(["measure"]) == 0
+    assert ("inkling2-mini-zoom", cb.STANDARD, False) in measured
+
+
+def test_a_way_written_before_the_fix_is_put_aside(tmp_path):
+    """9 時 37 分に止まった回が書いた読み込み方が残っていると、対策が効かない。"""
+    path = pc.write_safe(tmp_path, pc.careful)
+    pc.drop_old_ways(tmp_path)
+    assert path.exists()  # 対策を持つものは、そのまま使う
+    path.write_text(path.read_text(encoding="utf-8").replace("--no-cache-prompt", "--no-mmap"),
+                    encoding="utf-8")
+    pc.drop_old_ways(tmp_path)
+    assert not path.exists() and L.find("inkling2-mini", tmp_path) == L.find("inkling2-mini")
+
+
+def test_windows_own_record_of_the_crash_becomes_one_line():
+    xml = ("<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+           "<TimeCreated SystemTime='2026-12-26T00:37:38.1234567Z'/></System><EventData>"
+           "<Data Name='AppName'>llama-server.exe</Data><Data Name='AppVersion'>0.0.0.0</Data>"
+           "<Data Name='AppTimeStamp'>1</Data><Data Name='ModuleName'>ggml-cuda.dll</Data>"
+           "<Data Name='ModuleVersion'>0.0.0.0</Data><Data Name='ModuleTimeStamp'>2</Data>"
+           "<Data Name='ExceptionCode'>c0000005</Data><Data Name='FaultingOffset'>1c620</Data>"
+           "<Data>1234</Data></EventData></Event>")
+    line, = pc.windows_events(xml * 1)
+    assert line.startswith("2026-12-26T00:37:38 llama-server.exe") and "ggml-cuda.dll" in line
+    assert line.endswith("c0000005 1c620") and pc.windows_events("") == []
 
 
 def test_numbers_from_another_way_of_loading_are_not_reused(bench):
@@ -265,16 +308,53 @@ def test_waiting_ends_when_the_job_is_over_and_the_gpu_is_free(monkeypatch):
     assert clock[0] == datetime(2026, 12, 26, 9, 45)
 
 
-def test_one_command_goes_from_download_to_the_table(monkeypatch):
+def test_one_command_goes_from_download_to_the_table(monkeypatch, tmp_path):
     done: list[str] = []
+    works = {"way": 0}
+
+    def attempt(args):
+        done.append("try-safe" if args.safe else "try")
+        return int(done.count("try") + done.count("try-safe") <= works["way"])
+
+    monkeypatch.setattr(pc, "ROOT", tmp_path)
     monkeypatch.setattr(pc, "last_words", lambda *_a: None)
     monkeypatch.setattr(pc, "cmd_get", lambda a: done.append("get") or 0)
-    monkeypatch.setattr(pc, "cmd_try", lambda a: done.append(f"try{a.safe}") or int(not a.safe))
-    monkeypatch.setattr(pc, "cmd_measure", lambda a: done.append("measure") or 0)
-    assert pc.main(["all", "--yes"]) == 0
-    assert done == ["get", "tryFalse", "tryTrue", "measure"]  # 文字化けしたら、確かな読み込み方で
+    monkeypatch.setattr(pc, "cmd_try", attempt)
+    monkeypatch.setattr(pc, "cmd_measure", lambda a: done.append(
+        "rivals" if getattr(a, "rivals_only", False) else "measure") or 0)
+    for way, expected in enumerate([["get", "try", "measure"], ["get", "try", "try", "measure"],
+                                    ["get", "try", "try", "try-safe", "measure"],
+                                    ["get", "try", "try", "try-safe", "rivals"]]):
+        done.clear()
+        works["way"] = way
+        assert pc.main(["all", "--yes"]) == 0
+        assert done == expected
     monkeypatch.setattr(pc, "cmd_get", lambda a: 2)
-    assert pc.main(["all"]) == 2 and done[-1] == "measure" and len(done) == 4
+    done.clear()
+    assert pc.main(["all"]) == 2 and done == []
+
+
+def test_the_short_trial_repeats_what_killed_it(monkeypatch, capsys):
+    """長い測定の前に、落ちた並び（同じ画像を続けて聞く）を繰り返す。"""
+    asked: list[tuple] = []
+
+    def pointer(dies_at):
+        asked.clear()
+
+        def say(_ask, limit=0):
+            if len(asked) == dies_at:
+                raise JudgeUnavailable("つながりません")
+
+        # PC では available() がいつも「頼まれたら起こす」と答える。生死はそれでは分からない
+        backend = SimpleNamespace(say=say, available=lambda: (False, "on demand"))
+        return SimpleNamespace(brain=SimpleNamespace(backend=backend),
+                               confirm=lambda *a: asked.append(a))
+
+    monkeypatch.setattr(pc, "last_words", lambda *_a: None)
+    item = cb.load(cb.POSTING)[0][0]
+    assert pc.survives(pointer(0), item, rounds=3) and len(asked) == 3
+    assert not pc.survives(pointer(2), item, rounds=3)
+    assert "2 回目で落ちました" in capsys.readouterr().out
 
 
 def test_the_safe_way_covers_every_variant(tmp_path):

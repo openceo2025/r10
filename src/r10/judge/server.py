@@ -98,7 +98,7 @@ PROFILES = (
     Profile("inkling-2-mini",
             args=("-ngl", "99", "-ot", r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps=CPU",
                   "-ub", "256", "-fa", "on", "--image-max-tokens", "1300", "--parallel", "1",
-                  "--cache-ram", "0"),
+                  "--cache-ram", "0", "--no-cache-prompt", "--ctx-checkpoints", "0"),
             gpu_layers=False, start_timeout=900.0, request_timeout=180.0,
             llama_dir="llama.cpp-v1.2.0", answer_first=True,
             note="12GB の VRAM に載らない MoE。3 回まわる層だけ GPU に置く。耳は無い"),

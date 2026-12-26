@@ -47,6 +47,8 @@ def test_inkling_starts_on_its_own_llama_cpp(pc, loadset_id):
     assert "Inkling-2-Mini-NVFP4.gguf" in line and "mmproj-Inkling-2-Mini-BF16.gguf" in line
     # 3 回まわる 6〜17 層は GPU。--fit は使わない（置き場所の指定と一緒には使えない）
     assert r"-ot blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps=CPU" in line and "--fit" not in line
+    # 前の問いの計算を使い回すと、この PC では落ちた（2026-12-26）
+    assert "--no-cache-prompt --ctx-checkpoints 0" in line and not loadset.check
     assert "--cache-ram 0" in line and "--image-max-tokens 1300" in line
 
 

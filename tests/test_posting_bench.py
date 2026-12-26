@@ -147,11 +147,13 @@ def test_todays_way_is_measured_on_the_same_pages(tmp_path, monkeypatch):
 
 def test_the_time_to_point_is_kept_apart_from_the_check(tmp_path, monkeypatch):
     """確かめ（赤い丸の 2 択）は別に数える。場所を言う速さどうしを比べられるように。"""
+    from dataclasses import replace
+
     monkeypatch.setattr(cb, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(cb, "LOCAL", tmp_path / "no-local")
     words = ['{"x": 1, "y": 1}'] + Whole(items()).answers
     backend = Scripted(words=words)
-    folder = cb.measure(L.find("inkling2-mini"), brain=Brain(backend), which=cb.POSTING,
+    folder = cb.measure(replace(L.find("inkling2-mini"), check=True), brain=Brain(backend), which=cb.POSTING,
                         log=lambda _m: None)
     record = cb._records(folder)[0]
     assert record["sure"] is not None and record["find_sec"] <= record["sec"]
